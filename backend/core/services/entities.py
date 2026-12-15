@@ -1,0 +1,214 @@
+"""Manual occurrence marking with stable identifiers and undo support."""
+from __future__ import annotations
+
+from django.db import transaction
+
+from core.models import BOQItem, Entity, EntityType, Sheet
+from core.services import history
+
+
+class InvalidEntity(Exception):
+    """A marker payload is not usable."""
+
+
+def _check_unit(value: float | None, name: str) -> float | None:
+    if value is None:
+        return None
+    value = float(value)
+    if not 0.0 <= value <= 1.0:
+        raise InvalidEntity(f"{name} must be between 0 and 1 (normalised page coordinates).")
+    return round(value, 6)
+
+
+def _check_points(points) -> list[list[float]]:
+    if not isinstance(points, list):
+        raise InvalidEntity("Wall points must be a list of normalised [x, y] pairs.")
+    cleaned: list[list[float]] = []
+    for point in points:
+        if not isinstance(point, (list, tuple)) or len(point) != 2:
+            raise InvalidEntity("Each wall point must be an [x, y] pair.")
+        cleaned.append(
+            [_check_unit(point[0], "x"), _check_unit(point[1], "y")]  # type: ignore[list-item]
+        )
+    if len(cleaned) == 1:
+        raise InvalidEntity("A wall needs at least two points.")
+    return cleaned
+
+
+def entity_payload(entity: Entity) -> dict:
+    item = entity.boq_item
+    return {
+        "id": str(entity.id),
+        "sheet_id": str(entity.sheet_id),
+        "entity_type_id": str(entity.entity_type_id),
+        "type_code": entity.entity_type.code,
+        "type_name": entity.entity_type.name,
+        "category": entity.entity_type.category,
+        "unit": entity.entity_type.default_unit,
+        "label": entity.label,
+        "reference": entity.reference,
+        "x": entity.x,
+        "y": entity.y,
+        "points": entity.points or [],
+        "notes": entity.notes,
+        "source": entity.source,
+        "verification": entity.verification,
+        "confidence": entity.confidence,
+        "boq_item_id": str(entity.boq_item_id) if entity.boq_item_id else None,
+        "boq_item_code": item.code if item else None,
+        "boq_item_description": item.description if item else None,
+        "created_at": entity.created_at.isoformat(),
+        "updated_at": entity.updated_at.isoformat(),
+    }
+
+
+def _resolve_item(entity_type: EntityType, sheet: Sheet, boq_item_id: str | None) -> BOQItem | None:
+    if not boq_item_id:
+        return None
+    item = BOQItem.objects.filter(
+        id=boq_item_id, section__project=sheet.drawing.project
+    ).first()
+    if item is None:
+        raise InvalidEntity("The selected bill row does not belong to this project.")
+    return item
+
+
+def _auto_label(entity_type: EntityType, sheet: Sheet) -> str:
+    count = Entity.objects.filter(sheet=sheet, entity_type=entity_type).count()
+    return f"{entity_type.code}-{count + 1}"
+
+
+@transaction.atomic
+def create_entity(
+    sheet: Sheet,
+    entity_type: EntityType,
+    *,
+    x: float | None = None,
+    y: float | None = None,
+    points: list | None = None,
+    label: str = "",
+    notes: str = "",
+    boq_item_id: str | None = None,
+    source: str = Entity.Source.MANUAL,
+) -> Entity:
+    project = sheet.drawing.project
+    is_wall = entity_type.category == EntityType.Category.WALL
+    if is_wall:
+        cleaned_points = _check_points(points or [])
+        if len(cleaned_points) < 2:
+            raise InvalidEntity("Trace at least two points for a wall.")
+        cx = round(sum(p[0] for p in cleaned_points) / len(cleaned_points), 6)
+        cy = round(sum(p[1] for p in cleaned_points) / len(cleaned_points), 6)
+        x_val, y_val = cx, cy
+    else:
+        x_val = _check_unit(x, "x")
+        y_val = _check_unit(y, "y")
+        if x_val is None or y_val is None:
+            raise InvalidEntity("A marker needs x and y page coordinates.")
+        cleaned_points = []
+
+    item = _resolve_item(entity_type, sheet, boq_item_id)
+    entity = Entity.objects.create(
+        sheet=sheet,
+        entity_type=entity_type,
+        label=label.strip() or _auto_label(entity_type, sheet),
+        x=x_val,
+        y=y_val,
+        points=cleaned_points,
+        notes=notes.strip(),
+        source=source,
+        boq_item=item,
+    )
+    history.record(
+        project,
+        "entity.create",
+        entity_before=None,
+        entity_after=history.entity_snapshot(entity),
+    )
+    if item is not None:
+        item.invalidate_verification()
+    return entity
+
+
+@transaction.atomic
+def update_entity(
+    entity: Entity,
+    *,
+    entity_type: EntityType | None = None,
+    label: str | None = None,
+    x: float | None = ...,
+    y: float | None = ...,
+    points: list | None = ...,
+    notes: str | None = None,
+    verification: str | None = None,
+    boq_item_id: str | None = ...,
+) -> Entity:
+    project = entity.sheet.drawing.project
+    before = history.entity_snapshot(entity)
+    previous_item_id = entity.boq_item_id
+    changed = False
+
+    if entity_type is not None and entity_type.id != entity.entity_type_id:
+        entity.entity_type = entity_type
+        changed = True
+    if label is not None:
+        entity.label = label.strip()
+        changed = True
+    if x is not ...:
+        entity.x = _check_unit(x, "x")
+        changed = True
+    if y is not ...:
+        entity.y = _check_unit(y, "y")
+        changed = True
+    if points is not ...:
+        entity.points = _check_points(points or [])
+        changed = True
+    if notes is not None:
+        entity.notes = notes.strip()
+        changed = True
+    if verification is not None:
+        if verification not in Entity.Verification.values:
+            raise InvalidEntity("Unknown verification state.")
+        entity.verification = verification
+        changed = True
+    if boq_item_id is not ...:
+        item = _resolve_item(entity.entity_type, entity.sheet, boq_item_id)
+        if (item.id if item else None) != entity.boq_item_id:
+            entity.boq_item = item
+            changed = True
+
+    if not changed:
+        return entity
+    entity.save()
+    history.record(
+        project,
+        "entity.update",
+        entity_before=before,
+        entity_after=history.entity_snapshot(entity),
+    )
+    if entity.boq_item_id:
+        BOQItem.objects.get(id=entity.boq_item_id).invalidate_verification()
+    if previous_item_id and previous_item_id != entity.boq_item_id:
+        old = BOQItem.objects.filter(id=previous_item_id).first()
+        if old:
+            old.invalidate_verification()
+    return entity
+
+
+@transaction.atomic
+def delete_entity(entity: Entity) -> dict:
+    project = entity.sheet.drawing.project
+    before = history.entity_snapshot(entity)
+    item_id = entity.boq_item_id
+    entity.delete()
+    history.record(
+        project,
+        "entity.delete",
+        entity_before=before,
+        entity_after=None,
+    )
+    if item_id:
+        item = BOQItem.objects.filter(id=item_id).first()
+        if item:
+            item.invalidate_verification()
+    return before

@@ -1,0 +1,183 @@
+"""Request and response schemas for the Grandee API."""
+from __future__ import annotations
+
+from ninja import Schema
+
+
+class ProjectIn(Schema):
+    name: str
+    client_name: str = ""
+    location: str = ""
+    currency: str = "NGN"
+
+
+class ProjectPatch(Schema):
+    name: str | None = None
+    client_name: str | None = None
+    location: str | None = None
+    currency: str | None = None
+
+
+class SheetOut(Schema):
+    id: str
+    drawing_id: str
+    page_number: int
+    sheet_number: str
+    title: str
+    revision: str
+    width_pt: float
+    height_pt: float
+    rotation: int
+    display_name: str
+    full_label: str
+    entity_count: int = 0
+    linked_count: int = 0
+
+
+class SheetPatch(Schema):
+    sheet_number: str | None = None
+    title: str | None = None
+    revision: str | None = None
+    rotation: int | None = None
+
+
+class DrawingOut(Schema):
+    id: str
+    project_id: str
+    title: str
+    original_filename: str
+    page_count: int
+    size_bytes: int
+    sha256: str
+    created_at: str
+    sheets: list[SheetOut] = []
+
+
+class ProjectOut(Schema):
+    id: str
+    name: str
+    client_name: str
+    location: str
+    currency: str
+    created_at: str
+    updated_at: str
+    drawings: list[DrawingOut] = []
+    drawing_count: int = 0
+    sheet_count: int = 0
+    entity_count: int = 0
+    item_count: int = 0
+
+
+class EntityTypeOut(Schema):
+    id: str
+    code: str
+    name: str
+    category: str
+    default_unit: str
+    description: str
+    is_system: bool
+
+
+class EntityTypeIn(Schema):
+    code: str
+    name: str
+    category: str = "other"
+    default_unit: str = "No."
+    description: str = ""
+
+
+class EntityIn(Schema):
+    entity_type_id: str
+    x: float | None = None
+    y: float | None = None
+    points: list[list[float]] = []
+    label: str = ""
+    notes: str = ""
+    boq_item_id: str | None = None
+    source: str = "manual"
+
+
+class EntityPatch(Schema):
+    entity_type_id: str | None = None
+    x: float | None = None
+    y: float | None = None
+    points: list[list[float]] | None = None
+    label: str | None = None
+    notes: str | None = None
+    verification: str | None = None
+    boq_item_id: str | None = None
+
+
+class EntityOut(Schema):
+    id: str
+    sheet_id: str
+    entity_type_id: str
+    type_code: str
+    type_name: str
+    category: str
+    unit: str
+    label: str
+    reference: str
+    x: float | None
+    y: float | None
+    points: list[list[float]]
+    notes: str
+    source: str
+    verification: str
+    confidence: float | None
+    boq_item_id: str | None
+    boq_item_code: str | None
+    boq_item_description: str | None
+    created_at: str
+    updated_at: str
+
+
+class SectionIn(Schema):
+    code: str = ""
+    title: str
+    sort_order: int = 0
+
+
+class SectionPatch(Schema):
+    code: str | None = None
+    title: str | None = None
+    sort_order: int | None = None
+
+
+class ItemIn(Schema):
+    code: str = ""
+    description: str = ""
+    unit: str = "No."
+    rate: str | None = None
+    quantity_adjustment: str = "0"
+    adjustment_reason: str = ""
+    override_quantity: str | None = None
+    override_reason: str = ""
+    sort_order: int = 0
+
+
+class ItemPatch(Schema):
+    code: str | None = None
+    description: str | None = None
+    unit: str | None = None
+    rate: str | None = None
+    quantity_adjustment: str | None = None
+    adjustment_reason: str | None = None
+    override_quantity: str | None = None
+    override_reason: str | None = None
+    sort_order: int | None = None
+    reason: str | None = None
+
+
+class LinkIn(Schema):
+    entity_ids: list[str]
+
+
+class HistoryStatusOut(Schema):
+    undo_available: bool
+    redo_available: bool
+    last_action: str | None = None
+
+
+class MessageOut(Schema):
+    detail: str
