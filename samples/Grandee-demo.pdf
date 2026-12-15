@@ -1,0 +1,65 @@
+%PDF-1.4
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [4 0 R 6 0 R] /Count 2 >>
+endobj
+3 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+4 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 792 600] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>
+endobj
+5 0 obj
+<< /Length 639 >>
+stream
+BT /F1 21 Tf 60 525 Td (GRANDEE    /    A101    /    Ground floor    /    Rev 01) Tj ET
+BT /F1 11 Tf 60 42 Td (SCHEMATIC   -   NOT TO SCALE     |     Swing = D01     |     Blue double line = W01) Tj ET
+1 0 0 1 0 0 cm
+5 w 80 120 560 330 re S 360 120 m 360 450 l S
+1 1 1 RG 7 w 116 120 m 176 120 l S 190 450 m 270 450 l S
+0 0 0 RG 1.8 w 116 120 m 116 180 l 149 180 176 153 176 120 c S
+0 .4 .8 RG 190 447 80 6 re S
+BT /F1 13 Tf 190 270 Td (Room 1) Tj ET
+1 1 1 RG 7 w 396 120 m 456 120 l S 470 450 m 550 450 l S
+0 0 0 RG 1.8 w 396 120 m 396 180 l 429 180 456 153 456 120 c S
+0 .4 .8 RG 470 447 80 6 re S
+BT /F1 13 Tf 470 270 Td (Room 2) Tj ET
+endstream
+endobj
+6 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 792 600] /Resources << /Font << /F1 3 0 R >> >> /Contents 7 0 R >>
+endobj
+7 0 obj
+<< /Length 639 >>
+stream
+BT /F1 21 Tf 60 525 Td (GRANDEE    /    A102    /    First floor    /    Rev 01) Tj ET
+BT /F1 11 Tf 60 42 Td (SCHEMATIC   -   NOT TO SCALE     |     Swing = D01     |     Blue double line = W01) Tj ET
+1 0 0 1 40 0 cm
+5 w 80 120 560 330 re S 360 120 m 360 450 l S
+1 1 1 RG 7 w 116 120 m 176 120 l S 190 450 m 270 450 l S
+0 0 0 RG 1.8 w 116 120 m 116 180 l 149 180 176 153 176 120 c S
+0 .4 .8 RG 190 447 80 6 re S
+BT /F1 13 Tf 190 270 Td (Room 3) Tj ET
+1 1 1 RG 7 w 396 120 m 456 120 l S 470 450 m 550 450 l S
+0 0 0 RG 1.8 w 396 120 m 396 180 l 429 180 456 153 456 120 c S
+0 .4 .8 RG 470 447 80 6 re S
+BT /F1 13 Tf 470 270 Td (Room 4) Tj ET
+endstream
+endobj
+xref
+0 8
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000121 00000 n 
+0000000191 00000 n 
+0000000317 00000 n 
+0000001006 00000 n 
+0000001132 00000 n 
+trailer
+<< /Size 8 /Root 1 0 R >>
+startxref
+1821
+%%EOF

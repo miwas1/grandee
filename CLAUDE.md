@@ -1,0 +1,8 @@
+# Grandee engineering brief
+Grandee helps a QS check every BOQ quantity against its original drawing. Start with architectural PDFs. Day 1 is manual. Leave hooks for later grid detection, wall runs, Claude-assisted schedule interpretation and CV detection. No runtime model calls today.
+
+Use a single repository with backend/ (Django, Django Ninja, SQLite locally, PostgreSQL-compatible migrations, openpyxl) and frontend/ (React, TypeScript, Vite, PDF.js, SVG overlay). Prefer installed compatible tooling. Pin dependencies, commit lockfiles and document Windows setup. Use local private media outside static files. Bind to loopback for the single-user prototype. No Redis, Docker or cloud account required.
+
+Use stable IDs. Keep source page, crop, rotation and normalised unrotated coordinates independent of zoom. A door type is not an occurrence ID. A bill row can aggregate occurrences across sheets. Use decimal money and integer counts. Recompute totals on the server. Never silently detach evidence. Test failure paths. No credentials, client drawings, Nexus dashboard screenshots or previous proprietary source in Git.
+
+Design for daily work. Clear editable bill on the left, selected drawing on the right, compact sheet switcher and visible selection state. Keep the document legible. No marketing landing page. Show empty, loading and error states. Support keyboard editing, escape to cancel and accessible labels.
