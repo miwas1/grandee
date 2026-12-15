@@ -1,0 +1,9 @@
+# Test-only tooling. Runtime dependencies live in requirements.txt.
+-r requirements.txt
+# pycel recalculates exported Excel formulas in tests (no Excel/LibreOffice needed).
+pycel==1.0b30
+networkx==2.6.3
+numpy==2.5.5
+python-dateutil==4.0.0
+ruamel-yaml==0.19.1
+tzdata==2026.6

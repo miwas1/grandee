@@ -138,6 +138,20 @@ def _apply_item(snapshot: dict | None) -> None:
     item.save()
 
 
+def _affected_item_ids(entry: HistoryEntry) -> set[str]:
+    ids: set[str] = set()
+    for snapshot in (entry.entity_before, entry.entity_after):
+        if snapshot and snapshot.get("boq_item_id"):
+            ids.add(str(snapshot["boq_item_id"]))
+    return ids
+
+
+def invalidate_items(item_ids) -> None:
+    """Clear verification on bill rows whose effective count has moved."""
+    for item in BOQItem.objects.filter(id__in=list(item_ids)):
+        item.invalidate_verification()
+
+
 @transaction.atomic
 def undo(project: Project) -> HistoryEntry | None:
     entry = (
@@ -152,6 +166,7 @@ def undo(project: Project) -> HistoryEntry | None:
     if entry.entity_id and entry.entity_before is None:
         Entity.objects.filter(id=entry.entity_id).delete()
     _apply_item(entry.item_before)
+    invalidate_items(_affected_item_ids(entry))
     entry.undone = True
     entry.undone_at = timezone.now()
     entry.save(update_fields=["undone", "undone_at"])
@@ -172,6 +187,7 @@ def redo(project: Project) -> HistoryEntry | None:
     if entry.entity_id and entry.entity_after is None:
         Entity.objects.filter(id=entry.entity_id).delete()
     _apply_item(entry.item_after)
+    invalidate_items(_affected_item_ids(entry))
     entry.undone = False
     entry.undone_at = None
     entry.save(update_fields=["undone", "undone_at"])

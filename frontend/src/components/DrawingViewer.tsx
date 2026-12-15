@@ -62,7 +62,7 @@ export function DrawingViewer({
   summary: ItemSummary | undefined
   onSelectEntity: (entityId: string | null) => void
   onCreateEntity: (point: Point) => void
-  onUpdateEntity: (entityId: string, patch: EntityPatch) => void
+  onUpdateEntity: (entityId: string, patch: EntityPatch) => unknown
   onMoveEntity: (entityId: string, point: Point) => void
   onRequestDeleteEntity: (entity: Entity) => void
   onVerifyItem: (itemId: string) => void

@@ -21,8 +21,12 @@ INSTALLED_APPS = [
 
 MIDDLEWARE = [
     "django.middleware.security.SecurityMiddleware",
+    "core.middleware.LoopbackOriginMiddleware",
     "django.middleware.common.CommonMiddleware",
 ]
+
+# Browser origins allowed to change data (the Vite dev server and Django itself).
+GRANDEE_ALLOWED_ORIGIN_HOSTS = ["127.0.0.1", "localhost", "[::1]", "::1"]
 
 ROOT_URLCONF = "grandee.urls"
 

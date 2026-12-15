@@ -46,21 +46,24 @@ Key decisions:
 
 ## 3. Coordinate model
 
-All marker coordinates are fractions of the **unrotated PDF page**:
+All marker coordinates are fractions of the **unrotated page box** — PDF.js `page.view`, i.e. the CropBox (which defaults to the MediaBox) in PDF user space:
 
-- `x = pdfX / pageWidth`, `y = pdfY / pageHeight`, clamped to `[0, 1]` and rounded to 6 dp.
-- PDF user space has its origin at the bottom-left; the stored fraction therefore uses PDF orientation, not screen orientation.
-- The viewer gets the PDF.js page viewport at the current scale and sheet rotation. It converts in both directions:
+- `x = (pdfX − box.x) / box.width`, `y = (pdfY − box.y) / box.height`, clamped to `[0, 1]` and rounded to 6 dp. Subtracting the box origin matters for PDFs whose box does not start at (0, 0).
+- PDF user space has its origin at the bottom-left, so stored `y` runs bottom-up (the export header says so).
+- Display rotation = the page's intrinsic `/Rotate` + the user's sheet rotation. Pages authored with `/Rotate 90` therefore open in their intended orientation.
+- The viewer obtains the PDF.js viewport for that scale and rotation and converts in both directions through `src/lib/coordinates.ts` (`normalisedToViewport`, `viewportToNormalised`):
 
 ```
-normalised ──(× pageWidth/pageHeight)──▶ PDF point
-PDF point ──viewport.convertToViewportPoint()──▶ canvas px
-canvas px ──viewport.convertToPdfPoint()──▶ PDF point ──(÷ page size)──▶ normalised
+normalised ──(box origin + fraction × box size)──▶ PDF point
+PDF point ──viewport.convertToViewportPoint()──▶ CSS px in the page
+CSS px ──viewport.convertToPdfPoint()──▶ PDF point ──(− origin, ÷ size)──▶ normalised
 ```
 
-Because the viewport transform includes rotation and scale, zoom, 90°/180°/270° rotation, panning and window resize never change stored evidence. Sheet rotation is persisted on the sheet as view metadata.
+Zoom, every quarter rotation, panning and window resize therefore never change stored evidence. Unit tests run these helpers against real PDF.js viewports for offset boxes, intrinsic rotation, all four sheet rotations, several zoom levels and stage sizes. A browser check measured markers within ~1 px of the drawn feature across rotation, zoom, resize and reload.
 
-The page's base size is read from PDF.js (`getViewport({scale: 1, rotation: 0})`); the backend stores the MediaBox size for initial fitting and API metadata.
+Rendering safety: each new render cancels the previous PDF.js render task on the same canvas, and the backing store is capped at 16.7 M pixels (`canvasPixelRatio`) so large sheets at high zoom stay renderable. CSS size, and so marker geometry, is unaffected by the cap.
+
+The backend stores the CropBox size for initial fitting and API metadata.
 
 ## 4. Quantity derivation
 
@@ -147,6 +150,8 @@ All user-supplied text is forced to a literal string cell type so a value beginn
 ## 11. Security and privacy
 
 - Single-user prototype, bound to `127.0.0.1`.
+- `core.middleware.LoopbackOriginMiddleware` refuses state-changing `/api/` requests carrying a non-loopback `Origin` header (cross-site POSTs from other web pages). Requests without `Origin` — curl, scripts, tests — are allowed.
+- Money and quantity input must be finite, fit the column (16 digits) and respect its decimal places (2 for money, 3 for quantities). Values are rejected rather than silently rounded.
 - No credentials are stored in the repository; private drawings and local media are git-ignored.
 - Upload validation rejects encrypted files; uploads are never executed.
 - No external services or model calls are made at runtime.

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { Building2, FilePlus2, FolderOpen } from 'lucide-react'
 
-import { api } from './api/client'
+import { ApiError, api } from './api/client'
 import {
   useBoq,
   useEntityTypes,
@@ -13,6 +13,7 @@ import {
   useProjects,
   useSaving,
   useSheetEntities,
+  queryKeys,
 } from './api/queries'
 import type { Entity, EntityPatch, Project, Tool } from './api/types'
 import { BOQPanel } from './components/BOQPanel'
@@ -29,6 +30,7 @@ import {
   type ToastMessage,
 } from './components/ui'
 import { useResizableSplit } from './hooks/useResizableSplit'
+import { handled } from './lib/async'
 
 const PROJECT_KEY = 'grandee.projectId'
 
@@ -48,6 +50,7 @@ export default function App() {
   const [pendingDelete, setPendingDelete] = useState<Entity | null>(null)
   const [toasts, setToasts] = useState<ToastMessage[]>([])
   const [uploading, setUploading] = useState(false)
+  const [focusRequest, setFocusRequest] = useState(0)
   const toastId = useRef(0)
   const uploadInput = useRef<HTMLInputElement>(null)
   const { width: billWidth, onPointerDown: onSplitterDown } = useResizableSplit()
@@ -137,31 +140,50 @@ export default function App() {
     },
   })
 
+  // Undo/redo return the new history status: apply it at once so the
+  // buttons and shortcuts never act on a stale "nothing to redo" state.
+  const onHistoryError = useCallback(
+    (cause: unknown) => {
+      if (cause instanceof ApiError && cause.status === 409 && /^Nothing to (undo|redo)/.test(cause.message)) {
+        if (projectId) void queryClient.invalidateQueries({ queryKey: queryKeys.history(projectId) })
+        return
+      }
+      onMutationError(cause)
+    },
+    [onMutationError, projectId, queryClient],
+  )
+
   const undoMutation = useMutation({
     mutationFn: () => api.undo(projectId as string),
-    onSuccess: () => {
-      invalidate()
+    onSuccess: (status) => {
+      if (projectId) queryClient.setQueryData(queryKeys.history(projectId), status)
+      void invalidate()
       setSelectedEntityId(null)
       notify('Last change undone.', 'info')
     },
-    onError: onMutationError,
+    onError: onHistoryError,
   })
 
   const redoMutation = useMutation({
     mutationFn: () => api.redo(projectId as string),
-    onSuccess: () => {
-      invalidate()
+    onSuccess: (status) => {
+      if (projectId) queryClient.setQueryData(queryKeys.history(projectId), status)
+      void invalidate()
       setSelectedEntityId(null)
       notify('Change restored.', 'info')
     },
-    onError: onMutationError,
+    onError: onHistoryError,
   })
 
   const updateEntityMutation = useMutation({
     mutationFn: ({ entityId, patch }: { entityId: string; patch: EntityPatch }) =>
       api.updateEntity(entityId, patch),
     onSuccess: (updated) => {
-      invalidate()
+      // Show the saved marker immediately; totals refresh in the background.
+      queryClient.setQueryData<Entity[]>(queryKeys.entities(updated.sheet_id), (current) =>
+        current?.map((entity) => (entity.id === updated.id ? updated : entity)),
+      )
+      void invalidate()
       if (updated.boq_item_id) setSelectedItemId(updated.boq_item_id)
     },
     onError: onMutationError,
@@ -181,7 +203,10 @@ export default function App() {
       })
     },
     onSuccess: (entity) => {
-      invalidate()
+      queryClient.setQueryData<Entity[]>(queryKeys.entities(entity.sheet_id), (current) =>
+        current ? [...current.filter((row) => row.id !== entity.id), entity] : current,
+      )
+      void invalidate()
       setSelectedEntityId(entity.id)
       setTool('select')
       if (!entity.boq_item_id) {
@@ -193,7 +218,12 @@ export default function App() {
 
   const deleteEntityMutation = useMutation({
     mutationFn: (entityId: string) => api.deleteEntity(entityId),
-    onSuccess: () => {
+    onSuccess: (_result, entityId) => {
+      if (sheetId) {
+        queryClient.setQueryData<Entity[]>(queryKeys.entities(sheetId), (current) =>
+          current?.filter((entity) => entity.id !== entityId),
+        )
+      }
       setPendingDelete(null)
       setSelectedEntityId(null)
       invalidate()
@@ -239,24 +269,38 @@ export default function App() {
 
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'z' && !typing) {
         event.preventDefault()
+        // Only act when there is something to undo/redo in an open project.
+        // The server is the authority on what can be undone; an empty stack is a quiet no-op.
+        if (!projectId || document.querySelector('[role="dialog"]')) return
+        if (undoMutation.isPending || redoMutation.isPending) return
         if (event.shiftKey) redoMutation.mutate()
         else undoMutation.mutate()
         return
       }
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'y' && !typing) {
+        event.preventDefault()
+        if (projectId && !undoMutation.isPending && !redoMutation.isPending) redoMutation.mutate()
+        return
+      }
       if (event.key === 'Escape') {
+        if (document.querySelector('[role="dialog"]')) return
         setTool('select')
         setSelectedEntityId(null)
         return
       }
       if (typing || event.metaKey || event.ctrlKey || event.altKey) return
+      if (!sheetId || document.querySelector('[role="dialog"]')) return
       if (event.key.toLowerCase() === 'v') setTool('select')
       else if (event.key.toLowerCase() === 'd') setTool('door')
       else if (event.key.toLowerCase() === 'w') setTool('window')
-      else if (event.key === 'Delete' && selectedEntity) setPendingDelete(selectedEntity)
+      else if ((event.key === 'Delete' || event.key === 'Backspace') && selectedEntity) {
+        event.preventDefault()
+        setPendingDelete(selectedEntity)
+      }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [redoMutation, undoMutation, selectedEntity])
+  }, [redoMutation, undoMutation, selectedEntity, projectId, sheetId])
 
   const exportUrl = project ? api.exportUrl(project.id) : null
 
@@ -347,6 +391,7 @@ export default function App() {
             onOpenSheet={handleOpenSheet}
             notify={notify}
             width={billWidth}
+            focusRequest={focusRequest}
           />
           <div
             className="splitter"
@@ -377,13 +422,16 @@ export default function App() {
               summary={summaryQuery.data}
               onSelectEntity={handleSelectEntity}
               onCreateEntity={(point) => createEntityMutation.mutate(point)}
-              onUpdateEntity={(entityId, patch) => updateEntityMutation.mutate({ entityId, patch })}
+              onUpdateEntity={(entityId, patch) => handled(updateEntityMutation.mutateAsync({ entityId, patch }))}
               onMoveEntity={(entityId, point) =>
                 updateEntityMutation.mutate({ entityId, patch: { x: point.x, y: point.y } })
               }
               onRequestDeleteEntity={setPendingDelete}
               onVerifyItem={(itemId) => verifyItemMutation.mutate(itemId)}
-              onSelectItem={setSelectedItemId}
+              onSelectItem={(itemId) => {
+                setSelectedItemId(itemId)
+                setFocusRequest((value) => value + 1)
+              }}
               onOpenSheet={handleOpenSheet}
               notify={notify}
             />

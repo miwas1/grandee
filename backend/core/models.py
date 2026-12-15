@@ -238,6 +238,11 @@ class BOQItem(TimeStampedModel):
 
     @property
     def linked_count(self) -> int:
+        # ``linked_total`` is set by BOQ queries that annotate the count, so a
+        # full bill can be priced without loading every occurrence.
+        annotated = self.__dict__.get("linked_total")
+        if annotated is not None:
+            return annotated
         return self.entities.count()
 
     @property

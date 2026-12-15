@@ -40,6 +40,15 @@ export function ToastStack({
   )
 }
 
+/**
+ * Inline spreadsheet-style cell.
+ *
+ * Enter commits, Escape reverts, ArrowUp/ArrowDown commit and move to the
+ * same column in the previous/next row (cells sharing `gridColumn`). If the
+ * save is rejected (onCommit returns a rejected promise) or the value is
+ * required but left blank, the cell reverts to the last saved value instead of
+ * displaying text that was never stored.
+ */
 export function EditableCell({
   value,
   onCommit,
@@ -48,37 +57,108 @@ export function EditableCell({
   className,
   maxLength,
   disabled,
-  type = 'text',
+  id,
+  required = false,
+  gridColumn,
+  inputMode,
+  autoFocus = false,
+  onAutoFocused,
 }: {
   value: string
-  onCommit: (value: string) => void
+  onCommit: (value: string) => unknown
   ariaLabel: string
   placeholder?: string
   className?: string
   maxLength?: number
   disabled?: boolean
-  type?: 'text' | 'number'
+  id?: string
+  required?: boolean
+  gridColumn?: string
+  inputMode?: 'text' | 'decimal'
+  autoFocus?: boolean
+  onAutoFocused?: () => void
 }) {
   const [draft, setDraft] = useState(value)
   const inputRef = useRef<HTMLInputElement>(null)
+  // The draft most recently sent; stops Enter/arrow + blur saving twice.
+  const pending = useRef<string | null>(null)
+  const latestValue = useRef(value)
+  // Set while Escape is cancelling, so the blur that follows does not save.
+  const cancelling = useRef(false)
+
+  // Focus once the cell is actually in the DOM (e.g. a newly added bill row).
+  useEffect(() => {
+    if (!autoFocus || !inputRef.current) return
+    inputRef.current.focus()
+    onAutoFocused?.()
+  }, [autoFocus, onAutoFocused])
 
   useEffect(() => {
+    latestValue.current = value
     setDraft(value)
+    pending.current = null
   }, [value])
 
   const commit = () => {
-    if (draft !== value) onCommit(draft)
+    if (cancelling.current) {
+      cancelling.current = false
+      return
+    }
+    if (draft === value || draft === pending.current) return
+    if (required && draft.trim() === '') {
+      setDraft(value)
+      return
+    }
+    pending.current = draft
+    const result = onCommit(draft)
+    if (result && typeof (result as Promise<unknown>).then === 'function') {
+      ;(result as Promise<unknown>).then(
+        () => {
+          // If the server normalised the input to the value already shown
+          // (e.g. "85,000" -> "85000.00") the prop never changes; re-sync.
+          window.setTimeout(() => {
+            if (pending.current === draft && latestValue.current !== draft) {
+              pending.current = null
+              setDraft(latestValue.current)
+            }
+          }, 1500)
+        },
+        () => {
+          pending.current = null
+          setDraft(latestValue.current)
+        },
+      )
+    }
+  }
+
+  const moveVertical = (direction: 1 | -1) => {
+    const input = inputRef.current
+    if (!input || !gridColumn) return false
+    const scope = input.closest('[data-grid-scope]') ?? document
+    const cells = Array.from(
+      scope.querySelectorAll<HTMLInputElement>(`input[data-grid-col="${gridColumn}"]`),
+    )
+    const index = cells.indexOf(input)
+    const target = cells[index + direction]
+    if (!target) return false
+    commit()
+    target.focus()
+    target.select()
+    return true
   }
 
   return (
     <input
       ref={inputRef}
-      type={type}
+      id={id}
+      type="text"
       value={draft}
       placeholder={placeholder}
       maxLength={maxLength}
       disabled={disabled}
       aria-label={ariaLabel}
+      aria-required={required || undefined}
+      data-grid-col={gridColumn}
       onChange={(event) => setDraft(event.target.value)}
       onBlur={commit}
       onKeyDown={(event) => {
@@ -88,12 +168,18 @@ export function EditableCell({
           event.currentTarget.blur()
         } else if (event.key === 'Escape') {
           event.preventDefault()
+          event.stopPropagation()
+          cancelling.current = true
           setDraft(value)
           event.currentTarget.blur()
+          // If the input was not focused, no blur fires; clear the flag.
+          cancelling.current = false
+        } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+          if (moveVertical(event.key === 'ArrowDown' ? 1 : -1)) event.preventDefault()
         }
       }}
       className={className}
-      inputMode={type === 'number' ? 'decimal' : undefined}
+      inputMode={inputMode}
     />
   )
 }

@@ -117,14 +117,17 @@ Vite proxies `/api` to `http://127.0.0.1:8000`. If port 5175 is occupied, change
 
 ## Tests
 
-Backend (27 tests, including the full Day 1 acceptance run):
+Backend (58 tests: API, BOQ, export, the full Day 1 acceptance run and review regressions). Install the test-only extras first; `pycel` recalculates exported Excel formulas so the workbook arithmetic is checked by an independent engine:
 
 ```bash
 cd backend
+uv pip install --python .venv/bin/python -r requirements-dev.txt   # or: .venv/bin/pip install -r requirements-dev.txt
 .venv/bin/python manage.py test core -v 2
 ```
 
-Frontend unit tests (coordinate normalisation, fit/zoom maths, formatting) and production build:
+Without `requirements-dev.txt` the suite still runs; only the Excel recalculation test is skipped.
+
+Frontend unit tests (coordinate round trips through real PDF.js viewports, canvas limits, editable-cell keyboard behaviour) and production build:
 
 ```bash
 cd frontend
@@ -220,7 +223,7 @@ Browser workflow, driven through the real UI with Playwright against the running
 | Backend restart | project, 2 sheets, 8 markers, total 640,000 restored |
 | Export workbook | 8,884-byte `.xlsx`, reopened with formulas and all 8 marker UUIDs |
 
-Backend suite: **27 passed**. Frontend unit suite: **6 passed**. Production build: **passed**.
+Backend suite: **27 passed** at the Day 1 build; **58 passed** after the engineering review. Frontend unit suite: **6 → 24 passed**. Production build: **passed**. The engineering review and its results are in [docs/day-1-acceptance.md](docs/day-1-acceptance.md).
 
 Excel formulas were verified structurally by reopening the workbook with `openpyxl` and by independent Python arithmetic. This environment has no Excel/LibreOffice engine, so the formulas were not recalculated by a spreadsheet application; `fullCalcOnLoad` is set so Excel recalculates on open.
 
@@ -234,6 +237,8 @@ Excel formulas were verified structurally by reopening the workbook with `openpy
 - Thumbnails are rendered client-side each session; there is no server thumbnail cache.
 - Wall polylines exist in the API/overlay, but there is no wall-tracing tool in the UI yet.
 - Undo covers occurrences, links and bill-field edits. Creating/deleting sections or rows and editing sheet metadata are not in the undo stack; deletes require confirmation.
+- Linking several markers in one request records one undo step per marker.
+- Coordinates stored for PDFs with an offset page box before the review fix (none in this repository) are not migrated.
 - Project/drawing delete and project rename exist in the API but are not exposed in the UI.
 - The viewer is desktop-first (minimum ~980 px wide); there is no mobile layout.
 - Page dimensions come from the PDF MediaBox; unusual CropBox-based PDFs may need adjustment.

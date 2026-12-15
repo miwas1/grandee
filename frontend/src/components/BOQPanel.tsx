@@ -1,4 +1,4 @@
-import { Fragment, useState } from 'react'
+import { Fragment, useCallback, useEffect, useState } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import {
   AlertTriangle,
@@ -11,9 +11,11 @@ import {
 } from 'lucide-react'
 
 import { api } from '../api/client'
-import { useInvalidateWorkspace, useItemSummary } from '../api/queries'
+import { queryKeys, useInvalidateWorkspace, useItemSummary } from '../api/queries'
 import type { BOQ, BOQItem, BOQSection, Project } from '../api/types'
 import { formatAmount, formatQuantity } from '../lib/coordinates'
+import { nextItemCode } from '../lib/bill'
+import { handled } from '../lib/async'
 import {
   ConfirmDialog,
   EditableCell,
@@ -34,6 +36,7 @@ interface BOQPanelProps {
   onOpenSheet: (sheetId: string) => void
   notify: (message: string, kind?: ToastKind) => void
   width: number
+  focusRequest?: number
 }
 
 export function BOQPanel({
@@ -47,15 +50,26 @@ export function BOQPanel({
   onOpenSheet,
   notify,
   width,
+  focusRequest = 0,
 }: BOQPanelProps) {
   const queryClient = useQueryClient()
   const invalidate = useInvalidateWorkspace(project.id)
   const [editingQty, setEditingQty] = useState<string | null>(null)
+  // A newly created row whose description should take focus when rendered.
+  const [focusItemId, setFocusItemId] = useState<string | null>(null)
+  const clearFocusItem = useCallback(() => setFocusItemId(null), [])
   const [pendingDelete, setPendingDelete] = useState<
     { kind: 'item' | 'section'; id: string; label: string } | null
   >(null)
 
   const summaryQuery = useItemSummary(selectedItemId)
+
+  // Keep the selected row visible when it is chosen from the drawing.
+  useEffect(() => {
+    if (!selectedItemId) return
+    const row = window.document.querySelector<HTMLElement>(`[data-item-id="${selectedItemId}"]`)
+    row?.scrollIntoView({ block: 'nearest' })
+  }, [selectedItemId, focusRequest])
 
   const onError = (cause: unknown) =>
     notify(cause instanceof Error ? cause.message : 'The change could not be saved.', 'error')
@@ -93,16 +107,20 @@ export function BOQPanel({
   const createItem = useMutation({
     mutationFn: (section: BOQSection) =>
       api.createItem(section.id, {
-        code: `${section.code || '1'}.${section.items.length + 1}`,
+        code: nextItemCode(section),
         description: '',
         unit: 'No.',
         rate: null,
-        sort_order: section.items.length,
+        sort_order: section.items.reduce((max, row) => Math.max(max, row.sort_order + 1), 0),
       }),
-    onSuccess: (item) => {
-      invalidate()
+    onSuccess: async (item) => {
+      setEditingQty(null)
       onSelectItem(item.id)
-      setEditingQty(item.id)
+      // Only the bill is needed to show the new row; focus it as soon as it is
+      // there rather than waiting for every workspace query.
+      setFocusItemId(item.id)
+      await queryClient.invalidateQueries({ queryKey: queryKeys.boq(project.id) })
+      void invalidate()
     },
     onError,
   })
@@ -196,7 +214,7 @@ export function BOQPanel({
         <div aria-hidden="true" />
       </div>
 
-      <div className="boq-scroll" role="table" aria-label="Bill rows">
+      <div className="boq-scroll" role="table" aria-label="Bill rows" data-grid-scope>
         {loading ? (
           <div style={{ padding: 12, display: 'grid', gap: 8 }}>
             {Array.from({ length: 6 }).map((_, index) => (
@@ -213,7 +231,12 @@ export function BOQPanel({
             title="No bill rows yet"
             description="Add a section, then a row for each measured item. Link drawing markers to the row and its quantity follows automatically."
             action={
-              <button type="button" className="btn btn-primary" onClick={() => createSection.mutate()}>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => createSection.mutate()}
+                disabled={createSection.isPending}
+              >
                 <Plus size={13} /> Add first section
               </button>
             }
@@ -228,16 +251,15 @@ export function BOQPanel({
                 ariaLabel={`Code for section ${section.title}`}
                 className="section-code"
                 maxLength={30}
-                onCommit={(code) => updateSection.mutate({ sectionId: section.id, patch: { code } })}
+                onCommit={(code) => handled(updateSection.mutateAsync({ sectionId: section.id, patch: { code } }))}
               />
               <EditableCell
                 value={section.title}
-                ariaLabel={`Section title`}
+                ariaLabel={`Title for section ${section.code || ''}`.trim()}
                 className="section-title"
                 maxLength={200}
-                onCommit={(title) =>
-                  title.trim() ? updateSection.mutate({ sectionId: section.id, patch: { title } }) : undefined
-                }
+                required
+                onCommit={(title) => handled(updateSection.mutateAsync({ sectionId: section.id, patch: { title } }))}
               />
               <span className="section-subtotal">{formatAmount(section.subtotal)}</span>
               <div className="section-actions">
@@ -246,6 +268,7 @@ export function BOQPanel({
                   className="icon-btn"
                   title="Add bill row"
                   aria-label={`Add bill row to ${section.title}`}
+                  disabled={createItem.isPending}
                   onClick={() => createItem.mutate(section)}
                 >
                   <ListPlus size={14} />
@@ -274,13 +297,15 @@ export function BOQPanel({
               <Fragment key={item.id}>
                 <ItemRow
                   item={item}
+                  focusDescription={item.id === focusItemId}
+                  onDescriptionFocused={clearFocusItem}
                   selected={item.id === selectedItemId}
                   onSelect={() => onSelectItem(item.id)}
                   onEditQuantity={() => {
                     onSelectItem(item.id)
                     setEditingQty((current) => (current === item.id ? null : item.id))
                   }}
-                  onUpdate={(patch) => updateItem.mutate({ itemId: item.id, patch })}
+                  onUpdate={(patch) => handled(updateItem.mutateAsync({ itemId: item.id, patch }))}
                   onDelete={() =>
                     setPendingDelete({
                       kind: 'item',
@@ -338,8 +363,8 @@ export function BOQPanel({
                   <QuantityEditor
                     item={item}
                     onCancel={() => setEditingQty(null)}
-                    onSave={(patch) => {
-                      updateItem.mutate({ itemId: item.id, patch })
+                    onSave={async (patch) => {
+                      await updateItem.mutateAsync({ itemId: item.id, patch })
                       setEditingQty(null)
                     }}
                   />
@@ -382,6 +407,8 @@ export function BOQPanel({
 
 function ItemRow({
   item,
+  focusDescription,
+  onDescriptionFocused,
   selected,
   onSelect,
   onEditQuantity,
@@ -389,10 +416,12 @@ function ItemRow({
   onDelete,
 }: {
   item: BOQItem
+  focusDescription: boolean
+  onDescriptionFocused: () => void
   selected: boolean
   onSelect: () => void
   onEditQuantity: () => void
-  onUpdate: (patch: Parameters<typeof api.updateItem>[1]) => void
+  onUpdate: (patch: Parameters<typeof api.updateItem>[1]) => Promise<unknown>
   onDelete: () => void
 }) {
   return (
@@ -405,12 +434,14 @@ function ItemRow({
         if (event.key === 'Enter' && event.target === event.currentTarget) onSelect()
       }}
       tabIndex={-1}
+      data-item-id={item.id}
     >
       <div className="cell" role="cell">
         <EditableCell
           value={item.code}
           ariaLabel={`Item number for ${item.description || 'bill row'}`}
           maxLength={30}
+          gridColumn="code"
           onCommit={(code) => onUpdate({ code })}
         />
       </div>
@@ -420,6 +451,9 @@ function ItemRow({
           ariaLabel={`Description for item ${item.code || ''}`}
           placeholder="Describe the work"
           maxLength={500}
+          gridColumn="description"
+          autoFocus={focusDescription}
+          onAutoFocused={onDescriptionFocused}
           onCommit={(description) => onUpdate({ description })}
         />
       </div>
@@ -428,6 +462,8 @@ function ItemRow({
           value={item.unit}
           ariaLabel={`Unit for item ${item.code || ''}`}
           maxLength={20}
+          required
+          gridColumn="unit"
           onCommit={(unit) => onUpdate({ unit })}
         />
       </div>
@@ -455,6 +491,8 @@ function ItemRow({
           value={item.rate ?? ''}
           ariaLabel={`Rate for item ${item.code || ''}`}
           placeholder="—"
+          inputMode="decimal"
+          gridColumn="rate"
           onCommit={(rate) => onUpdate({ rate: rate.trim() === '' ? null : rate.trim() })}
         />
       </div>
@@ -486,8 +524,9 @@ function QuantityEditor({
 }: {
   item: BOQItem
   onCancel: () => void
-  onSave: (patch: Parameters<typeof api.updateItem>[1]) => void
+  onSave: (patch: Parameters<typeof api.updateItem>[1]) => Promise<unknown>
 }) {
+  const [saving, setSaving] = useState(false)
   const [adjustment, setAdjustment] = useState(
     item.quantity_adjustment === '0.000' ? '' : item.quantity_adjustment,
   )
@@ -496,30 +535,68 @@ function QuantityEditor({
   const [overrideReason, setOverrideReason] = useState(item.override_reason)
   const [localError, setLocalError] = useState<string | null>(null)
 
+  const save = async (patch: Parameters<typeof api.updateItem>[1]) => {
+    setSaving(true)
+    setLocalError(null)
+    try {
+      await onSave(patch)
+    } catch (cause) {
+      // Keep the editor open with the user's input so nothing typed is lost.
+      setLocalError(cause instanceof Error ? cause.message : 'The quantity could not be saved.')
+    } finally {
+      setSaving(false)
+    }
+  }
+
   const submit = () => {
-    if (override.trim() !== '' && overrideReason.trim() === '') {
+    const adjustmentValue = adjustment.trim()
+    const overrideValue = override.trim()
+    if (adjustmentValue !== '' && !Number.isFinite(Number(adjustmentValue.replace(/,/g, '')))) {
+      setLocalError('The adjustment must be a number.')
+      return
+    }
+    if (overrideValue !== '' && !Number.isFinite(Number(overrideValue.replace(/,/g, '')))) {
+      setLocalError('The override must be a number.')
+      return
+    }
+    if (overrideValue !== '' && overrideReason.trim() === '') {
       setLocalError('A reason is required when overriding the linked count.')
       return
     }
-    if (adjustment.trim() !== '' && adjustmentReason.trim() === '') {
+    if (adjustmentValue !== '' && Number(adjustmentValue) !== 0 && adjustmentReason.trim() === '') {
       setLocalError('Explain the adjustment so it stays auditable.')
       return
     }
-    if ((override.trim() !== '' && Number(override) < 0) || (adjustment.trim() !== '' && Number(adjustment) < 0)) {
-      setLocalError('Quantities cannot be negative.')
+    if (overrideValue !== '' && Number(overrideValue) < 0) {
+      setLocalError('An override quantity cannot be negative.')
       return
     }
-    onSave({
-      quantity_adjustment: adjustment.trim() === '' ? '0' : adjustment.trim(),
+    void save({
+      quantity_adjustment: adjustmentValue === '' ? '0' : adjustmentValue,
       adjustment_reason: adjustmentReason.trim(),
-      override_quantity: override.trim() === '' ? null : override.trim(),
+      override_quantity: overrideValue === '' ? null : overrideValue,
       override_reason: overrideReason.trim(),
-      reason: override.trim() !== '' ? overrideReason.trim() : adjustmentReason.trim(),
+      reason: overrideValue !== '' ? overrideReason.trim() : adjustmentReason.trim(),
     })
   }
 
   return (
-    <div className="quantity-editor" onClick={(event) => event.stopPropagation()}>
+    <div
+      className="quantity-editor"
+      onClick={(event) => event.stopPropagation()}
+      onKeyDown={(event) => {
+        if (event.key === 'Escape') {
+          event.preventDefault()
+          event.stopPropagation()
+          onCancel()
+        } else if (event.key === 'Enter' && (event.target as HTMLElement).tagName === 'INPUT') {
+          event.preventDefault()
+          submit()
+        }
+      }}
+      role="group"
+      aria-label={`Quantity for ${item.description || item.code || 'bill row'}`}
+    >
       <div className="qe-summary">
         <span>
           Linked <strong>{item.linked_count}</strong>
@@ -592,8 +669,9 @@ function QuantityEditor({
           <button
             type="button"
             className="btn btn-sm"
+            disabled={saving}
             onClick={() =>
-              onSave({
+              void save({
                 override_quantity: null,
                 override_reason: '',
                 quantity_adjustment: adjustment.trim() === '' ? '0' : adjustment.trim(),
@@ -609,8 +687,8 @@ function QuantityEditor({
         <button type="button" className="btn btn-sm" onClick={onCancel}>
           Cancel
         </button>
-        <button type="button" className="btn btn-sm btn-primary" onClick={submit}>
-          Save quantity
+        <button type="button" className="btn btn-sm btn-primary" onClick={submit} disabled={saving}>
+          {saving ? 'Saving…' : 'Save quantity'}
         </button>
       </div>
     </div>

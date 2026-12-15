@@ -144,14 +144,19 @@ class SectionPatch(Schema):
     sort_order: int | None = None
 
 
+# Money and quantities accept JSON strings (preferred, exact) or integers.
+# Floats are rejected so binary rounding can never reach a bill amount.
+DecimalInput = str | int | None
+
+
 class ItemIn(Schema):
     code: str = ""
     description: str = ""
     unit: str = "No."
-    rate: str | None = None
-    quantity_adjustment: str = "0"
+    rate: DecimalInput = None
+    quantity_adjustment: str | int = "0"
     adjustment_reason: str = ""
-    override_quantity: str | None = None
+    override_quantity: DecimalInput = None
     override_reason: str = ""
     sort_order: int = 0
 
@@ -160,10 +165,10 @@ class ItemPatch(Schema):
     code: str | None = None
     description: str | None = None
     unit: str | None = None
-    rate: str | None = None
-    quantity_adjustment: str | None = None
+    rate: DecimalInput = None
+    quantity_adjustment: DecimalInput = None
     adjustment_reason: str | None = None
-    override_quantity: str | None = None
+    override_quantity: DecimalInput = None
     override_reason: str | None = None
     sort_order: int | None = None
     reason: str | None = None

@@ -82,7 +82,8 @@ def parse_pdf_upload(uploaded_file) -> ParsedPdf:
     pages: list[PageInfo] = []
     for index, page in enumerate(reader.pages, start=1):
         try:
-            box = page.mediabox
+            # PDF.js displays the CropBox (which defaults to the MediaBox).
+            box = page.cropbox
             width = float(box.width)
             height = float(box.height)
         except (PdfReadError, ValueError, KeyError, TypeError) as exc:

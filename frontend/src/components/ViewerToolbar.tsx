@@ -15,6 +15,7 @@ import { api } from '../api/client'
 import { useInvalidateWorkspace } from '../api/queries'
 import type { Sheet, Tool } from '../api/types'
 import { formatPercent } from '../lib/coordinates'
+import { handled } from '../lib/async'
 import { EditableCell, type ToastKind } from './ui'
 
 export function ViewerToolbar({
@@ -88,7 +89,7 @@ export function ViewerToolbar({
           placeholder="Sheet no."
           className="sheet-input code"
           maxLength={50}
-          onCommit={(sheet_number) => updateSheet.mutate({ sheet_number })}
+          onCommit={(sheet_number) => handled(updateSheet.mutateAsync({ sheet_number }))}
         />
         <EditableCell
           value={sheet.title}
@@ -96,7 +97,7 @@ export function ViewerToolbar({
           placeholder="Sheet title"
           className="sheet-input title"
           maxLength={200}
-          onCommit={(title) => updateSheet.mutate({ title })}
+          onCommit={(title) => handled(updateSheet.mutateAsync({ title }))}
         />
         <EditableCell
           value={sheet.revision}
@@ -104,7 +105,7 @@ export function ViewerToolbar({
           placeholder="Rev"
           className="sheet-input rev"
           maxLength={50}
-          onCommit={(revision) => updateSheet.mutate({ revision })}
+          onCommit={(revision) => handled(updateSheet.mutateAsync({ revision }))}
         />
       </div>
 

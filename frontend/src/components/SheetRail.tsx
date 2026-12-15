@@ -1,5 +1,7 @@
 import { Fragment, useEffect, useRef } from 'react'
+import type { RenderTask } from 'pdfjs-dist'
 import type { Drawing, Sheet } from '../api/types'
+import { canvasPixelRatio, effectiveRotation } from '../lib/coordinates'
 import { usePdfDocument } from '../lib/pdf'
 
 export function SheetRail({
@@ -48,33 +50,38 @@ function SheetThumbnail({
   useEffect(() => {
     if (!document || !canvasRef.current) return
     let cancelled = false
+    let task: RenderTask | null = null
     ;(async () => {
       try {
         const page = await document.getPage(sheet.page_number)
         if (cancelled || !canvasRef.current) return
-        const base = page.getViewport({ scale: 1, rotation: 0 })
-        const scale = 68 / base.width
-        const viewport = page.getViewport({ scale, rotation: sheet.rotation })
-        const dpr = Math.min(window.devicePixelRatio || 1, 2)
+        const rotation = effectiveRotation(page.rotate, sheet.rotation)
+        const base = page.getViewport({ scale: 1, rotation })
+        const viewport = page.getViewport({ scale: 68 / base.width, rotation })
+        const ratio = canvasPixelRatio(viewport.width, viewport.height, window.devicePixelRatio)
         const canvas = canvasRef.current
-        canvas.width = Math.max(1, Math.round(viewport.width * dpr))
-        canvas.height = Math.max(1, Math.round(viewport.height * dpr))
+        canvas.width = Math.max(1, Math.floor(viewport.width * ratio))
+        canvas.height = Math.max(1, Math.floor(viewport.height * ratio))
         canvas.style.width = '100%'
         canvas.style.height = 'auto'
         const context = canvas.getContext('2d')
         if (!context) return
-        context.save()
         context.fillStyle = '#ffffff'
         context.fillRect(0, 0, canvas.width, canvas.height)
-        context.restore()
-        await page.render({ canvas, canvasContext: context, viewport, transform: dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : undefined })
-          .promise
+        task = page.render({
+          canvas,
+          canvasContext: context,
+          viewport,
+          transform: ratio !== 1 ? [ratio, 0, 0, ratio, 0, 0] : undefined,
+        })
+        await task.promise
       } catch {
-        /* the main stage reports rendering failures */
+        /* cancelled or unreadable; the main stage reports rendering failures */
       }
     })()
     return () => {
       cancelled = true
+      task?.cancel()
     }
   }, [document, sheet.page_number, sheet.rotation])
 

@@ -168,3 +168,28 @@ Layout review and fixes:
 - One implementation commit on that branch, dated 15 December 2026. See `git log`.
 - Working tree clean after the commit; ignored local files are `backend/.venv/`, `backend/db.sqlite3`, `backend/media/`, `frontend/node_modules/` and `frontend/dist/`.
 - No remote is configured; nothing was pushed, published or deployed.
+
+## Engineering review (15 December 2026)
+
+Task: review the Day 1 implementation against `docs/day-1.md`, test every workflow in the running app, fix every reproducible defect within Day 1 scope, and add regression tests. Full report: [docs/day-1-acceptance.md](day-1-acceptance.md).
+
+Method:
+- Probed every API edge case against throwaway SQLite databases (`GRANDEE_DB_PATH` / `GRANDEE_MEDIA_ROOT` in the scratch directory). One early probe ran against the dev database by mistake; its `probe` project was deleted through the API immediately.
+- Generated test PDFs (offset MediaBox, intrinsic `/Rotate 90`, A1) and measured marker-to-feature alignment in Chromium.
+- Drove a 37-check Playwright audit of every button, shortcut, empty state and error state against the live servers.
+- Measured API query counts and latency on a dataset of 3 drawings, 60 sheets, 3,000 markers and 300 rows.
+
+Decisions:
+- Coordinates are now normalised against the PDF.js page box (`page.view`, i.e. the CropBox), and display rotation includes the page's intrinsic `/Rotate`. Sample-like PDFs (box origin 0,0, no `/Rotate`) are unaffected, so no data migration was needed.
+- Money and quantity input that doesn't fit the column is rejected, not rounded. Floats in JSON are refused; strings and integers are accepted.
+- Cross-origin writes are refused by `LoopbackOriginMiddleware` (the API has no auth and must not be writable from other web pages).
+- `pycel` added as a pinned **test-only** dependency (`requirements-dev.txt`, `[dependency-groups] dev`) so Excel formulas are recalculated by an independent engine. No Excel/LibreOffice is available here.
+- The browser audit scripts stay outside the repository; they depend on live servers and a local Playwright install.
+
+Results:
+- 37 defects fixed (D-1 … D-37 in the report), including Escape saving instead of cancelling, a dropped redo, overlapping PDF.js renders blanking the viewer, a "Try again" button that did nothing, CSRF against the loopback API, 500s on non-finite numbers, and N+1 queries (131 → 4 on project detail, 308 → 8 on export).
+- Backend: `manage.py test core` → **58 passed** (was 27).
+- Frontend: `npm test` → **24 passed** (was 6); `npx tsc -b` clean; `npm run build` passed.
+- Browser: final audit **37/37 passed**; the Day 1 §5 script rerun gives 640,000 → 555,000 (D01 255,000) → undo 640,000; exported workbook recalculated by pycel to 640,000.
+
+Untested: Excel/LibreOffice recalculation (pycel used instead), PostgreSQL, Windows setup.

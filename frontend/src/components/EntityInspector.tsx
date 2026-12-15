@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
   CheckCircle2,
   History,
@@ -30,7 +30,7 @@ interface EntityInspectorProps {
   sections: BOQSection[]
   activeItem: BOQItem | null
   summary: ItemSummary | undefined
-  onUpdate: (entityId: string, patch: EntityPatch) => void
+  onUpdate: (entityId: string, patch: EntityPatch) => unknown
   onRequestDelete: (entity: Entity) => void
   onVerifyItem: (itemId: string) => void
   onOpenSheet: (sheetId: string) => void
@@ -131,6 +131,24 @@ export function EntityInspector({
   )
 }
 
+/**
+ * A rejected change must not leave a <select> showing the refused option:
+ * React only re-renders on state change, so restore the DOM value directly.
+ */
+function selectChange(
+  event: React.ChangeEvent<HTMLSelectElement>,
+  previous: string,
+  update: (value: string) => unknown,
+) {
+  const element = event.currentTarget
+  const result = update(element.value)
+  if (result && typeof (result as Promise<unknown>).then === 'function') {
+    ;(result as Promise<unknown>).catch(() => {
+      element.value = previous
+    })
+  }
+}
+
 function EntityFields({
   entity,
   sheet,
@@ -171,7 +189,9 @@ function EntityFields({
             id={`type-${entity.id}`}
             className="select"
             value={entity.entity_type_id}
-            onChange={(event) => onUpdate(entity.id, { entity_type_id: event.target.value })}
+            onChange={(event) =>
+              selectChange(event, entity.entity_type_id, (value) => onUpdate(entity.id, { entity_type_id: value }))
+            }
           >
             {entityTypes.map((type) => (
               <option key={type.id} value={type.id}>
@@ -186,10 +206,12 @@ function EntityFields({
             Reference label
           </label>
           <EditableCell
+            id={`label-${entity.id}`}
             value={entity.label}
             ariaLabel="Marker reference label"
             className="input"
             maxLength={100}
+            required
             onCommit={(label) => onUpdate(entity.id, { label })}
           />
         </div>
@@ -230,7 +252,9 @@ function EntityFields({
             id={`link-${entity.id}`}
             className="select"
             value={entity.boq_item_id ?? ''}
-            onChange={(event) => onUpdate(entity.id, { boq_item_id: event.target.value || null })}
+            onChange={(event) =>
+              selectChange(event, entity.boq_item_id ?? '', (value) => onUpdate(entity.id, { boq_item_id: value || null }))
+            }
           >
             <option value="">Not linked</option>
             {sections.map((section) => (
@@ -268,7 +292,9 @@ function EntityFields({
             id={`verify-${entity.id}`}
             className="select"
             value={entity.verification}
-            onChange={(event) => onUpdate(entity.id, { verification: event.target.value })}
+            onChange={(event) =>
+              selectChange(event, entity.verification, (value) => onUpdate(entity.id, { verification: value }))
+            }
           >
             <option value="unverified">Unverified</option>
             <option value="verified">Verified on drawing</option>
@@ -293,9 +319,10 @@ function NotesField({
 }: {
   entityId: string
   value: string
-  onCommit: (value: string) => void
+  onCommit: (value: string) => unknown
 }) {
   const [draft, setDraft] = useState(value)
+  const cancelling = useRef(false)
   useEffect(() => setDraft(value), [value])
   return (
     <textarea
@@ -304,12 +331,19 @@ function NotesField({
       value={draft}
       onChange={(event) => setDraft(event.target.value)}
       onBlur={() => {
+        if (cancelling.current) {
+          cancelling.current = false
+          return
+        }
         if (draft !== value) onCommit(draft)
       }}
       onKeyDown={(event) => {
         if (event.key === 'Escape') {
+          event.stopPropagation()
+          cancelling.current = true
           setDraft(value)
           event.currentTarget.blur()
+          cancelling.current = false
         }
       }}
     />

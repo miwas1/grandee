@@ -74,8 +74,29 @@ def _resolve_item(entity_type: EntityType, sheet: Sheet, boq_item_id: str | None
 
 
 def _auto_label(entity_type: EntityType, sheet: Sheet) -> str:
-    count = Entity.objects.filter(sheet=sheet, entity_type=entity_type).count()
-    return f"{entity_type.code}-{count + 1}"
+    """Next unused ``CODE-n`` label on this sheet; never reuses a live label."""
+    prefix = f"{entity_type.code}-"
+    used = Entity.objects.filter(sheet=sheet, label__startswith=prefix).values_list(
+        "label", flat=True
+    )
+    highest = 0
+    for label in used:
+        suffix = label[len(prefix):]
+        if suffix.isdigit():
+            highest = max(highest, int(suffix))
+    return f"{prefix}{highest + 1}"
+
+
+def _is_wall(entity_type: EntityType) -> bool:
+    return entity_type.category == EntityType.Category.WALL
+
+
+def _check_source(source: str) -> str:
+    if source not in Entity.Source.values:
+        raise InvalidEntity(
+            "Unknown source. Use one of: " + ", ".join(Entity.Source.values) + "."
+        )
+    return source
 
 
 @transaction.atomic
@@ -92,7 +113,8 @@ def create_entity(
     source: str = Entity.Source.MANUAL,
 ) -> Entity:
     project = sheet.drawing.project
-    is_wall = entity_type.category == EntityType.Category.WALL
+    source = _check_source(source)
+    is_wall = _is_wall(entity_type)
     if is_wall:
         cleaned_points = _check_points(points or [])
         if len(cleaned_points) < 2:
@@ -149,19 +171,35 @@ def update_entity(
     changed = False
 
     if entity_type is not None and entity_type.id != entity.entity_type_id:
+        if _is_wall(entity_type) != _is_wall(entity.entity_type):
+            raise InvalidEntity(
+                "A point marker cannot be reclassified as a wall run (or the reverse). "
+                "Remove it and trace the correct type."
+            )
         entity.entity_type = entity_type
         changed = True
     if label is not None:
-        entity.label = label.strip()
+        new_label = label.strip()
+        if not new_label:
+            raise InvalidEntity("A marker needs a reference label.")
+        entity.label = new_label
         changed = True
+    point_marker = not _is_wall(entity.entity_type)
     if x is not ...:
+        if x is None and point_marker:
+            raise InvalidEntity("A marker needs x and y page coordinates.")
         entity.x = _check_unit(x, "x")
         changed = True
     if y is not ...:
+        if y is None and point_marker:
+            raise InvalidEntity("A marker needs x and y page coordinates.")
         entity.y = _check_unit(y, "y")
         changed = True
     if points is not ...:
-        entity.points = _check_points(points or [])
+        cleaned = _check_points(points or [])
+        if not point_marker and len(cleaned) < 2:
+            raise InvalidEntity("Trace at least two points for a wall.")
+        entity.points = cleaned
         changed = True
     if notes is not None:
         entity.notes = notes.strip()
@@ -177,7 +215,8 @@ def update_entity(
             entity.boq_item = item
             changed = True
 
-    if not changed:
+    after = history.entity_snapshot(entity)
+    if not changed or after == before:
         return entity
     entity.save()
     history.record(

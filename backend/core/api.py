@@ -6,7 +6,8 @@ from decimal import Decimal
 from uuid import UUID
 
 from django.db import transaction
-from django.db.models import Count, Q
+from django.db.models import F, Func, IntegerField, OuterRef, Subquery
+from django.db.models.functions import Coalesce
 from django.http import FileResponse, HttpResponse
 from django.shortcuts import get_object_or_404
 from ninja import File, Form, NinjaAPI
@@ -52,7 +53,44 @@ from core.services.export import build_workbook
 api = NinjaAPI(title="Grandee API", version="0.1.0", urls_namespace="grandee")
 
 
+def _annotated_sheets(queryset):
+    entity_count = (
+        Entity.objects.filter(sheet=OuterRef("pk")).order_by().values("sheet")
+        .annotate(total=Func(F("pk"), function="COUNT", output_field=IntegerField())).values("total")[:1]
+    )
+    linked_count = (
+        Entity.objects.filter(sheet=OuterRef("pk"), boq_item__isnull=False)
+        .order_by().values("sheet")
+        .annotate(total=Func(F("pk"), function="COUNT", output_field=IntegerField())).values("total")[:1]
+    )
+    return queryset.annotate(
+        entity_count=Coalesce(Subquery(entity_count), 0),
+        linked_count=Coalesce(Subquery(linked_count), 0),
+    )
+
+
+def _annotated_projects(queryset):
+    def count(model, path):
+        return Coalesce(
+            Subquery(
+                model.objects.filter(**{path: OuterRef("pk")})
+                .order_by().values(path)
+                .annotate(total=Func(F("pk"), function="COUNT", output_field=IntegerField())).values("total")[:1]
+            ),
+            0,
+        )
+
+    return queryset.annotate(
+        drawing_count=count(Drawing, "project"),
+        sheet_count=count(Sheet, "drawing__project"),
+        entity_count=count(Entity, "sheet__drawing__project"),
+        item_count=count(BOQItem, "section__project"),
+    )
+
+
 def _sheet_payload(sheet: Sheet) -> dict:
+    if not hasattr(sheet, "entity_count"):
+        sheet = _annotated_sheets(Sheet.objects.filter(pk=sheet.pk)).get()
     return {
         "id": str(sheet.id),
         "drawing_id": str(sheet.drawing_id),
@@ -65,19 +103,14 @@ def _sheet_payload(sheet: Sheet) -> dict:
         "rotation": sheet.rotation,
         "display_name": sheet.display_name,
         "full_label": sheet.full_label,
-        "entity_count": getattr(sheet, "entity_count", sheet.entities.count()),
-        "linked_count": getattr(
-            sheet, "linked_count", sheet.entities.filter(boq_item__isnull=False).count()
-        ),
+        "entity_count": sheet.entity_count,
+        "linked_count": sheet.linked_count,
     }
 
 
 def _drawing_payload(drawing: Drawing, sheets=None) -> dict:
     if sheets is None:
-        sheets = drawing.sheets.annotate(
-            entity_count=Count("entities"),
-            linked_count=Count("entities", filter=Q(entities__boq_item__isnull=False)),
-        ).all()
+        sheets = _annotated_sheets(drawing.sheets.all()).order_by("page_number")
     return {
         "id": str(drawing.id),
         "project_id": str(drawing.project_id),
@@ -92,6 +125,8 @@ def _drawing_payload(drawing: Drawing, sheets=None) -> dict:
 
 
 def _project_payload(project: Project, include_drawings: bool = False) -> dict:
+    if not hasattr(project, "drawing_count"):
+        project = _annotated_projects(Project.objects.filter(pk=project.pk)).get()
     payload = {
         "id": str(project.id),
         "name": project.name,
@@ -101,27 +136,20 @@ def _project_payload(project: Project, include_drawings: bool = False) -> dict:
         "created_at": project.created_at.isoformat(),
         "updated_at": project.updated_at.isoformat(),
         "drawings": [],
-        "drawing_count": getattr(project, "drawing_count", project.drawings.count()),
-        "sheet_count": getattr(project, "sheet_count", Sheet.objects.filter(drawing__project=project).count()),
-        "entity_count": getattr(
-            project, "entity_count", Entity.objects.filter(sheet__drawing__project=project).count()
-        ),
-        "item_count": getattr(
-            project, "item_count", BOQItem.objects.filter(section__project=project).count()
-        ),
+        "drawing_count": project.drawing_count,
+        "sheet_count": project.sheet_count,
+        "entity_count": project.entity_count,
+        "item_count": project.item_count,
     }
     if include_drawings:
-        drawings = project.drawings.prefetch_related(
-            "sheets__entities",
-        ).order_by("created_at")
+        drawings = list(project.drawings.order_by("created_at"))
+        sheets_by_drawing: dict = {drawing.id: [] for drawing in drawings}
+        for sheet in _annotated_sheets(
+            Sheet.objects.filter(drawing__project=project)
+        ).order_by("drawing_id", "page_number"):
+            sheets_by_drawing[sheet.drawing_id].append(sheet)
         payload["drawings"] = [
-            _drawing_payload(
-                drawing,
-                sheets=drawing.sheets.annotate(
-                    entity_count=Count("entities"),
-                    linked_count=Count("entities", filter=Q(entities__boq_item__isnull=False)),
-                ).all(),
-            )
+            _drawing_payload(drawing, sheets=sheets_by_drawing[drawing.id])
             for drawing in drawings
         ]
     return payload
@@ -132,12 +160,7 @@ def _project_payload(project: Project, include_drawings: bool = False) -> dict:
 # --------------------------------------------------------------------------
 @api.get("/projects", response=list[ProjectOut])
 def list_projects(request):
-    projects = Project.objects.annotate(
-        drawing_count=Count("drawings", distinct=True),
-        sheet_count=Count("drawings__sheets", distinct=True),
-        entity_count=Count("drawings__sheets__entities", distinct=True),
-        item_count=Count("sections__items", distinct=True),
-    ).order_by("-updated_at")
+    projects = _annotated_projects(Project.objects.all()).order_by("-updated_at")
     return [_project_payload(project) for project in projects]
 
 
@@ -248,13 +271,14 @@ def delete_drawing(request, drawing_id: UUID):
     drawing = get_object_or_404(Drawing, id=drawing_id)
     project = drawing.project
     file_name = drawing.file.name if drawing.file else ""
-    entity_ids = [
-        str(value)
-        for value in Entity.objects.filter(sheet__drawing=drawing).values_list(
-            "id", flat=True
-        )
-    ]
+    linked = Entity.objects.filter(sheet__drawing=drawing)
+    entity_ids = [str(value) for value in linked.values_list("id", flat=True)]
+    affected_items = set(
+        linked.exclude(boq_item__isnull=True).values_list("boq_item_id", flat=True)
+    )
     drawing.delete()
+    # Removing evidence changes counts: bill rows must be re-verified.
+    history_service.invalidate_items(affected_items)
     if file_name:
         drawing_storage_delete(file_name)
     # Undo snapshots for removed occurrences are no longer applicable.
@@ -482,15 +506,13 @@ def delete_section(request, section_id: UUID):
 def create_item(request, section_id: UUID, payload: ItemIn):
     section = get_object_or_404(BOQSection.objects.select_related("project"), id=section_id)
     try:
-        rate = boq_service.parse_decimal(payload.rate, "Rate")
-        if rate is not None and rate < 0:
-            raise boq_service.InvalidBillValue("Rate cannot be negative.")
-        adjustment = boq_service.parse_decimal(
-            payload.quantity_adjustment, "Quantity adjustment"
-        ) or Decimal("0")
-        override = boq_service.parse_decimal(payload.override_quantity, "Override quantity")
-        if override is not None and override < 0:
-            raise boq_service.InvalidBillValue("Override quantity cannot be negative.")
+        rate = boq_service.parse_rate(payload.rate)
+        adjustment = boq_service.parse_adjustment(payload.quantity_adjustment)
+        override = boq_service.parse_override(payload.override_quantity)
+        if adjustment < 0:
+            raise boq_service.InvalidBillValue(
+                "A new row has no linked markers, so the adjustment cannot be negative."
+            )
         if override is not None and not payload.override_reason.strip():
             raise boq_service.InvalidBillValue(
                 "A reason is required when overriding a quantity."
@@ -509,6 +531,7 @@ def create_item(request, section_id: UUID, payload: ItemIn):
         override_reason=payload.override_reason.strip() if override is not None else "",
         sort_order=payload.sort_order,
     )
+    item.refresh_from_db()
     if adjustment != 0:
         QuantityAdjustment.objects.create(
             item=item,
@@ -583,7 +606,10 @@ def link_entities(request, item_id: UUID, payload: LinkIn):
 @api.post("/items/{item_id}/unlink")
 def unlink_entities(request, item_id: UUID, payload: LinkIn):
     item = get_object_or_404(BOQItem.objects.select_related("section__project"), id=item_id)
-    removed = boq_service.unlink_entities(item, payload.entity_ids)
+    try:
+        removed = boq_service.unlink_entities(item, payload.entity_ids)
+    except boq_service.InvalidBillValue as exc:
+        raise HttpError(400, str(exc))
     return {
         "detail": f"{len(removed)} occurrence(s) unlinked.",
         "item": boq_service.item_payload(item),

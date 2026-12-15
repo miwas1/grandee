@@ -1,9 +1,11 @@
 """Bill of quantities: derivation, totals, adjustments and traceable links."""
 from __future__ import annotations
 
+import uuid
 from decimal import Decimal, InvalidOperation
 
 from django.db import transaction
+from django.db.models import Count, Prefetch
 from django.utils import timezone
 
 from core.models import BOQItem, BOQSection, Entity, Project, QuantityAdjustment
@@ -26,17 +28,61 @@ def quantity_str(value: Decimal | None) -> str | None:
     return None if value is None else f"{value:.3f}"
 
 
-def parse_decimal(raw, field: str) -> Decimal | None:
+# Field limits mirror the model: DecimalField(max_digits=16, decimal_places=...).
+MAX_DIGITS = 16
+MONEY_PLACES = 2
+QUANTITY_PLACES = 3
+
+
+def parse_decimal(
+    raw,
+    field: str,
+    *,
+    places: int = QUANTITY_PLACES,
+    allow_negative: bool = True,
+) -> Decimal | None:
+    """Parse user input into a finite Decimal that fits the database column.
+
+    Rejects NaN/Infinity, values with more decimal places than the column
+    stores (rather than silently rounding), values too large for the column and,
+    optionally, negatives. Negative zero is normalised to zero.
+    """
     if raw is None:
         return None
+    if isinstance(raw, bool):
+        raise InvalidBillValue(f"{field} must be a number.")
     if isinstance(raw, str):
         raw = raw.strip().replace(",", "")
         if raw == "":
             return None
     try:
-        return Decimal(str(raw))
+        value = Decimal(str(raw))
     except (InvalidOperation, ValueError):
         raise InvalidBillValue(f"{field} must be a number.")
+    if not value.is_finite():
+        raise InvalidBillValue(f"{field} must be a finite number.")
+    if value.is_zero():
+        value = Decimal("0")
+    exponent = value.normalize().as_tuple().exponent
+    if isinstance(exponent, int) and -exponent > places:
+        raise InvalidBillValue(f"{field} can have at most {places} decimal places.")
+    if abs(value) >= Decimal(10) ** (MAX_DIGITS - places):
+        raise InvalidBillValue(f"{field} is too large.")
+    if not allow_negative and value < 0:
+        raise InvalidBillValue(f"{field} cannot be negative.")
+    return value
+
+
+def parse_rate(raw) -> Decimal | None:
+    return parse_decimal(raw, "Rate", places=MONEY_PLACES, allow_negative=False)
+
+
+def parse_adjustment(raw) -> Decimal:
+    return parse_decimal(raw, "Quantity adjustment") or Decimal("0")
+
+
+def parse_override(raw) -> Decimal | None:
+    return parse_decimal(raw, "Override quantity", allow_negative=False)
 
 
 def adjustment_payload(adj: QuantityAdjustment) -> dict:
@@ -91,10 +137,13 @@ def section_payload(section: BOQSection) -> dict:
 
 
 def project_boq(project: Project) -> dict:
-    sections = (
-        project.sections.prefetch_related("items__adjustments", "items__entities")
+    items = (
+        BOQItem.objects.annotate(linked_total=Count("entities"))
+        .prefetch_related("adjustments")
         .order_by("sort_order", "created_at")
-        .all()
+    )
+    sections = project.sections.prefetch_related(Prefetch("items", queryset=items)).order_by(
+        "sort_order", "created_at"
     )
     payloads = [section_payload(section) for section in sections]
     total = sum(
@@ -108,15 +157,6 @@ def project_boq(project: Project) -> dict:
         "incomplete": any(section["incomplete"] for section in payloads),
         "currency": project.currency,
     }
-
-
-def _record_item_change(item: BOQItem, action: str, before: dict) -> None:
-    history.record(
-        item.section.project,
-        action,
-        item_before=before,
-        item_after=history.item_snapshot(item),
-    )
 
 
 @transaction.atomic
@@ -134,97 +174,125 @@ def update_item(
     override_reason: str | None = None,
     reason: str | None = None,
 ) -> BOQItem:
-    """Update editable bill fields, recording an undoable snapshot.
+    """Update editable bill fields, recording one undoable snapshot.
 
-    A changed adjustment or override also writes an audit row and invalidates
-    any prior verification.
+    All input is validated before anything is written. Fields whose value does
+    not actually change are ignored, so a no-op save leaves the undo stack and
+    audit trail untouched. A changed adjustment or override writes an audit row
+    and invalidates any prior verification.
     """
-    before = history.item_snapshot(item)
-    changed = False
-    quantity_changed = False
+    # ---- validate everything first -------------------------------------
+    new_rate = parse_rate(rate) if rate is not ... else ...
+    new_adjustment = parse_adjustment(quantity_adjustment) if quantity_adjustment is not ... else ...
+    new_override = parse_override(override_quantity) if override_quantity is not ... else ...
+    if unit is not None and not unit.strip():
+        raise InvalidBillValue("A unit is required (for example No.).")
 
+    adjustment_changes = new_adjustment is not ... and new_adjustment != item.quantity_adjustment
+    override_changes = new_override is not ... and new_override != item.override_quantity
+
+    if adjustment_changes:
+        linked = item.linked_count
+        if Decimal(linked) + new_adjustment < 0:
+            raise InvalidBillValue(
+                f"The adjustment would make the quantity negative ({linked} linked)."
+            )
+
+    effective_override_reason = ""
+    if override_changes and new_override is not None:
+        effective_override_reason = (
+            (override_reason if override_reason is not None else "") or reason or item.override_reason or ""
+        ).strip()
+        if not effective_override_reason:
+            raise InvalidBillValue("A reason is required when overriding a quantity.")
+
+    # ---- apply --------------------------------------------------------
+    before = history.item_snapshot(item)
     if code is not None:
-        item.code = code
-        changed = True
+        item.code = code.strip()
     if description is not None:
-        item.description = description
-        changed = True
+        item.description = description.strip()
     if unit is not None:
-        item.unit = unit
-        changed = True
+        item.unit = unit.strip()
     if sort_order is not None:
         item.sort_order = sort_order
-        changed = True
-    if rate is not ...:
-        parsed_rate = parse_decimal(rate, "Rate")
-        if parsed_rate is not None and parsed_rate < 0:
-            raise InvalidBillValue("Rate cannot be negative.")
-        item.rate = parsed_rate
-        changed = True
-
+    if new_rate is not ...:
+        item.rate = new_rate
     if adjustment_reason is not None:
         item.adjustment_reason = adjustment_reason.strip()
-        changed = True
-    if quantity_adjustment is not ...:
-        new_adjustment = parse_decimal(quantity_adjustment, "Quantity adjustment") or Decimal("0")
-        if new_adjustment != item.quantity_adjustment:
-            QuantityAdjustment.objects.create(
-                item=item,
-                kind=QuantityAdjustment.Kind.ADJUSTMENT,
-                previous_value=item.quantity_adjustment,
-                new_value=new_adjustment,
-                reason=(reason or item.adjustment_reason or "").strip(),
-            )
-            item.quantity_adjustment = new_adjustment
-            changed = True
-            quantity_changed = True
 
-    if override_reason is not None:
+    quantity_changed = False
+    if adjustment_changes:
+        QuantityAdjustment.objects.create(
+            item=item,
+            kind=QuantityAdjustment.Kind.ADJUSTMENT,
+            previous_value=item.quantity_adjustment,
+            new_value=new_adjustment,
+            reason=(item.adjustment_reason or reason or "").strip(),
+        )
+        item.quantity_adjustment = new_adjustment
+        quantity_changed = True
+
+    if override_changes:
+        QuantityAdjustment.objects.create(
+            item=item,
+            kind=QuantityAdjustment.Kind.OVERRIDE,
+            previous_value=item.override_quantity,
+            new_value=new_override,
+            reason=effective_override_reason if new_override is not None else (reason or "Override removed").strip(),
+        )
+        item.override_quantity = new_override
+        item.override_reason = effective_override_reason if new_override is not None else ""
+        quantity_changed = True
+    elif override_reason is not None and item.override_quantity is not None and override_reason.strip():
         item.override_reason = override_reason.strip()
-        changed = True
-    if override_quantity is not ...:
-        new_override = parse_decimal(override_quantity, "Override quantity")
-        if new_override is not None and new_override < 0:
-            raise InvalidBillValue("Override quantity cannot be negative.")
-        if new_override != item.override_quantity:
-            effective_reason = (reason or item.override_reason or "").strip()
-            if new_override is not None and not effective_reason:
-                raise InvalidBillValue(
-                    "A reason is required when overriding a quantity."
-                )
-            QuantityAdjustment.objects.create(
-                item=item,
-                kind=QuantityAdjustment.Kind.OVERRIDE,
-                previous_value=item.override_quantity,
-                new_value=new_override,
-                reason=effective_reason,
-            )
-            item.override_quantity = new_override
-            if new_override is None:
-                item.override_reason = ""
-            else:
-                item.override_reason = effective_reason
-            changed = True
-            quantity_changed = True
 
-    if not changed:
+    after = history.item_snapshot(item)
+    if after == before:
         return item
     item.save()
     if quantity_changed:
         item.invalidate_verification()
-    _record_item_change(item, "bill.update", before)
+    history.record(
+        item.section.project,
+        "bill.update",
+        item_before=before,
+        item_after=history.item_snapshot(item),
+    )
     return item
 
 
+def parse_entity_ids(entity_ids) -> list[str]:
+    """Validate and de-duplicate occurrence IDs from a request body."""
+    if not isinstance(entity_ids, (list, tuple)):
+        raise InvalidBillValue("entity_ids must be a list of occurrence IDs.")
+    cleaned: list[str] = []
+    for raw in entity_ids:
+        try:
+            value = str(uuid.UUID(str(raw)))
+        except (ValueError, TypeError, AttributeError):
+            raise InvalidBillValue(f"{raw!r} is not a valid occurrence ID.")
+        if value not in cleaned:
+            cleaned.append(value)
+    return cleaned
+
+
+@transaction.atomic
 def link_entities(item: BOQItem, entity_ids: list[str]) -> tuple[list[Entity], list[Entity]]:
-    """Link occurrences to a bill row, rejecting occurrences counted elsewhere."""
+    """Link occurrences to a bill row, rejecting occurrences counted elsewhere.
+
+    Rows are locked for the duration of the check so two concurrent requests
+    cannot both claim the same occurrence (on databases that support it).
+    """
     project = item.section.project
+    ids = parse_entity_ids(entity_ids)
     entities = list(
-        Entity.objects.select_related("sheet__drawing__project", "boq_item")
-        .filter(id__in=entity_ids, sheet__drawing__project=project)
+        Entity.objects.select_for_update()
+        .filter(id__in=ids, sheet__drawing__project=project)
+        .order_by("id")
     )
     found = {str(entity.id) for entity in entities}
-    missing = [str(eid) for eid in entity_ids if str(eid) not in found]
+    missing = [eid for eid in ids if eid not in found]
     if missing:
         raise InvalidBillValue(f"Unknown occurrence(s) for this project: {', '.join(missing)}")
 
@@ -240,26 +308,25 @@ def link_entities(item: BOQItem, entity_ids: list[str]) -> tuple[list[Entity], l
 
     to_link = [entity for entity in entities if entity.boq_item_id != item.id]
     linked: list[Entity] = []
-    with transaction.atomic():
-        for entity in to_link:
-            before = history.entity_snapshot(entity)
-            entity.boq_item = item
-            entity.save(update_fields=["boq_item", "updated_at"])
-            history.record(
-                project,
-                "bill.link",
-                entity_before=before,
-                entity_after=history.entity_snapshot(entity),
-            )
-            linked.append(entity)
-        if linked:
-            item.invalidate_verification()
+    for entity in to_link:
+        before = history.entity_snapshot(entity)
+        entity.boq_item = item
+        entity.save(update_fields=["boq_item", "updated_at"])
+        history.record(
+            project,
+            "bill.link",
+            entity_before=before,
+            entity_after=history.entity_snapshot(entity),
+        )
+        linked.append(entity)
+    if linked:
+        item.invalidate_verification()
     return linked, entities
 
 
 def unlink_entities(item: BOQItem, entity_ids: list[str]) -> list[Entity]:
     project = item.section.project
-    entities = list(Entity.objects.filter(id__in=entity_ids, boq_item=item))
+    entities = list(Entity.objects.filter(id__in=parse_entity_ids(entity_ids), boq_item=item))
     with transaction.atomic():
         for entity in entities:
             before = history.entity_snapshot(entity)

@@ -81,15 +81,16 @@ export function useSaving() {
 
 export function useInvalidateWorkspace(projectId: string | null) {
   const queryClient = useQueryClient()
-  return useCallback(() => {
-    queryClient.invalidateQueries({ queryKey: queryKeys.projects })
-    queryClient.invalidateQueries({ queryKey: ['project'] })
-    queryClient.invalidateQueries({ queryKey: ['boq'] })
-    queryClient.invalidateQueries({ queryKey: ['entities'] })
-    queryClient.invalidateQueries({ queryKey: ['project-entities'] })
-    queryClient.invalidateQueries({ queryKey: ['item-summary'] })
-    if (projectId) {
-      queryClient.invalidateQueries({ queryKey: queryKeys.history(projectId) })
-    }
+  return useCallback(async () => {
+    const keys: readonly (readonly string[])[] = [
+      queryKeys.projects,
+      ['project'],
+      ['boq'],
+      ['entities'],
+      ['project-entities'],
+      ['item-summary'],
+      ...(projectId ? [queryKeys.history(projectId)] : []),
+    ]
+    await Promise.all(keys.map((queryKey) => queryClient.invalidateQueries({ queryKey })))
   }, [queryClient, projectId])
 }

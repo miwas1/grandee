@@ -22,6 +22,12 @@ MONEY_FORMAT = "#,##0.00"
 QTY_FORMAT = "#,##0.###"
 
 
+def _natural(label: str) -> tuple:
+    """Sort D01-2 before D01-10."""
+    head, _, tail = (label or "").rpartition("-")
+    return (head, int(tail)) if tail.isdigit() else (label or "", 0)
+
+
 def _literal(cell) -> None:
     """Force user-supplied text to stay literal, never a formula."""
     if cell.value is None:
@@ -103,8 +109,8 @@ def build_workbook(project: Project) -> tuple[bytes, str]:
         "Sheet",
         "Revision",
         "Page",
-        "X (normalised)",
-        "Y (normalised)",
+        "X (0-1 from left)",
+        "Y (0-1 from bottom, PDF)",
         "Source",
         "Verification",
     ]
@@ -134,7 +140,16 @@ def build_workbook(project: Project) -> tuple[bytes, str]:
 
         section_first = current
         for item in section.items.all():
-            entities = list(item.entities.all())
+            entities = sorted(
+                item.entities.all(),
+                key=lambda entity: (
+                    entity.sheet.drawing.created_at,
+                    entity.sheet.page_number,
+                    entity.entity_type.code,
+                    _natural(entity.label),
+                    entity.created_at,
+                ),
+            )
             _literal(boq_sheet.cell(row=current, column=1, value=item.code))
             _literal(boq_sheet.cell(row=current, column=2, value=item.description))
             _literal(boq_sheet.cell(row=current, column=3, value=item.unit))
@@ -207,7 +222,7 @@ def build_workbook(project: Project) -> tuple[bytes, str]:
             boq_sheet.cell(row=current, column=8).number_format = QTY_FORMAT
             boq_sheet.cell(row=current, column=9).number_format = QTY_FORMAT
 
-            for adjustment in item.adjustments.all().order_by("created_at"):
+            for adjustment in sorted(item.adjustments.all(), key=lambda row: row.created_at):
                 _literal(adj_sheet.cell(row=adj_row, column=1, value=item.code))
                 _literal(adj_sheet.cell(row=adj_row, column=2, value=adjustment.kind))
                 if adjustment.previous_value is not None:
