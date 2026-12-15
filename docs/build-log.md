@@ -72,7 +72,7 @@ Decisions:
 - Destructive row/section deletion requires a confirmation dialog.
 
 Commands and results:
-- `manage.py test core.tests.test_boq -v 2` — 12 passed (including cross-drawing aggregation added during review).
+- `manage.py test core.tests.test_boq -v 2` — 9 passed (including cross-drawing aggregation added during review).
 - One test initially failed because the test helper sent form-encoded data to a JSON endpoint; corrected the helper usage, not the application.
 
 ### Milestone 5 — bidirectional integration
@@ -161,3 +161,10 @@ Layout review and fixes:
 | Frontend unit | `npm test` | 6 passed |
 | Frontend build | `npm run build` | passed |
 | Browser acceptance | Playwright against `127.0.0.1:5175` | all steps above passed, no console errors |
+
+## Repository state
+
+- Branch: `day-1-foundation` (created from `master`).
+- One implementation commit on that branch, dated 15 December 2026. See `git log`.
+- Working tree clean after the commit; ignored local files are `backend/.venv/`, `backend/db.sqlite3`, `backend/media/`, `frontend/node_modules/` and `frontend/dist/`.
+- No remote is configured; nothing was pushed, published or deployed.
