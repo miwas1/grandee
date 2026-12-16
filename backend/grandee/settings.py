@@ -17,6 +17,7 @@ INSTALLED_APPS = [
     "django.contrib.contenttypes",
     "django.contrib.staticfiles",
     "core",
+    "grids",
 ]
 
 MIDDLEWARE = [
@@ -76,3 +77,9 @@ MAX_PDF_BYTES = int(os.environ.get("GRANDEE_MAX_PDF_BYTES", 50 * 1024 * 1024))
 DATA_UPLOAD_MAX_MEMORY_SIZE = MAX_PDF_BYTES + (1024 * 1024)
 FILE_UPLOAD_MAX_MEMORY_SIZE = 5 * 1024 * 1024
 DATA_UPLOAD_MAX_NUMBER_FIELDS = 2000
+
+# Grid detection overrides (see grids/detection/config.py for every key).
+GRANDEE_GRID_DETECTION: dict = {}
+# Claude-assisted reading of ambiguous label crops. Off unless explicitly
+# authorised; no model is called at runtime in this build either way.
+GRANDEE_ALLOW_CLAUDE_LABEL_REVIEW = os.environ.get("GRANDEE_ALLOW_CLAUDE_LABEL_REVIEW", "0") == "1"
