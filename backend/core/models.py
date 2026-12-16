@@ -83,6 +83,8 @@ class Sheet(TimeStampedModel):
     sheet_number = models.CharField(max_length=50, blank=True, default="")
     title = models.CharField(max_length=200, blank=True, default="")
     revision = models.CharField(max_length=50, blank=True, default="")
+    # Floor or level shown in references ("Ground Floor"); free text, optional.
+    floor = models.CharField(max_length=100, blank=True, default="")
     width_pt = models.FloatField(default=0)
     height_pt = models.FloatField(default=0)
     rotation = models.PositiveSmallIntegerField(default=0)
@@ -119,6 +121,7 @@ class EntityType(TimeStampedModel):
         DOOR = "door", "Door"
         WINDOW = "window", "Window"
         WALL = "wall", "Wall"
+        AREA = "area", "Area"
         OTHER = "other", "Other"
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
@@ -142,7 +145,8 @@ class Entity(TimeStampedModel):
     ``source`` and ``verification`` keep manually marked, AI-detected and
     verified states separate, so detection can be added later without a schema
     change. Wall runs use ``points`` (normalised polyline); doors and windows
-    use ``x``/``y``. Lengths are deliberately not inferred.
+    use ``x``/``y``; areas use a closed ``points`` polygon. Lengths and areas
+    are deliberately not inferred.
     """
 
     class Source(models.TextChoices):

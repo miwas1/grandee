@@ -53,6 +53,13 @@ from core.services.export import build_workbook
 api = NinjaAPI(title="Grandee API", version="0.1.0", urls_namespace="grandee")
 
 
+def _mount_grids() -> None:
+    # Imported here so the grids app can depend on core models without a cycle.
+    from grids.api import router as grids_router
+
+    api.add_router("/", grids_router)
+
+
 def _annotated_sheets(queryset):
     entity_count = (
         Entity.objects.filter(sheet=OuterRef("pk")).order_by().values("sheet")
@@ -98,6 +105,7 @@ def _sheet_payload(sheet: Sheet) -> dict:
         "sheet_number": sheet.sheet_number,
         "title": sheet.title,
         "revision": sheet.revision,
+        "floor": sheet.floor,
         "width_pt": sheet.width_pt,
         "height_pt": sheet.height_pt,
         "rotation": sheet.rotation,
@@ -297,6 +305,8 @@ def update_sheet(request, sheet_id: UUID, payload: SheetPatch):
         sheet.title = (fields["title"] or "").strip()[:200]
     if "revision" in fields:
         sheet.revision = (fields["revision"] or "").strip()[:50]
+    if "floor" in fields:
+        sheet.floor = (fields["floor"] or "").strip()[:100]
     if "rotation" in fields and fields["rotation"] is not None:
         rotation = int(fields["rotation"]) % 360
         if rotation not in (0, 90, 180, 270):
@@ -672,3 +682,6 @@ def export_workbook(request, project_id: UUID):
     )
     response["Content-Disposition"] = f'attachment; filename="{filename}"'
     return response
+
+
+_mount_grids()

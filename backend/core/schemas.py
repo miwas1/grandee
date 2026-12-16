@@ -25,6 +25,7 @@ class SheetOut(Schema):
     sheet_number: str
     title: str
     revision: str
+    floor: str = ""
     width_pt: float
     height_pt: float
     rotation: int
@@ -38,6 +39,7 @@ class SheetPatch(Schema):
     sheet_number: str | None = None
     title: str | None = None
     revision: str | None = None
+    floor: str | None = None
     rotation: int | None = None
 
 
