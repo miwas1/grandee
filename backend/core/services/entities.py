@@ -1,10 +1,21 @@
 """Manual occurrence marking with stable identifiers and undo support."""
 from __future__ import annotations
 
+from contextlib import nullcontext
+
 from django.db import transaction
+from django.utils import timezone
 
 from core.models import BOQItem, Entity, EntityType, Sheet
 from core.services import history
+
+TAG_MAX = 40
+SUBTYPE_MAX = 40
+ATTRIBUTE_NAME_MAX = 60
+ATTRIBUTE_VALUE_MAX = 300
+ATTRIBUTE_SOURCES = ("user", "drawing", "schedule", "detector")
+# Known attribute names; other names are accepted and preserved verbatim.
+KNOWN_ATTRIBUTES = ("material", "width_mm", "height_mm", "finish", "fire_rating")
 
 
 class InvalidEntity(Exception):
@@ -50,6 +61,7 @@ def entity_payload(entity: Entity) -> dict:
         "x": entity.x,
         "y": entity.y,
         "points": entity.points or [],
+        "bbox": entity.bbox or [],
         "notes": entity.notes,
         "source": entity.source,
         "verification": entity.verification,
@@ -57,6 +69,16 @@ def entity_payload(entity: Entity) -> dict:
         "boq_item_id": str(entity.boq_item_id) if entity.boq_item_id else None,
         "boq_item_code": item.code if item else None,
         "boq_item_description": item.description if item else None,
+        "tag": entity.tag,
+        "subtype": entity.subtype,
+        "attributes": entity.attributes or {},
+        "evidence": entity.evidence or {},
+        "detection_key": entity.detection_key,
+        "analysis_run_id": str(entity.analysis_run_id) if entity.analysis_run_id else None,
+        "duplicate_of_id": str(entity.duplicate_of_id) if entity.duplicate_of_id else None,
+        "rejection_reason": entity.rejection_reason,
+        "boq_assignment": entity.boq_assignment,
+        "verified_at": entity.verified_at.isoformat() if entity.verified_at else None,
         "created_at": entity.created_at.isoformat(),
         "updated_at": entity.updated_at.isoformat(),
     }
@@ -96,6 +118,74 @@ def _min_points(entity_type: EntityType) -> int:
     return 3 if entity_type.category == EntityType.Category.AREA else 2
 
 
+def check_bbox(bbox) -> list[float]:
+    """Validate a normalised symbol boundary [x0, y0, x1, y1]; empty means none."""
+    if bbox in (None, [], ()):
+        return []
+    if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
+        raise InvalidEntity("A symbol boundary needs four normalised coordinates [x0, y0, x1, y1].")
+    values = [_check_unit(v, "boundary") for v in bbox]
+    x0, y0, x1, y1 = values  # type: ignore[misc]
+    if x1 <= x0 or y1 <= y0:
+        raise InvalidEntity("A symbol boundary must have positive width and height.")
+    return [x0, y0, x1, y1]  # type: ignore[list-item]
+
+
+def check_tag(value, field: str = "Tag", limit: int = TAG_MAX) -> str:
+    """Tags and subtypes are short free text; None clears them."""
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise InvalidEntity(f"{field} must be text.")
+    value = value.strip()
+    if len(value) > limit:
+        raise InvalidEntity(f"{field} can be at most {limit} characters.")
+    return value
+
+
+def check_attributes(raw) -> dict:
+    """Validate ``{name: {"value": str, "confirmed": bool, "source": str}}``.
+
+    ``None`` clears all attributes. Unknown attribute names and unknown keys
+    inside an attribute are preserved verbatim. ``confirmed`` defaults to
+    False and ``source`` to ``user`` when omitted.
+    """
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise InvalidEntity("Attributes must be an object of {name: {value, confirmed, source}}.")
+    cleaned: dict = {}
+    for name, spec in raw.items():
+        if not isinstance(name, str) or not name.strip():
+            raise InvalidEntity("Each attribute needs a name.")
+        key = name.strip()
+        if len(key) > ATTRIBUTE_NAME_MAX:
+            raise InvalidEntity(f"Attribute names can be at most {ATTRIBUTE_NAME_MAX} characters.")
+        if not isinstance(spec, dict):
+            raise InvalidEntity(f"Attribute {key} must be an object with value, confirmed and source.")
+        value = spec.get("value")
+        if not isinstance(value, str):
+            raise InvalidEntity(f"Attribute {key} needs a text value.")
+        if len(value) > ATTRIBUTE_VALUE_MAX:
+            raise InvalidEntity(f"Attribute {key} can be at most {ATTRIBUTE_VALUE_MAX} characters.")
+        confirmed = spec.get("confirmed", False)
+        if not isinstance(confirmed, bool):
+            raise InvalidEntity(f"Attribute {key}: confirmed must be true or false.")
+        source = spec.get("source", "user")
+        if source not in ATTRIBUTE_SOURCES:
+            raise InvalidEntity(
+                f"Attribute {key}: source must be one of " + ", ".join(ATTRIBUTE_SOURCES) + "."
+            )
+        cleaned[key] = {**spec, "value": value.strip(), "confirmed": confirmed, "source": source}
+    return cleaned
+
+
+def _check_assignment(value: str) -> str:
+    if value not in Entity.BoqAssignment.values:
+        raise InvalidEntity("Unknown bill assignment. Use '', 'auto' or 'manual'.")
+    return value
+
+
 def _check_source(source: str) -> str:
     if source not in Entity.Source.values:
         raise InvalidEntity(
@@ -116,9 +206,27 @@ def create_entity(
     notes: str = "",
     boq_item_id: str | None = None,
     source: str = Entity.Source.MANUAL,
+    bbox: list | None = None,
+    verification: str = Entity.Verification.UNVERIFIED,
+    confidence: float | None = None,
+    tag: str = "",
+    subtype: str = "",
+    attributes: dict | None = None,
+    evidence: dict | None = None,
+    detection_key: str = "",
+    analysis_run_id=None,
+    boq_assignment: str | None = None,
 ) -> Entity:
     project = sheet.drawing.project
     source = _check_source(source)
+    cleaned_tag = check_tag(tag)
+    cleaned_subtype = check_tag(subtype, "Subtype", SUBTYPE_MAX)
+    cleaned_attributes = check_attributes(attributes)
+    if evidence is not None and not isinstance(evidence, dict):
+        raise InvalidEntity("Evidence must be an object.")
+    cleaned_bbox = check_bbox(bbox)
+    if verification not in Entity.Verification.values:
+        raise InvalidEntity("Unknown verification state.")
     is_wall = _is_wall(entity_type)
     if is_wall:
         cleaned_points = _check_points(points or [])
@@ -139,6 +247,10 @@ def create_entity(
         cleaned_points = []
 
     item = _resolve_item(entity_type, sheet, boq_item_id)
+    if boq_assignment is None:
+        # A row chosen by the caller is a user placement.
+        boq_assignment = Entity.BoqAssignment.MANUAL if item is not None else Entity.BoqAssignment.NONE
+    boq_assignment = _check_assignment(boq_assignment if item is not None else Entity.BoqAssignment.NONE)
     entity = Entity.objects.create(
         sheet=sheet,
         entity_type=entity_type,
@@ -149,6 +261,17 @@ def create_entity(
         notes=notes.strip(),
         source=source,
         boq_item=item,
+        bbox=cleaned_bbox,
+        verification=verification,
+        confidence=confidence,
+        tag=cleaned_tag,
+        subtype=cleaned_subtype,
+        attributes=cleaned_attributes,
+        evidence=evidence or {},
+        detection_key=(detection_key or "")[:64],
+        analysis_run_id=analysis_run_id,
+        boq_assignment=boq_assignment,
+        verified_at=timezone.now() if verification == Entity.Verification.VERIFIED else None,
     )
     history.record(
         project,
@@ -173,7 +296,20 @@ def update_entity(
     notes: str | None = None,
     verification: str | None = None,
     boq_item_id: str | None = ...,
+    tag: str | None = ...,
+    subtype: str | None = ...,
+    attributes: dict | None = ...,
+    bbox: list | None = ...,
+    boq_assignment: str | None = None,
+    rejection_reason: str | None = None,
 ) -> Entity:
+    """Update an occurrence, recording one undoable snapshot.
+
+    ``...`` means "not supplied". Setting ``verification`` to ``verified``
+    stamps ``verified_at`` (kept if it was already verified); any other value
+    clears it. Changing the bill row marks the link ``manual`` unless
+    ``boq_assignment`` is given.
+    """
     project = entity.sheet.drawing.project
     before = history.entity_snapshot(entity)
     previous_item_id = entity.boq_item_id
@@ -223,33 +359,105 @@ def update_entity(
     if notes is not None:
         entity.notes = notes.strip()
         changed = True
+    if tag is not ...:
+        entity.tag = check_tag(tag)
+        changed = True
+    if subtype is not ...:
+        entity.subtype = check_tag(subtype, "Subtype", SUBTYPE_MAX)
+        changed = True
+    if attributes is not ...:
+        entity.attributes = check_attributes(attributes)
+        changed = True
+    if bbox is not ...:
+        entity.bbox = check_bbox(bbox)
+        changed = True
     if verification is not None:
         if verification not in Entity.Verification.values:
             raise InvalidEntity("Unknown verification state.")
+        if verification == Entity.Verification.VERIFIED:
+            if entity.verification != Entity.Verification.VERIFIED or entity.verified_at is None:
+                entity.verified_at = timezone.now()
+        else:
+            entity.verified_at = None
+        if verification != Entity.Verification.REJECTED:
+            entity.rejection_reason = ""
         entity.verification = verification
+        changed = True
+    if rejection_reason is not None:
+        entity.rejection_reason = rejection_reason.strip()[:300]
         changed = True
     if boq_item_id is not ...:
         item = _resolve_item(entity.entity_type, entity.sheet, boq_item_id)
         if (item.id if item else None) != entity.boq_item_id:
             entity.boq_item = item
+            entity.boq_assignment = (
+                Entity.BoqAssignment.MANUAL if item is not None else Entity.BoqAssignment.NONE
+            )
             changed = True
+    if boq_assignment is not None:
+        entity.boq_assignment = _check_assignment(
+            boq_assignment if entity.boq_item_id else Entity.BoqAssignment.NONE
+        )
+        changed = True
 
     after = history.entity_snapshot(entity)
     if not changed or after == before:
         return entity
-    entity.save()
-    history.record(
-        project,
-        "entity.update",
-        entity_before=before,
-        entity_after=history.entity_snapshot(entity),
-    )
-    if entity.boq_item_id:
-        BOQItem.objects.get(id=entity.boq_item_id).invalidate_verification()
-    if previous_item_id and previous_item_id != entity.boq_item_id:
-        old = BOQItem.objects.filter(id=previous_item_id).first()
-        if old:
-            old.invalidate_verification()
+    # A linked occurrence's edit and its bill-row regrouping are one undo step;
+    # an unlinked occurrence keeps its single ungrouped history entry.
+    linked = bool(entity.boq_item_id or previous_item_id)
+    with (history.group() if linked else nullcontext()):
+        entity.save()
+        history.record(
+            project,
+            "entity.update",
+            entity_before=before,
+            entity_after=history.entity_snapshot(entity),
+        )
+        if entity.boq_item_id:
+            BOQItem.objects.get(id=entity.boq_item_id).invalidate_verification()
+        if previous_item_id and previous_item_id != entity.boq_item_id:
+            old = BOQItem.objects.filter(id=previous_item_id).first()
+            if old:
+                old.invalidate_verification()
+        changed_fields = {
+            key
+            for key in (
+                "tag",
+                "subtype",
+                "attributes",
+                "entity_type_id",
+                "verification",
+                "boq_item_id",
+                "boq_assignment",
+            )
+            if before.get(key) != after.get(key)
+        }
+        hook_result = {}
+        if changed_fields:
+            # Lazy import: takeoff imports this module's helpers.
+            from core.services import takeoff as takeoff_service
+
+            hook_result = takeoff_service.after_entity_change(entity, changed_fields)
+            if previous_item_id and previous_item_id != entity.boq_item_id:
+                takeoff_service.refresh_item_flags(previous_item_id)
+        entity.refresh_from_db()
+        # Any linked row is affected by an edit (regrouping, flags, or a move
+        # that changes the grid reference shown in the breakdown/export).
+        affected: list[str] = []
+        for value in (hook_result or {}).get("affected_item_ids") or []:
+            text = str(value)
+            if text not in affected:
+                affected.append(text)
+        if previous_item_id:
+            previous_text = str(previous_item_id)
+            if previous_text not in affected:
+                affected.append(previous_text)
+        if entity.boq_item_id:
+            current_text = str(entity.boq_item_id)
+            if current_text not in affected:
+                affected.append(current_text)
+        entity._takeoff_affected_item_ids = affected
     return entity
 
 

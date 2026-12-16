@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 import os
+from contextlib import nullcontext
 from decimal import Decimal
 from uuid import UUID
 
 from django.db import transaction
 from django.db.models import F, Func, IntegerField, OuterRef, Subquery
 from django.db.models.functions import Coalesce
-from django.http import FileResponse, HttpResponse
+from django.http import FileResponse, HttpResponse, JsonResponse
 from django.shortcuts import get_object_or_404
 from ninja import File, Form, NinjaAPI
 from ninja.errors import HttpError
@@ -60,13 +61,50 @@ def _mount_grids() -> None:
     api.add_router("/", grids_router)
 
 
+def _mount_benchmarks() -> None:
+    from benchmarks.api import router as benchmarks_router
+
+    api.add_router("/", benchmarks_router)
+
+
+def _mount_similarity() -> None:
+    from similarity.api import router as similarity_router
+
+    api.add_router("/", similarity_router)
+
+
+def _mount_analysis() -> None:
+    # analysis depends on core; core only imports it here, at URL setup.
+    from analysis.api import router as analysis_router
+
+    api.add_router("/", analysis_router)
+
+
+def _mount_takeoff() -> None:
+    from core.api_takeoff import router as takeoff_router
+
+    api.add_router("/", takeoff_router)
+    # Static takeoff paths (/entities/merge, /entities/bulk) must match before
+    # the core /entities/{entity_id} pattern, which otherwise answers 405.
+    entry = api._routers.pop()
+    api._routers.insert(0, entry)
+
+
+def _mount_review() -> None:
+    from analysis.review_api import router as review_router
+
+    api.add_router("/", review_router)
+
+
 def _annotated_sheets(queryset):
     entity_count = (
         Entity.objects.filter(sheet=OuterRef("pk")).order_by().values("sheet")
         .annotate(total=Func(F("pk"), function="COUNT", output_field=IntegerField())).values("total")[:1]
     )
+    # Rejected occurrences keep their link as evidence but never count.
     linked_count = (
         Entity.objects.filter(sheet=OuterRef("pk"), boq_item__isnull=False)
+        .exclude(verification=Entity.Verification.REJECTED)
         .order_by().values("sheet")
         .annotate(total=Func(F("pk"), function="COUNT", output_field=IntegerField())).values("total")[:1]
     )
@@ -113,6 +151,7 @@ def _sheet_payload(sheet: Sheet) -> dict:
         "full_label": sheet.full_label,
         "entity_count": sheet.entity_count,
         "linked_count": sheet.linked_count,
+        "counts_toward_quantities": sheet.counts_toward_quantities,
     }
 
 
@@ -312,8 +351,25 @@ def update_sheet(request, sheet_id: UUID, payload: SheetPatch):
         if rotation not in (0, 90, 180, 270):
             raise HttpError(400, "Rotation must be 0, 90, 180 or 270 degrees.")
         sheet.rotation = rotation
+    affected_ids: list[str] = []
+    if "counts_toward_quantities" in fields:
+        if fields["counts_toward_quantities"] is None:
+            raise HttpError(400, "counts_toward_quantities must be true or false.")
+        new_value = bool(fields["counts_toward_quantities"])
+        if new_value != sheet.counts_toward_quantities:
+            affected_ids = [
+                str(value)
+                for value in Entity.objects.filter(
+                    sheet=sheet, boq_item__isnull=False
+                )
+                .values_list("boq_item_id", flat=True)
+                .distinct()
+            ]
+        sheet.counts_toward_quantities = new_value
     sheet.save()
-    return _sheet_payload(sheet)
+    payload = _sheet_payload(sheet)
+    payload["affected_item_ids"] = affected_ids
+    return payload
 
 
 # --------------------------------------------------------------------------
@@ -391,25 +447,64 @@ def list_project_entities(
 
 @api.post("/sheets/{sheet_id}/entities", response=EntityOut)
 def create_entity(request, sheet_id: UUID, payload: EntityIn):
-    sheet = get_object_or_404(Sheet, id=sheet_id)
+    sheet = get_object_or_404(Sheet.objects.select_related("drawing__project"), id=sheet_id)
     entity_type = EntityType.objects.filter(id=payload.entity_type_id).first()
     if entity_type is None:
         raise HttpError(400, "Unknown classification.")
+    from core.services import takeoff as takeoff_service
+
+    project = sheet.drawing.project
+    verification = (
+        payload.verification
+        if payload.verification is not None
+        else Entity.Verification.UNVERIFIED
+    )
+    # "Add missing entity": once the project has generated sections, a new
+    # door/window/opening with no chosen bill row is placed through generation
+    # grouping. Otherwise the existing manual (unlinked) behaviour is kept.
+    auto_place = (
+        not payload.boq_item_id
+        and entity_type.category in takeoff_service.GENERATED_CATEGORIES
+        and project.sections.filter(
+            generated_category__in=takeoff_service.GENERATED_CATEGORIES
+        ).exists()
+    )
+    affected_ids: list[str] = []
     try:
-        entity = entity_service.create_entity(
-            sheet,
-            entity_type,
-            x=payload.x,
-            y=payload.y,
-            points=payload.points,
-            label=payload.label,
-            notes=payload.notes,
-            boq_item_id=payload.boq_item_id,
-            source=payload.source,
-        )
-    except entity_service.InvalidEntity as exc:
+        with (
+            history_service.group()
+            if (auto_place or payload.boq_item_id)
+            else nullcontext()
+        ):
+            entity = entity_service.create_entity(
+                sheet,
+                entity_type,
+                x=payload.x,
+                y=payload.y,
+                points=payload.points,
+                label=payload.label,
+                notes=payload.notes,
+                boq_item_id=payload.boq_item_id,
+                source=payload.source,
+                verification=verification,
+                tag=payload.tag,
+                subtype=payload.subtype,
+                attributes=payload.attributes,
+                bbox=payload.bbox,
+                confidence=payload.confidence,
+            )
+            if auto_place:
+                placement = takeoff_service.place_entity(entity)
+                affected_ids = list(placement.get("affected_item_ids") or [])
+                entity.refresh_from_db()
+            elif payload.boq_item_id:
+                takeoff_service.refresh_item_flags(payload.boq_item_id)
+                affected_ids = [str(payload.boq_item_id)]
+    except (entity_service.InvalidEntity, takeoff_service.InvalidTakeoff) as exc:
         raise HttpError(400, str(exc))
-    return entity_service.entity_payload(entity)
+    result = entity_service.entity_payload(entity)
+    result["affected_item_ids"] = affected_ids
+    return result
 
 
 @api.patch("/entities/{entity_id}", response=EntityOut)
@@ -434,10 +529,18 @@ def update_entity(request, entity_id: UUID, payload: EntityPatch):
             notes=fields.get("notes") if "notes" in fields else None,
             verification=fields.get("verification") if "verification" in fields else None,
             boq_item_id=fields["boq_item_id"] if "boq_item_id" in fields else ...,
+            tag=fields["tag"] if "tag" in fields else ...,
+            subtype=fields["subtype"] if "subtype" in fields else ...,
+            attributes=fields["attributes"] if "attributes" in fields else ...,
+            bbox=fields["bbox"] if "bbox" in fields else ...,
         )
     except entity_service.InvalidEntity as exc:
         raise HttpError(400, str(exc))
-    return entity_service.entity_payload(updated)
+    result = entity_service.entity_payload(updated)
+    result["affected_item_ids"] = list(
+        getattr(updated, "_takeoff_affected_item_ids", []) or []
+    )
+    return result
 
 
 @api.delete("/entities/{entity_id}", response=MessageOut)
@@ -473,6 +576,7 @@ def create_section(request, project_id: UUID, payload: SectionIn):
         "code": section.code,
         "title": section.title,
         "sort_order": section.sort_order,
+        "generated_category": section.generated_category,
         "items": [],
         "subtotal": "0.00",
         "incomplete": False,
@@ -498,6 +602,7 @@ def update_section(request, section_id: UUID, payload: SectionPatch):
         "code": section.code,
         "title": section.title,
         "sort_order": section.sort_order,
+        "generated_category": section.generated_category,
     }
 
 
@@ -506,8 +611,10 @@ def delete_section(request, section_id: UUID):
     section = get_object_or_404(BOQSection, id=section_id)
     project = section.project
     item_ids = [str(value) for value in section.items.values_list("id", flat=True)]
+    section_id_str = str(section.id)
     section.delete()
     history_service.discard_for_items(project, item_ids)
+    history_service.discard_for_sections(project, [section_id_str])
     project.history.filter(undone=True).delete()
     return {"detail": "Section and its bill rows removed."}
 
@@ -673,9 +780,25 @@ def redo(request, project_id: UUID):
 
 
 @api.get("/projects/{project_id}/export.xlsx")
-def export_workbook(request, project_id: UUID):
+def export_workbook(request, project_id: UUID, mode: str = "draft"):
     project = get_object_or_404(Project, id=project_id)
-    content, filename = build_workbook(project)
+    mode = (mode or "draft").strip().lower()
+    if mode not in ("draft", "reviewed"):
+        raise HttpError(400, "mode must be 'draft' or 'reviewed'.")
+    if mode == "reviewed":
+        # Imported lazily: core never imports analysis at module level.
+        from analysis.review import reviewed_export_blockers
+
+        reasons = reviewed_export_blockers(project)
+        if reasons:
+            return JsonResponse(
+                {
+                    "detail": "Reviewed export refused: " + " ".join(reasons),
+                    "reasons": reasons,
+                },
+                status=409,
+            )
+    content, filename = build_workbook(project, mode=mode)
     response = HttpResponse(
         content,
         content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -685,3 +808,8 @@ def export_workbook(request, project_id: UUID):
 
 
 _mount_grids()
+_mount_benchmarks()
+_mount_similarity()
+_mount_analysis()
+_mount_takeoff()
+_mount_review()

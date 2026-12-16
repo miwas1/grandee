@@ -1,6 +1,8 @@
 """Request and response schemas for the Grandee API."""
 from __future__ import annotations
 
+from typing import Any
+
 from ninja import Schema
 
 
@@ -33,6 +35,8 @@ class SheetOut(Schema):
     full_label: str
     entity_count: int = 0
     linked_count: int = 0
+    counts_toward_quantities: bool = True
+    affected_item_ids: list[str] = []
 
 
 class SheetPatch(Schema):
@@ -41,6 +45,7 @@ class SheetPatch(Schema):
     revision: str | None = None
     floor: str | None = None
     rotation: int | None = None
+    counts_toward_quantities: bool | None = None
 
 
 class DrawingOut(Schema):
@@ -97,6 +102,13 @@ class EntityIn(Schema):
     notes: str = ""
     boq_item_id: str | None = None
     source: str = "manual"
+    # Optional for "Add missing entity": verified only when the request asks.
+    verification: str | None = None
+    tag: str = ""
+    subtype: str = ""
+    attributes: Any = None
+    bbox: Any = None
+    confidence: float | None = None
 
 
 class EntityPatch(Schema):
@@ -108,6 +120,12 @@ class EntityPatch(Schema):
     notes: str | None = None
     verification: str | None = None
     boq_item_id: str | None = None
+    tag: str | None = None
+    subtype: str | None = None
+    # Validated by the service (400 on a bad shape) rather than the schema:
+    # {name: {"value": str, "confirmed": bool, "source": str, ...}}.
+    attributes: Any = None
+    bbox: list[float] | None = None
 
 
 class EntityOut(Schema):
@@ -123,6 +141,7 @@ class EntityOut(Schema):
     x: float | None
     y: float | None
     points: list[list[float]]
+    bbox: list[float] = []
     notes: str
     source: str
     verification: str
@@ -130,8 +149,19 @@ class EntityOut(Schema):
     boq_item_id: str | None
     boq_item_code: str | None
     boq_item_description: str | None
+    tag: str = ""
+    subtype: str = ""
+    attributes: dict = {}
+    evidence: dict = {}
+    detection_key: str = ""
+    analysis_run_id: str | None = None
+    duplicate_of_id: str | None = None
+    rejection_reason: str = ""
+    boq_assignment: str = ""
+    verified_at: str | None = None
     created_at: str
     updated_at: str
+    affected_item_ids: list[str] = []
 
 
 class SectionIn(Schema):

@@ -576,8 +576,11 @@ def _entity_order(entity: Entity):
 
 
 def item_references(item: BOQItem) -> dict:
+    # Rejected occurrences keep their link as evidence but never count.
     entities = sorted(
-        item.entities.select_related("sheet__drawing", "entity_type"),
+        item.entities.exclude(verification=Entity.Verification.REJECTED).select_related(
+            "sheet__drawing", "entity_type"
+        ),
         key=_entity_order,
     )
     rows = references_for_entities(entities)
@@ -597,7 +600,9 @@ def item_references(item: BOQItem) -> dict:
 def item_summaries(item_ids) -> dict[str, dict]:
     """Compact per-row reference summary for the bill grid (one query set)."""
     entities = list(
-        Entity.objects.filter(boq_item_id__in=item_ids).select_related("sheet", "entity_type")
+        Entity.objects.filter(boq_item_id__in=item_ids)
+        .exclude(verification=Entity.Verification.REJECTED)
+        .select_related("sheet", "entity_type")
     )
     refs = {r.entity_id: r for r in GridReference.objects.filter(entity__in=entities, is_primary=True).select_related("sheet")}
     labels = _label_map({e.sheet_id for e in entities})
@@ -653,7 +658,9 @@ def issue_references(project: Project, title: str = "", note: str = "") -> Refer
     number = (ReferenceIssue.objects.filter(project=project).aggregate(n=Max("number"))["n"] or 0) + 1
     issue = ReferenceIssue.objects.create(project=project, number=number, title=title.strip()[:200] or f"Issue {number}", note=note.strip()[:500])
     entities = sorted(
-        Entity.objects.filter(sheet__drawing__project=project, boq_item__isnull=False).select_related(
+        Entity.objects.filter(sheet__drawing__project=project, boq_item__isnull=False)
+        .exclude(verification=Entity.Verification.REJECTED)
+        .select_related(
             "sheet__drawing", "entity_type", "boq_item"
         ),
         key=_entity_order,

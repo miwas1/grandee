@@ -5,10 +5,17 @@ import uuid
 from decimal import Decimal, InvalidOperation
 
 from django.db import transaction
-from django.db.models import Count, Prefetch
+from django.db.models import Count, Prefetch, Q
 from django.utils import timezone
 
-from core.models import BOQItem, BOQSection, Entity, Project, QuantityAdjustment
+from core.models import (
+    BOQItem,
+    BOQSection,
+    Entity,
+    Project,
+    QuantityAdjustment,
+    counted_entities_q,
+)
 from core.services import history
 
 
@@ -96,7 +103,50 @@ def adjustment_payload(adj: QuantityAdjustment) -> dict:
     }
 
 
+_VERIFIED = Entity.Verification.VERIFIED
+_UNVERIFIED = Entity.Verification.UNVERIFIED
+_REJECTED = Entity.Verification.REJECTED
+
+
+def count_annotations(prefix: str = "entities") -> dict:
+    """Filtered counts for annotating a BOQItem queryset in one query.
+
+    ``linked_total`` counts every link except rejected ones (the quantity
+    rule); confirmed/pending/rejected split it by verification.
+    """
+    return {
+        "linked_total": Count(prefix, filter=counted_entities_q(f"{prefix}__")),
+        "confirmed_total": Count(prefix, filter=Q(**{f"{prefix}__verification": _VERIFIED})),
+        "pending_total": Count(prefix, filter=Q(**{f"{prefix}__verification": _UNVERIFIED})),
+        "rejected_total": Count(prefix, filter=Q(**{f"{prefix}__verification": _REJECTED})),
+    }
+
+
+def annotated_items(queryset=None):
+    """BOQItem queryset annotated with linked/confirmed/pending/rejected counts."""
+    queryset = BOQItem.objects.all() if queryset is None else queryset
+    return queryset.annotate(**count_annotations())
+
+
+def verification_counts(item: BOQItem) -> dict[str, int]:
+    """Confirmed, pending and rejected link counts (annotated or one query)."""
+    data = item.__dict__
+    if all(key in data for key in ("confirmed_total", "pending_total", "rejected_total")):
+        return {
+            "confirmed": data["confirmed_total"],
+            "pending": data["pending_total"],
+            "rejected": data["rejected_total"],
+        }
+    totals = item.entities.aggregate(
+        confirmed=Count("id", filter=Q(verification=_VERIFIED)),
+        pending=Count("id", filter=Q(verification=_UNVERIFIED)),
+        rejected=Count("id", filter=Q(verification=_REJECTED)),
+    )
+    return {key: totals[key] or 0 for key in ("confirmed", "pending", "rejected")}
+
+
 def item_payload(item: BOQItem) -> dict:
+    counts = verification_counts(item)
     return {
         "id": str(item.id),
         "section_id": str(item.section_id),
@@ -118,6 +168,13 @@ def item_payload(item: BOQItem) -> dict:
         "sort_order": item.sort_order,
         "adjustments": [adjustment_payload(a) for a in item.adjustments.all()],
         "updated_at": item.updated_at.isoformat(),
+        "origin": item.origin,
+        "group_key": item.group_key,
+        "description_source": item.description_source,
+        "flags": list(item.flags or []),
+        "confirmed_count": counts["confirmed"],
+        "pending_count": counts["pending"],
+        "rejected_count": counts["rejected"],
     }
 
 
@@ -130,6 +187,7 @@ def section_payload(section: BOQSection) -> dict:
         "code": section.code,
         "title": section.title,
         "sort_order": section.sort_order,
+        "generated_category": section.generated_category,
         "items": [item_payload(item) for item in items],
         "subtotal": money_str(subtotal),
         "incomplete": any(a is None for a in amounts),
@@ -138,7 +196,7 @@ def section_payload(section: BOQSection) -> dict:
 
 def project_boq(project: Project) -> dict:
     items = (
-        BOQItem.objects.annotate(linked_total=Count("entities"))
+        annotated_items()
         .prefetch_related("adjustments")
         .order_by("sort_order", "created_at")
     )
@@ -160,16 +218,27 @@ def project_boq(project: Project) -> dict:
     }
 
 
+EMPTY_REFERENCES = {"texts": [], "review": 0, "missing": 0, "generated": 0}
+
+
+def attach_item_references(payload: dict) -> dict:
+    """Attach one row's grid reference summary (display only; never a quantity)."""
+    from grids.references import item_summaries  # grids depends on core, not the reverse
+
+    summaries = item_summaries([payload["id"]]) if payload.get("id") else {}
+    payload["references"] = summaries.get(payload.get("id"), dict(EMPTY_REFERENCES))
+    return payload
+
+
 def _attach_references(sections: list[dict]) -> None:
     """Add each row's grid reference summary (display only; never a quantity)."""
     from grids.references import item_summaries  # grids depends on core, not the reverse
 
     ids = [item["id"] for section in sections for item in section["items"]]
     summaries = item_summaries(ids) if ids else {}
-    empty = {"texts": [], "review": 0, "missing": 0, "generated": 0}
     for section in sections:
         for item in section["items"]:
-            item["references"] = summaries.get(item["id"], empty)
+            item["references"] = summaries.get(item["id"], dict(EMPTY_REFERENCES))
 
 
 @transaction.atomic
@@ -225,6 +294,8 @@ def update_item(
         item.code = code.strip()
     if description is not None:
         item.description = description.strip()
+        # Any user edit of the description owns it: regeneration never rewrites it.
+        item.description_source = BOQItem.DescriptionSource.USER
     if unit is not None:
         item.unit = unit.strip()
     if sort_order is not None:
@@ -324,7 +395,8 @@ def link_entities(item: BOQItem, entity_ids: list[str]) -> tuple[list[Entity], l
     for entity in to_link:
         before = history.entity_snapshot(entity)
         entity.boq_item = item
-        entity.save(update_fields=["boq_item", "updated_at"])
+        entity.boq_assignment = Entity.BoqAssignment.MANUAL
+        entity.save(update_fields=["boq_item", "boq_assignment", "updated_at"])
         history.record(
             project,
             "bill.link",
@@ -344,7 +416,8 @@ def unlink_entities(item: BOQItem, entity_ids: list[str]) -> list[Entity]:
         for entity in entities:
             before = history.entity_snapshot(entity)
             entity.boq_item = None
-            entity.save(update_fields=["boq_item", "updated_at"])
+            entity.boq_assignment = Entity.BoqAssignment.NONE
+            entity.save(update_fields=["boq_item", "boq_assignment", "updated_at"])
             history.record(
                 project,
                 "bill.unlink",
@@ -362,13 +435,21 @@ def verify_item(item: BOQItem) -> BOQItem:
 
 
 def item_summary(item: BOQItem) -> dict:
-    """Sheet-by-sheet breakdown used by the bill selection panel."""
+    """Sheet-by-sheet breakdown used by the bill selection panel.
+
+    Only counting (non-rejected) occurrences appear in the per-sheet counts;
+    rejected ones stay linked as evidence and are listed separately.
+    """
     entities = (
         item.entities.select_related("sheet__drawing", "entity_type")
         .order_by("sheet__drawing__created_at", "sheet__page_number", "created_at")
     )
     counts: dict[str, dict] = {}
+    rejected_ids: list[str] = []
     for entity in entities:
+        if entity.verification == _REJECTED:
+            rejected_ids.append(str(entity.id))
+            continue
         sheet = entity.sheet
         key = str(sheet.id)
         entry = counts.setdefault(
@@ -395,5 +476,7 @@ def item_summary(item: BOQItem) -> dict:
         "effective_quantity": quantity_str(item.effective_quantity),
         "override_quantity": quantity_str(item.override_quantity),
         "sheets": list(counts.values()),
+        "rejected_count": len(rejected_ids),
+        "rejected_entity_ids": rejected_ids,
         "last_updated": timezone.now().isoformat(),
     }

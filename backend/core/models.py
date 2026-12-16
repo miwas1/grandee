@@ -27,6 +27,15 @@ MONEY = Decimal("0.01")
 QUANTITY = Decimal("0.001")
 
 
+def counted_entities_q(prefix: str = "entities__") -> models.Q:
+    """Filter for linked occurrences that count toward a bill row quantity.
+
+    Use as ``Count("entities", filter=counted_entities_q())`` (or with
+    ``prefix=""`` on an Entity queryset). Rejected occurrences never count.
+    """
+    return ~models.Q(**{f"{prefix}verification": "rejected"})
+
+
 def drawing_upload_path(instance: "Drawing", filename: str) -> str:
     """Private per-drawing path; original filename is kept as metadata only."""
     suffix = Path(filename).suffix.lower() or ".pdf"
@@ -88,6 +97,10 @@ class Sheet(TimeStampedModel):
     width_pt = models.FloatField(default=0)
     height_pt = models.FloatField(default=0)
     rotation = models.PositiveSmallIntegerField(default=0)
+    # False for reference or duplicate views (an enlarged plan, a superseded
+    # revision of the same floor): bill generation skips them so occurrences
+    # are never counted twice across sheets.
+    counts_toward_quantities = models.BooleanField(default=True)
 
     class Meta:
         ordering = ["drawing_id", "page_number"]
@@ -122,6 +135,7 @@ class EntityType(TimeStampedModel):
         WINDOW = "window", "Window"
         WALL = "wall", "Wall"
         AREA = "area", "Area"
+        OPENING = "opening", "Unclassified opening"
         OTHER = "other", "Other"
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
@@ -158,6 +172,11 @@ class Entity(TimeStampedModel):
         VERIFIED = "verified", "Verified"
         REJECTED = "rejected", "Rejected"
 
+    class BoqAssignment(models.TextChoices):
+        NONE = "", "Not assigned"
+        AUTO = "auto", "Placed by bill generation"
+        MANUAL = "manual", "Placed or moved by a user"
+
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     sheet = models.ForeignKey(Sheet, on_delete=models.CASCADE, related_name="entities")
     entity_type = models.ForeignKey(
@@ -167,6 +186,10 @@ class Entity(TimeStampedModel):
     x = models.FloatField(null=True, blank=True)
     y = models.FloatField(null=True, blank=True)
     points = models.JSONField(default=list, blank=True)
+    # Optional symbol boundary [x0, y0, x1, y1] (normalised, unrotated page),
+    # recorded when an occurrence comes from a symbol search or a drawn box.
+    # Used for duplicate protection; the marker position stays ``x``/``y``.
+    bbox = models.JSONField(default=list, blank=True)
     notes = models.TextField(blank=True, default="")
     source = models.CharField(max_length=20, choices=Source.choices, default=Source.MANUAL)
     verification = models.CharField(
@@ -180,6 +203,36 @@ class Entity(TimeStampedModel):
         on_delete=models.SET_NULL,
         related_name="entities",
     )
+    # Tag or mark read from the drawing or typed by the user (``D01``). A tag
+    # is a classification aid, never an occurrence ID.
+    tag = models.CharField(max_length=40, blank=True, default="")
+    subtype = models.CharField(max_length=40, blank=True, default="")
+    # {name: {"value": str, "confirmed": bool, "source": str, ...}}; unknown
+    # names and keys are preserved verbatim.
+    attributes = models.JSONField(default=dict, blank=True)
+    # Detection evidence summary (detector, method, raw_score, ...).
+    evidence = models.JSONField(default=dict, blank=True)
+    detection_key = models.CharField(max_length=64, blank=True, default="", db_index=True)
+    # String reference: core never imports the analysis app.
+    analysis_run = models.ForeignKey(
+        "analysis.AnalysisRun",
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="entities",
+    )
+    duplicate_of = models.ForeignKey(
+        "self",
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="absorbed",
+    )
+    rejection_reason = models.CharField(max_length=300, blank=True, default="")
+    boq_assignment = models.CharField(
+        max_length=10, choices=BoqAssignment.choices, blank=True, default=BoqAssignment.NONE
+    )
+    verified_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         ordering = ["created_at", "id"]
@@ -203,6 +256,8 @@ class BOQSection(models.Model):
     code = models.CharField(max_length=30, blank=True, default="")
     title = models.CharField(max_length=200)
     sort_order = models.PositiveIntegerField(default=0)
+    # door, window or opening for sections owned by bill generation.
+    generated_category = models.CharField(max_length=20, blank=True, default="")
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -214,7 +269,19 @@ class BOQSection(models.Model):
 
 
 class BOQItem(TimeStampedModel):
-    """An editable bill row. Quantities are derived, never hand-stored."""
+    """An editable bill row. Quantities are derived, never hand-stored.
+
+    Only linked occurrences whose verification is not ``rejected`` count.
+    Rejected occurrences keep their link as evidence.
+    """
+
+    class Origin(models.TextChoices):
+        MANUAL = "manual", "Manual"
+        GENERATED = "generated", "Generated"
+
+    class DescriptionSource(models.TextChoices):
+        GENERATED = "generated", "Generated"
+        USER = "user", "User"
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     section = models.ForeignKey(BOQSection, on_delete=models.CASCADE, related_name="items")
@@ -235,6 +302,12 @@ class BOQItem(TimeStampedModel):
         max_digits=16, decimal_places=3, null=True, blank=True
     )
     sort_order = models.PositiveIntegerField(default=0)
+    origin = models.CharField(max_length=12, choices=Origin.choices, default=Origin.MANUAL)
+    group_key = models.CharField(max_length=300, blank=True, default="", db_index=True)
+    description_source = models.CharField(
+        max_length=12, choices=DescriptionSource.choices, default=DescriptionSource.USER
+    )
+    flags = models.JSONField(default=list, blank=True)
 
     class Meta:
         ordering = ["sort_order", "created_at"]
@@ -242,12 +315,14 @@ class BOQItem(TimeStampedModel):
 
     @property
     def linked_count(self) -> int:
+        """Linked occurrences that count: every link except rejected ones."""
         # ``linked_total`` is set by BOQ queries that annotate the count, so a
-        # full bill can be priced without loading every occurrence.
+        # full bill can be priced without loading every occurrence. Annotations
+        # must use :func:`counted_entities_q` so rejected links never count.
         annotated = self.__dict__.get("linked_total")
         if annotated is not None:
             return annotated
-        return self.entities.count()
+        return self.entities.exclude(verification=Entity.Verification.REJECTED).count()
 
     @property
     def derived_quantity(self) -> Decimal:
@@ -325,6 +400,10 @@ class HistoryEntry(models.Model):
     item_id = models.UUIDField(null=True, blank=True)
     item_before = models.JSONField(null=True, blank=True)
     item_after = models.JSONField(null=True, blank=True)
+    section_before = models.JSONField(null=True, blank=True)
+    section_after = models.JSONField(null=True, blank=True)
+    # Entries sharing a group_id are undone and redone together.
+    group_id = models.UUIDField(null=True, blank=True, db_index=True)
     undone = models.BooleanField(default=False)
     undone_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)

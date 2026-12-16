@@ -18,6 +18,9 @@ INSTALLED_APPS = [
     "django.contrib.staticfiles",
     "core",
     "grids",
+    "benchmarks",
+    "similarity",
+    "analysis",
 ]
 
 MIDDLEWARE = [
@@ -83,3 +86,22 @@ GRANDEE_GRID_DETECTION: dict = {}
 # Claude-assisted reading of ambiguous label crops. Off unless explicitly
 # authorised; no model is called at runtime in this build either way.
 GRANDEE_ALLOW_CLAUDE_LABEL_REVIEW = os.environ.get("GRANDEE_ALLOW_CLAUDE_LABEL_REVIEW", "0") == "1"
+
+# Claude-assisted detection (Detector F). Off unless explicitly authorised.
+# No API key is stored in the repository; read it from the environment.
+GRANDEE_ALLOW_CLAUDE_DETECTION = os.environ.get("GRANDEE_ALLOW_CLAUDE_DETECTION", "0") == "1"
+GRANDEE_ANTHROPIC_API_KEY = (
+    os.environ.get("GRANDEE_ANTHROPIC_API_KEY")
+    or os.environ.get("ANTHROPIC_API_KEY")
+    or ""
+)
+GRANDEE_CLAUDE_FAST_MODEL = os.environ.get("GRANDEE_CLAUDE_FAST_MODEL", "claude-haiku-5-5")
+GRANDEE_CLAUDE_REASONING_MODEL = os.environ.get("GRANDEE_CLAUDE_REASONING_MODEL", "claude-opus-5-5")
+GRANDEE_CLAUDE_CACHE_DIR = os.environ.get(
+    "GRANDEE_CLAUDE_CACHE_DIR", str(BASE_DIR.parent / "private" / "benchmarks" / "claude_cache")
+)
+
+# Find Similar: private cache for page renders and vector primitives
+# (defaults to MEDIA_ROOT/similarity-cache; never under static files).
+if os.environ.get("GRANDEE_SIMILARITY_CACHE_DIR"):
+    GRANDEE_SIMILARITY_CACHE_DIR = os.environ["GRANDEE_SIMILARITY_CACHE_DIR"]
