@@ -16,6 +16,8 @@ Django + Django Ninja API
   ├─ core.services.boq       quantities, links, adjustments, totals
   ├─ core.services.history   snapshot undo/redo
   ├─ core.services.export    Excel workbook
+  ├─ grids.detection         vector/raster extraction, scoring, systems
+  ├─ grids.services          grid persistence, edits, revisions
   └─ SQLite (PostgreSQL-compatible models)
        └─ private media outside static files
 ```
@@ -138,21 +140,62 @@ Workbook tabs:
 
 All user-supplied text is forced to a literal string cell type so a value beginning with `=` cannot become a formula. `fullCalcOnLoad` is set. Tests reopen the file with `openpyxl` to verify formulas/references and check arithmetic independently with `Decimal`.
 
-## 10. Extension points (not implemented today)
+## 10. Architectural grids
 
-- **Grid detection**: add a service that writes grid metadata against a sheet; no BOQ change needed.
-- **CV entity detection**: create `Entity` rows with `source="detected"`, `confidence`, and a model/version field later; verification workflow already separates detected from accepted.
-- **Claude-assisted schedule interpretation**: a service can propose descriptions/rates/quantities; persistence stays in the existing BOQ tables, with adjustment audit for anything applied.
-- **Wall reconstruction and measurements**: `Entity.points` is ready; a measurement service can derive lengths/areas and feed adjustments without inferring values in the viewer.
-- **Discrepancy detection and standards**: compare sheet revisions and entity sets; add rule/standard metadata to items.
-- **Multi-user**: replace loopback-only access with auth and per-project permissions; UUIDs and server-side arithmetic already avoid client-authoritative totals.
+Grid detection lives in its own Django app, `grids`, and adds no columns to `core` tables. The full design is in [grid-detection.md](grid-detection.md).
 
-## 11. Security and privacy
+```
+Sheet 1─* GridDetectionRun            (config, summary, diagnostics)
+Sheet 1─* GridSystem 1─* GridAxis 1─* GridLabel
+                    1─* GridIntersection (axis_a, axis_b)
+                    1─* GridBay (a_start, a_end, b_start, b_end)
+Sheet 1─* GridRevision                 (per-sheet undo/redo snapshots)
+```
+
+- `grids.detection` is pure Python with no Django dependency. Its stages run in order: vector and raster extraction, lines, labels and OCR, scoring, then systems.
+- `grids.services` persists results and applies the rules:
+  - preserve confirmed, locked, edited and manual work;
+  - suppress rejected detections;
+  - recompute intersections and bays on every change;
+  - record revisions.
+- Axis coordinates use the same normalised, unrotated page-box convention as markers. The frontend draws them through the same PDF.js viewport transforms.
+- Detection scores are heuristics stored in `GridAxis.confidence`. They are labelled as scores, never as probabilities.
+- pdfium is called only under a process-wide lock, because it is not thread-safe.
+
+### Day 2: coverage, reference grids and grid references
+
+Full design in [reference-grids.md](reference-grids.md).
+
+```
+Sheet 1─1 SheetPlanProfile             (plan regions, dominant orientation)
+Sheet 1─* GridCoverage                 (classification, metrics, user override)
+GridSystem.source = generated          (REF reference grid; settings, report)
+GridAxis.source = generated, basis, derived_from → original axis
+Entity 1─* GridReference *─1 GridSystem (a_start/a_end/b_start/b_end/aligned → GridAxis, detail, status)
+Sheet 1─* GridVersion                  (numbered after every grid change)
+GridReferenceHistory                   (superseded references; entity id kept without FK)
+Project 1─* ReferenceIssue 1─* IssuedReference (frozen, never edited)
+```
+
+- `grids.detection.reference` (plan regions, generation) and `grids.detection.assignment` (point, linear and polygon location) are pure Python.
+- `grids.planning` persists coverage and generated grids. `grids.references` computes references, primary choice, review flags, history, versions and issues.
+- Every grid service mutation ends with `references.grid_changed(sheet, action)`. Entity saves trigger `recalculate_entity` through a `post_save` signal, which covers undo and redo.
+- `core` does not import `grids` at module level. The bill summary and the export call `grids.references` lazily.
+- References never feed quantities.
+
+## 11. Extension points (not implemented today)
+- **CV entity detection**: create `Entity` rows with `source="detected"`, `confidence` and, later, a model/version field. The verification workflow already separates detected from accepted.
+- **Claude-assisted schedule interpretation and label reading**: a service can propose descriptions, rates and quantities, or read flagged label crops. The `/grid-labels/{id}/assist` hook is disabled unless authorised, and ships without a client. Persistence stays in the existing tables, with an adjustment audit for anything applied.
+- **Wall reconstruction and measurements**: `Entity.points` is ready. A measurement service can derive lengths and areas and feed adjustments, without inferring values in the viewer.
+- **Discrepancy detection and standards**: compare sheet revisions and entity sets; add rule or standard metadata to items.
+- **Multi-user**: replace loopback-only access with auth and per-project permissions. UUIDs and server-side arithmetic already avoid client-authoritative totals.
+
+## 12. Security and privacy
 
 - Single-user prototype, bound to `127.0.0.1`.
 - `core.middleware.LoopbackOriginMiddleware` refuses state-changing `/api/` requests carrying a non-loopback `Origin` header (cross-site POSTs from other web pages). Requests without `Origin` — curl, scripts, tests — are allowed.
 - Money and quantity input must be finite, fit the column (16 digits) and respect its decimal places (2 for money, 3 for quantities). Values are rejected rather than silently rounded.
 - No credentials are stored in the repository; private drawings and local media are git-ignored.
 - Upload validation rejects encrypted files; uploads are never executed.
-- No external services or model calls are made at runtime.
+- No external services or model calls are made at runtime. Optional OCR runs a local Tesseract binary on the user's machine.
 - The sample PDF is synthetic and explicitly not a construction document.

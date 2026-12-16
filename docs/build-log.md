@@ -193,3 +193,132 @@ Results:
 - Browser: final audit **37/37 passed**; the Day 1 §5 script rerun gives 640,000 → 555,000 (D01 255,000) → undo 640,000; exported workbook recalculated by pycel to 640,000.
 
 Untested: Excel/LibreOffice recalculation (pycel used instead), PostgreSQL, Windows setup.
+
+## Architectural grid detection (15 December 2026)
+
+Task: detect existing architectural grids and represent them as editable geometry (data model, candidate lines, labels, classification, intersections and bays, an interactive viewer, diagnostics), test it on labelled sheets, and report precision and recall. Design and usage are in [grid-detection.md](grid-detection.md); measured results are in [grid-evaluation.md](grid-evaluation.md).
+
+Starting point: the brief referred to an existing document-intelligence and geometric-extraction pipeline. There was none in the repository; the backend only enumerated pages with `pypdf`. The extraction layer was therefore built as part of this work, in `grids/detection`.
+
+Decisions:
+- A separate `grids` Django app (one migration), so BOQ and evidence tables are unchanged.
+- New pinned runtime dependencies, all pip wheels with no system libraries:
+  - `pdfminer.six` reads native paths, dash state and glyph matrices;
+  - `pypdfium2` renders pages for raster analysis and label crops;
+  - `opencv-python-headless` does threshold, morphology, LSD, Hough and contours;
+  - `numpy`.
+- OCR is an optional local Tesseract binary (`GRANDEE_TESSERACT_CMD`). A Python OCR package that downloads models at runtime was rejected because the app must stay offline. Without OCR, labels on scans stay unread and are never guessed.
+- Claude-assisted label reading is only a hook. The endpoint returns 403 unless authorised, and 501 otherwise; no model is called at runtime.
+- Scores are deterministic heuristics. They are stored as `confidence` but labelled as scores everywhere.
+- Re-detection preserves confirmed, locked, edited and manual axes, and suppresses rejected ones. It is not undoable, and it clears the sheet's grid history.
+- Grid edits have their own per-sheet undo stack. `Ctrl+Z` acts on it only while the grid panel is open.
+
+Method:
+- Wrote a synthetic sheet generator (`grids/synthetic.py`) that emits raw PDF content streams with exact ground truth, plus noisy raster versions for scans. It covers nine development scenarios, from complete grids to sheets with no grid.
+- Wrote a randomised generator for held-out sheets: size, grid counts, spacing, label styles, bubble shapes, line styles, rotation, one or two plans, scanning.
+- Tuned only on the development scenarios and seeds 100–129. Froze the detector, then measured on unseen seeds 1000–1059 (vector) and 6000–6009 (scanned).
+- After seeing the scanned results, added one safety rule: an OCR-read label is auto-accepted only when both ends agree. Scans were then re-measured on fresh seeds 7000–7011. Both scanned runs are reported.
+- Drove the full workflow in headless Chromium against throwaway SQLite and media folders on ports 8010/5185. The usual ports were in use by other processes, which were left alone. The Playwright MCP browser could not start because it needs a system Chrome, so a script using the cached Playwright library was used instead.
+
+Defects found by running the real app, and fixed:
+- **Segfault** when the panel requested several label crops at once: pdfium is not thread-safe. Every pdfium call now goes through one process-wide lock. A script showed the unguarded code crashing 3 out of 3 times and the guarded code succeeding 5 out of 5 times; a threaded regression test was added.
+- **HTTP 500 on scanned sheets**: OpenCV's numpy `float32` values reached a JSON field. They are now cast to plain floats at the source, every payload is sanitised before saving, and an API test persists a scanned drawing.
+
+Results:
+- Held-out vector sheets (584 axes):
+  - auto-accepted axes: labelled precision **100%**, recall **96.2%**;
+  - all proposed axes: **100%** precision, **99.1%** recall.
+- Held-out scanned sheets: below target.
+  - Seeds 6000–6009, before the corroboration rule: labelled 68.8% precision, 68.0% recall (proposed); 5 of 45 auto-accepted axes carried a wrong label.
+  - Seeds 7000–7011, after the rule: labelled 56.7% precision, 47.8% recall (proposed); auto-accepted labelled precision 93.3% on 15 axes. Lines alone were found at 90.7% precision, 76.5% recall.
+- Backend: `manage.py test core grids` → 103 passed (58 `core` + 45 `grids`).
+- Frontend: `npm test` → 34 passed; `npx tsc -b` clean; `npm run build` passed. Lint shows no new warnings from grid code.
+- Browser checks:
+  - detect, rename, undo, confirm-locks, locked-edit refusal, unlock, nudge, Shift-snapped add, delete and undo, debug overlay;
+  - hide/show (`G`), confirm grid;
+  - two-plan sheet → 2 systems; scanned sheet → 13 axes, 8 flagged for review;
+  - overlay aligned at 90° rotation, at zoom and after a window resize;
+  - no console errors.
+
+Untested:
+- real client drawings, because none are in the repository by policy;
+- Windows setup;
+- PostgreSQL for the new migration;
+- very large CAD PDFs;
+- Tesseract versions other than 5.5.
+
+### Follow-up: scanned-sheet label accuracy (16 December 2026)
+
+Task: improve grid label reading on scanned sheets, the one target missed above. Tuned on a separate scanned set (seeds 8000–8011) and a 152-bubble OCR benchmark; the headline numbers come from fresh unseen seeds 9000–9011.
+
+Findings and changes:
+- **Enlarge before thresholding.** The old OCR preparation binarised a small bubble crop and then enlarged it, which thickened strokes (B→8, G→0, 5→S). The grey crop is now enlarged first. Single-bubble exact reads on the benchmark rose from 55% to 74%.
+- **Two readings and a vote.** An enlarged grey image and a binarised copy are both read. When they disagree, the majority text wins and confidence is lowered so the axis goes to review. Three preparations scored 0.7 points higher and cost 50% more time, so two are used.
+- **Punctuation clean-up.** Stray dots and dashes from line stubs at the bubble edge are stripped before validation.
+- **One thread per OCR call.** Tesseract's default multi-threading made parallel reads contend for CPU; on a busy machine this caused 15 s timeouts. `OMP_THREAD_LIMIT=1` is set per call and the timeout raised to 30 s.
+- **Reverted:** erasing long lines before bubble detection, to stop axis lines merging with box outlines. It cut box outlines apart instead and dropped geometric recall from 77% to 41% on the tuning set.
+
+Results (held-out, fresh seeds 9000–9011, 101 true axes):
+- Proposed axes: labelled precision **83.7%**, labelled recall **81.2%** (previous held-out set: 56.7% / 47.8%).
+- Auto-accepted axes: 32, all labelled correctly.
+- Lines alone: 89.8% precision, 87.1% recall.
+- Vector sheets unchanged: 100% / 99.1% labelled on proposed axes.
+- Backend: `manage.py test core grids` → 106 passed. Frontend: 34 passed (no frontend change).
+
+Still below the 90% target on scans. Remaining errors are OCR confusions on tiny bubbles and bubbles merged with a nearby dimension line.
+
+## Day 2: reference grids and entity-to-grid assignment (16 December 2026)
+
+Task: assess existing grid coverage, generate reference grids where there is no usable grid, assign every manually created entity to grid axes and bays, carry references into the bill, the history and the Excel export, and measure assignment accuracy. Design and usage are in [reference-grids.md](reference-grids.md); results are in [reference-evaluation.md](reference-evaluation.md).
+
+Decisions:
+- Everything new lives in the `grids` app. The new tables are `SheetPlanProfile`, `GridCoverage`, `GridReference`, `GridReferenceHistory`, `GridVersion`, `ReferenceIssue` and `IssuedReference`; generated grids reuse `GridSystem`/`GridAxis` with `source = generated`, plus `basis` and `derived_from`. `core` gains `Sheet.floor` and an `area` category, with an AREA type seeded. Four additive migrations; no new dependencies.
+- **References are relationships.** Display text is rebuilt on every read from axis foreign keys and current labels. A copy of the text at computation time is kept only for history.
+- **Generated axes are always `REF-`.** A rename to `C` stores `REF-C`. A generated axis that mirrors a confirmed original axis follows it and refuses direct edits.
+- **Review flags** are raised only when a grid change alters a reference's structure, and are cleared automatically when the structure returns to the accepted one (for example on undo). Moving a marker updates its reference without a flag.
+- **Wall and area tracing** was added to the UI (`L`, `P`), because the brief requires ten traced walls and Day 1 only stored them.
+- Floor is free text on each sheet, set from the toolbar.
+
+Method:
+- Built `manage.py evaluate_references`. It drives the real HTTP API inside a rolled-back transaction, with temporary uploads.
+  - Sheets: synthetic grid sheets (plain, scaled, rotated 25°), building-only sheets (vector, rotated 15°, wall thicknesses 4–8 pt, scanned) and both pages of the demo PDF.
+  - Each sheet gets 10 doors, 10 windows, 10 walls (along axes, between axes, diagonal, L-shaped) and 2 areas.
+  - Ground truth is computed independently in plan coordinates from the drawn lines.
+  - It then renames and moves axes, and checks that coordinates and the bill are unchanged, that every reference is right against the moved truth, and that history and versions were recorded.
+- Tuned on seeds 2026/3030/4040, then froze the code and measured seeds 5050/6060/7070.
+
+Defects found and fixed:
+- A 22 pt door leaf next to an interior wall face was paired with it as a wall, shifting that REF axis by 8 pt. Wall faces must now have similar lengths, and the face that overlaps most wins.
+- A leader line touching the building pushed the envelope out, adding spurious boundary axes. The envelope is now a length-weighted extent trimmed by 2%.
+- My ground truth for demo page 2 was wrong: its plan sits 40 pt to the right. The generator was correct.
+- On scans, which have no text layer, a door schedule became a second plan region. Room-name glyph strokes and paired door leaves also made weak alignments. Fixes:
+  - regions must be at least 30% of the largest region's area;
+  - walls need at least 30% coverage;
+  - repeated alignments must spread over at least 50% of the plan.
+  
+  Scanned no-grid sheets went from 47–97% to 100%.
+- An entity outside every grid was given the *smallest* grid's reference rather than the *nearest*. It is now ranked by distance.
+- **Browser:** a generated axis lying on a wall swallowed the clicks used to trace that wall, selecting the axis instead. Grid axes now ignore clicks while a marking or tracing tool is active.
+- The export gained three constant queries (references, axis labels, issues). The query-count test now allows 12 for the export URL; its constant-size check is unchanged.
+
+Results:
+- Held-out assignment: **1,056 of 1,056 correct (100%)** over 33 sheets. Every generated axis matched a drawn wall centreline within 3 pt, with no spurious axes. Before the fixes, tuning seeds gave 94.9% and 96.3%.
+- After renaming and moving axes: all references were correct against the moved truth, coordinates and bill quantities were unchanged, and changes were flagged with history kept.
+- Backend: `manage.py test core grids` → **128 passed** (58 + 70; 22 new in `grids/tests/test_references.py`).
+- Frontend: `npm test` → **41 passed** (7 new); `npx tsc -b` clean; `npm run build` passed; oxlint shows only the same `set-state-in-effect` warnings as existing code.
+- Browser (headless Chromium against throwaway SQLite and media on ports 8010/5185): **25/25 checks passed**, with no console errors. Checked:
+  - coverage reports no existing grid, and generation produces 5 REF axes with REF labels;
+  - a wall traced with clicks + Enter, an area traced with double-click, and Esc cancelling a trace;
+  - the inspector shows `Axis REF-A between REF-1 and REF-2`;
+  - the bill breakdown shows drawing, floor, reference and quantity, and the row summary and axis highlighting appear;
+  - clicking the A102 reference opens A102, zooms from 100% to 350% and centres the selected door to within 6 px;
+  - renaming REF-2 stores REF-X, flags the reference while the quantity stays 2, and accepting clears the flag;
+  - versions are listed, and references can be issued.
+- The local `backend/db.sqlite3` was migrated (additive). A copy from before the migration was kept in the session scratchpad.
+
+Untested:
+- real drawings, because none are allowed in the repository;
+- PostgreSQL;
+- Windows;
+- sheets with thousands of entities, where recomputation is synchronous per sheet;
+- non-orthogonal or curved plans (documented limitation).
