@@ -4,7 +4,12 @@ import {
   ChevronLeft,
   ChevronRight,
   DoorOpen,
+  Eye,
+  EyeOff,
+  Grid3x3,
+  Hexagon,
   Maximize2,
+  PenLine,
   MousePointer2,
   RotateCw,
   ZoomIn,
@@ -31,6 +36,11 @@ export function ViewerToolbar({
   onFit,
   activeItemLabel,
   notify,
+  gridPanelOpen,
+  onToggleGridPanel,
+  gridsVisible,
+  onToggleGridsVisible,
+  gridAxisCount,
 }: {
   projectId: string
   sheet: Sheet
@@ -44,6 +54,11 @@ export function ViewerToolbar({
   onFit: () => void
   activeItemLabel: string | null
   notify: (message: string, kind?: ToastKind) => void
+  gridPanelOpen: boolean
+  onToggleGridPanel: () => void
+  gridsVisible: boolean
+  onToggleGridsVisible: () => void
+  gridAxisCount: number
 }) {
   const invalidate = useInvalidateWorkspace(projectId)
   const index = sheets.findIndex((row) => row.id === sheet.id)
@@ -107,6 +122,14 @@ export function ViewerToolbar({
           maxLength={50}
           onCommit={(revision) => handled(updateSheet.mutateAsync({ revision }))}
         />
+        <EditableCell
+          value={sheet.floor}
+          ariaLabel="Floor or level"
+          placeholder="Floor"
+          className="sheet-input floor"
+          maxLength={100}
+          onCommit={(floor) => handled(updateSheet.mutateAsync({ floor }))}
+        />
       </div>
 
       <div className="topbar-sep" style={{ background: 'var(--line)', height: 22 }} />
@@ -138,6 +161,46 @@ export function ViewerToolbar({
           title={`Mark a window${activeItemLabel ? ` linked to ${activeItemLabel}` : ''} (W)`}
         >
           <AppWindow size={13} /> Window
+        </button>
+        <button
+          type="button"
+          className={`tool-btn${tool === 'wall' ? ' active' : ''}`}
+          onClick={() => onToolChange(tool === 'wall' ? 'select' : 'wall')}
+          aria-pressed={tool === 'wall'}
+          title={`Trace a wall polyline${activeItemLabel ? ` linked to ${activeItemLabel}` : ''} (L)`}
+        >
+          <PenLine size={13} /> Wall
+        </button>
+        <button
+          type="button"
+          className={`tool-btn${tool === 'area' ? ' active' : ''}`}
+          onClick={() => onToolChange(tool === 'area' ? 'select' : 'area')}
+          aria-pressed={tool === 'area'}
+          title={`Trace an area polygon${activeItemLabel ? ` linked to ${activeItemLabel}` : ''} (P)`}
+        >
+          <Hexagon size={13} /> Area
+        </button>
+      </div>
+
+      <div className="tool-group" aria-label="Grids">
+        <button
+          type="button"
+          className={`tool-btn${gridPanelOpen ? ' active' : ''}`}
+          onClick={onToggleGridPanel}
+          aria-pressed={gridPanelOpen}
+          title="Review and edit architectural grids"
+        >
+          <Grid3x3 size={13} /> Grids{gridAxisCount ? ` ${gridAxisCount}` : ''}
+        </button>
+        <button
+          type="button"
+          className="tool-btn"
+          onClick={onToggleGridsVisible}
+          aria-pressed={gridsVisible}
+          aria-label={gridsVisible ? 'Hide grids' : 'Show grids'}
+          title={`${gridsVisible ? 'Hide' : 'Show'} grids (G)`}
+        >
+          {gridsVisible ? <Eye size={13} /> : <EyeOff size={13} />}
         </button>
       </div>
 

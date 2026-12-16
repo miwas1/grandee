@@ -4,6 +4,22 @@ import type {
   Drawing,
   Entity,
   EntityType,
+  GridAxis,
+  GridAxisPatch,
+  GridDiagnostics,
+  GridRun,
+  GridSystem,
+  GridVersion,
+  ItemReferences,
+  EntityReferences,
+  GridReference,
+  NormPoint,
+  ReferenceIssue,
+  ReferenceSettings,
+  SheetCoverage,
+  CoverageRegion,
+  SheetReferences,
+  SheetGrids,
   HistoryStatus,
   ItemSummary,
   Project,
@@ -78,7 +94,7 @@ export const api = {
 
   updateSheet: (
     sheetId: string,
-    body: Partial<Pick<Sheet, 'sheet_number' | 'title' | 'revision' | 'rotation'>>,
+    body: Partial<Pick<Sheet, 'sheet_number' | 'title' | 'revision' | 'floor' | 'rotation'>>,
   ) => request<Sheet>(`/sheets/${sheetId}`, jsonBody('PATCH', body)),
 
   listEntityTypes: () => request<EntityType[]>('/entity-types'),
@@ -96,6 +112,7 @@ export const api = {
       entity_type_id: string
       x?: number | null
       y?: number | null
+      points?: number[][]
       label?: string
       notes?: string
       boq_item_id?: string | null
@@ -173,4 +190,45 @@ export const api = {
   redo: (projectId: string) =>
     request<HistoryStatus>(`/projects/${projectId}/history/redo`, { method: 'POST' }),
   exportUrl: (projectId: string) => `/api/projects/${projectId}/export.xlsx`,
+
+  getGrids: (sheetId: string) => request<SheetGrids>(`/sheets/${sheetId}/grids`),
+  detectGrids: (sheetId: string, config?: Record<string, unknown>) =>
+    request<SheetGrids>(`/sheets/${sheetId}/grids/detect`, jsonBody('POST', { config: config ?? null })),
+  gridDiagnostics: (runId: string) =>
+    request<{ run: GridRun; diagnostics: GridDiagnostics }>(`/grid-runs/${runId}/diagnostics`),
+  createGridAxis: (sheetId: string, body: { start: NormPoint; end: NormPoint; label?: string; system_id?: string | null }) =>
+    request<GridAxis>(`/sheets/${sheetId}/grid-axes`, jsonBody('POST', body)),
+  updateGridAxis: (axisId: string, body: GridAxisPatch) =>
+    request<GridAxis>(`/grid-axes/${axisId}`, jsonBody('PATCH', body)),
+  deleteGridAxis: (axisId: string) => request<{ detail: string }>(`/grid-axes/${axisId}`, { method: 'DELETE' }),
+  setGridSystemStatus: (systemId: string, action: 'confirm' | 'reject' | 'reopen') =>
+    request<GridSystem>(`/grid-systems/${systemId}/${action}`, { method: 'POST' }),
+  renameGridSystem: (systemId: string, name: string) =>
+    request<GridSystem>(`/grid-systems/${systemId}`, jsonBody('PATCH', { name })),
+  gridUndo: (sheetId: string) => request<SheetGrids>(`/sheets/${sheetId}/grids/undo`, { method: 'POST' }),
+  gridRedo: (sheetId: string) => request<SheetGrids>(`/sheets/${sheetId}/grids/redo`, { method: 'POST' }),
+  gridLabelCropUrl: (labelId: string) => `/api/grid-labels/${labelId}/crop.png`,
+
+  // Day 2
+  gridCoverage: (sheetId: string) => request<SheetCoverage>(`/sheets/${sheetId}/grid-coverage`),
+  reassessCoverage: (sheetId: string) =>
+    request<SheetCoverage>(`/sheets/${sheetId}/grid-coverage/assess`, { method: 'POST' }),
+  overrideCoverage: (coverageId: string, override: string | null, reason: string) =>
+    request<CoverageRegion>(`/grid-coverage/${coverageId}`, jsonBody('PATCH', { override, reason })),
+  referenceGridSettings: () => request<{ defaults: ReferenceSettings }>('/reference-grid-settings'),
+  generateReferenceGrid: (sheetId: string, settings: Partial<ReferenceSettings> | null) =>
+    request<SheetGrids>(`/sheets/${sheetId}/reference-grids`, jsonBody('POST', { settings })),
+  deleteReferenceGrid: (systemId: string) =>
+    request<{ detail: string }>(`/grid-systems/${systemId}`, { method: 'DELETE' }),
+  sheetReferences: (sheetId: string) => request<SheetReferences>(`/sheets/${sheetId}/references`),
+  entityReferences: (entityId: string) => request<EntityReferences>(`/entities/${entityId}/references`),
+  itemReferences: (itemId: string) => request<ItemReferences>(`/items/${itemId}/references`),
+  acceptReference: (referenceId: string) =>
+    request<GridReference>(`/grid-references/${referenceId}/accept`, { method: 'POST' }),
+  acceptItemReferences: (itemId: string) =>
+    request<{ detail: string; accepted: number }>(`/items/${itemId}/references/accept`, { method: 'POST' }),
+  gridVersions: (sheetId: string) => request<GridVersion[]>(`/sheets/${sheetId}/grid-versions`),
+  referenceIssues: (projectId: string) => request<ReferenceIssue[]>(`/projects/${projectId}/reference-issues`),
+  issueReferences: (projectId: string, body: { title?: string; note?: string }) =>
+    request<ReferenceIssue>(`/projects/${projectId}/reference-issues`, jsonBody('POST', body)),
 }

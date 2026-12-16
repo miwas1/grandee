@@ -12,7 +12,9 @@ import {
 
 import { api } from '../api/client'
 import { queryKeys, useInvalidateWorkspace, useItemSummary } from '../api/queries'
-import type { BOQ, BOQItem, BOQSection, Project } from '../api/types'
+import type { BOQ, BOQItem, BOQSection, EntityReferences, Project } from '../api/types'
+import { summaryLine } from '../lib/references'
+import { IssueReferencesButton, ItemReferenceList } from './BOQReferences'
 import { formatAmount, formatQuantity } from '../lib/coordinates'
 import { nextItemCode } from '../lib/bill'
 import { handled } from '../lib/async'
@@ -37,6 +39,7 @@ interface BOQPanelProps {
   notify: (message: string, kind?: ToastKind) => void
   width: number
   focusRequest?: number
+  onOpenReference: (row: EntityReferences) => void
 }
 
 export function BOQPanel({
@@ -51,6 +54,7 @@ export function BOQPanel({
   notify,
   width,
   focusRequest = 0,
+  onOpenReference,
 }: BOQPanelProps) {
   const queryClient = useQueryClient()
   const invalidate = useInvalidateWorkspace(project.id)
@@ -190,6 +194,8 @@ export function BOQPanel({
           <span style={{ fontSize: 10.5, color: 'var(--muted)' }}>
             {boq?.item_count ?? 0} rows · {totalLinked} linked occurrence{totalLinked === 1 ? '' : 's'}
           </span>
+          <span style={{ flex: 1 }} />
+          <IssueReferencesButton projectId={project.id} notify={notify} />
           {boq?.incomplete ? (
             <span className="badge badge-stale" title="One or more rows have no rate">
               <AlertTriangle size={10} /> Rate missing
@@ -359,6 +365,10 @@ export function BOQPanel({
                   </div>
                 ) : null}
 
+                {item.id === selectedItemId ? (
+                  <ItemReferenceList itemId={item.id} onOpenReference={onOpenReference} notify={notify} />
+                ) : null}
+
                 {editingQty === item.id ? (
                   <QuantityEditor
                     item={item}
@@ -456,6 +466,16 @@ function ItemRow({
           onAutoFocused={onDescriptionFocused}
           onCommit={(description) => onUpdate({ description })}
         />
+        {item.references && (item.references.texts.length || item.references.missing) ? (
+          <div
+            className={`row-refs${item.references.review ? ' review' : ''}`}
+            title={item.references.texts.join('\n')}
+          >
+            {item.references.review ? <AlertTriangle size={9} aria-label="references need review" /> : null}
+            {summaryLine(item.references)}
+            {item.references.generated ? <span className="badge badge-ref">REF</span> : null}
+          </div>
+        ) : null}
       </div>
       <div className="cell" role="cell">
         <EditableCell

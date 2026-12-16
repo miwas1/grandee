@@ -15,7 +15,7 @@ import {
   useSheetEntities,
   queryKeys,
 } from './api/queries'
-import type { Entity, EntityPatch, Project, Tool } from './api/types'
+import type { Entity, EntityPatch, EntityReferences, FocusRequest, NormPoint, Project, Tool } from './api/types'
 import { BOQPanel } from './components/BOQPanel'
 import { DrawingViewer } from './components/DrawingViewer'
 import { ProjectDialog } from './components/ProjectDialog'
@@ -31,6 +31,7 @@ import {
 } from './components/ui'
 import { useResizableSplit } from './hooks/useResizableSplit'
 import { handled } from './lib/async'
+import type { TraceKind } from './lib/references'
 
 const PROJECT_KEY = 'grandee.projectId'
 
@@ -51,6 +52,9 @@ export default function App() {
   const [toasts, setToasts] = useState<ToastMessage[]>([])
   const [uploading, setUploading] = useState(false)
   const [focusRequest, setFocusRequest] = useState(0)
+  // Bill reference navigation: zoom request and the entity to select once its sheet opens.
+  const [focus, setFocus] = useState<FocusRequest | null>(null)
+  const pendingEntity = useRef<string | null>(null)
   const toastId = useRef(0)
   const uploadInput = useRef<HTMLInputElement>(null)
   const { width: billWidth, onPointerDown: onSplitterDown } = useResizableSplit()
@@ -113,7 +117,8 @@ export default function App() {
   }, [projectId])
 
   useEffect(() => {
-    setSelectedEntityId(null)
+    setSelectedEntityId(pendingEntity.current)
+    pendingEntity.current = null
   }, [sheetId])
 
   const onMutationError = useCallback(
@@ -216,6 +221,45 @@ export default function App() {
     onError: onMutationError,
   })
 
+  const createTracedMutation = useMutation({
+    mutationFn: ({ kind, points }: { kind: TraceKind; points: NormPoint[] }) => {
+      if (!sheet) throw new Error('Open a sheet before tracing.')
+      const type = entityTypes.find((row) => row.category === kind)
+      if (!type) throw new Error(`No ${kind} classification is available.`)
+      return api.createEntity(sheet.id, {
+        entity_type_id: type.id,
+        points,
+        boq_item_id: selectedItemId,
+      })
+    },
+    onSuccess: (entity) => {
+      queryClient.setQueryData<Entity[]>(queryKeys.entities(entity.sheet_id), (current) =>
+        current ? [...current.filter((row) => row.id !== entity.id), entity] : current,
+      )
+      void invalidate()
+      setSelectedEntityId(entity.id)
+      notify(
+        `${entity.type_name} ${entity.reference} traced (${entity.points.length} points).${entity.boq_item_id ? '' : ' Link it to a bill row from the inspector.'}`,
+        'info',
+      )
+    },
+    onError: onMutationError,
+  })
+
+  const handleOpenReference = useCallback(
+    (row: EntityReferences) => {
+      setTool('select')
+      if (row.sheet_id !== sheetId) {
+        pendingEntity.current = row.entity_id
+        setSheetId(row.sheet_id)
+      } else {
+        setSelectedEntityId(row.entity_id)
+      }
+      setFocus({ sheetId: row.sheet_id, box: row.focus_box, nonce: Date.now() })
+    },
+    [sheetId],
+  )
+
   const deleteEntityMutation = useMutation({
     mutationFn: (entityId: string) => api.deleteEntity(entityId),
     onSuccess: (_result, entityId) => {
@@ -293,6 +337,8 @@ export default function App() {
       if (event.key.toLowerCase() === 'v') setTool('select')
       else if (event.key.toLowerCase() === 'd') setTool('door')
       else if (event.key.toLowerCase() === 'w') setTool('window')
+      else if (event.key.toLowerCase() === 'l') setTool('wall')
+      else if (event.key.toLowerCase() === 'p') setTool('area')
       else if ((event.key === 'Delete' || event.key === 'Backspace') && selectedEntity) {
         event.preventDefault()
         setPendingDelete(selectedEntity)
@@ -392,6 +438,7 @@ export default function App() {
             notify={notify}
             width={billWidth}
             focusRequest={focusRequest}
+            onOpenReference={handleOpenReference}
           />
           <div
             className="splitter"
@@ -434,6 +481,8 @@ export default function App() {
               }}
               onOpenSheet={handleOpenSheet}
               notify={notify}
+              onCreateTraced={(kind, points) => createTracedMutation.mutate({ kind, points })}
+              focus={focus}
             />
           ) : (
             <section className="viewer-panel" aria-label="Drawing viewer">

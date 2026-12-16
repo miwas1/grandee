@@ -9,7 +9,7 @@ import {
 import type { PDFPageProxy, RenderTask } from 'pdfjs-dist'
 import { AlertTriangle, MousePointerClick } from 'lucide-react'
 
-import type { Entity, Sheet, Tool } from '../api/types'
+import type { Entity, FocusRequest, NormPoint, Sheet, Tool } from '../api/types'
 import {
   canvasPixelRatio,
   displayDimensions,
@@ -24,7 +24,10 @@ import {
   type PageBox,
   type Point,
 } from '../lib/coordinates'
+import { MIN_AXIS_DRAG_PX, snapAxis } from '../lib/grid'
 import { usePdfDocument } from '../lib/pdf'
+import { cleanTrace, focusTransform, traceHint, traceReady, type TraceKind } from '../lib/references'
+import { GridOverlay, type GridLayerProps } from './GridOverlay'
 import { EmptyState } from './ui'
 
 type Viewport = ReturnType<PDFPageProxy['getViewport']>
@@ -33,6 +36,8 @@ export interface StageHandle {
   zoomIn: () => void
   zoomOut: () => void
   fit: () => void
+  /** A screen-space vector (CSS px) expressed in normalised page units. */
+  screenVectorToNormalised: (dx: number, dy: number) => [number, number] | null
 }
 
 interface CanvasStageProps {
@@ -46,6 +51,14 @@ interface CanvasStageProps {
   onCreateEntity: (point: Point) => void
   onMoveEntity: (entityId: string, point: Point) => void
   onZoomChange: (zoom: number) => void
+  gridLayer: GridLayerProps
+  /** Directions (degrees on the page) that a drawn axis snaps to with Shift. */
+  snapAngles: number[]
+  onCreateAxis: (start: NormPoint, end: NormPoint) => void
+  /** Finish a traced wall polyline or area polygon. */
+  onCreateTraced: (kind: TraceKind, points: NormPoint[]) => void
+  /** Zoom to part of this sheet (from a bill reference). */
+  focus: FocusRequest | null
 }
 
 const MIN_ZOOM = 0.25
@@ -63,6 +76,11 @@ export const CanvasStage = forwardRef<StageHandle, CanvasStageProps>(function Ca
     onCreateEntity,
     onMoveEntity,
     onZoomChange,
+    gridLayer,
+    snapAngles,
+    onCreateAxis,
+    onCreateTraced,
+    focus,
   },
   ref,
 ) {
@@ -88,8 +106,17 @@ export const CanvasStage = forwardRef<StageHandle, CanvasStageProps>(function Ca
   const [rendering, setRendering] = useState(false)
   const [renderError, setRenderError] = useState<string | null>(null)
   const [dragging, setDragging] = useState(false)
+  const [draftAxis, setDraftAxis] = useState<{ start: NormPoint; end: NormPoint } | null>(null)
+  const draftRef = useRef<{ pointerId: number; start: NormPoint; startX: number; startY: number } | null>(null)
   const renderTaskRef = useRef<RenderTask | null>(null)
+  // Latest rendered viewport, read by imperative helpers outside render.
+  const renderedRef = useRef<{ sheetId: string; viewport: Viewport; box: PageBox } | null>(null)
   const [attempt, setAttempt] = useState(0)
+  // Wall / area tracing: clicked vertices plus the live cursor position.
+  const [trace, setTrace] = useState<NormPoint[]>([])
+  const [hover, setHover] = useState<NormPoint | null>(null)
+  const tracing: TraceKind | null = tool === 'wall' || tool === 'area' ? tool : null
+  const appliedFocus = useRef(0)
 
   const { document, loading, error, retry } = usePdfDocument(sheet.drawing_id)
 
@@ -167,6 +194,15 @@ export const CanvasStage = forwardRef<StageHandle, CanvasStageProps>(function Ca
         zoomRef.current = 1
         setZoom(1)
         setPan({ x: 0, y: 0 })
+      },
+      screenVectorToNormalised: (dx: number, dy: number) => {
+        const current = renderedRef.current
+        if (!current) return null
+        const cx = current.viewport.width / 2
+        const cy = current.viewport.height / 2
+        const a = viewportToNormalised(current.viewport, current.box, cx, cy)
+        const b = viewportToNormalised(current.viewport, current.box, cx + dx, cy + dy)
+        return [b.x - a.x, b.y - a.y]
       },
     }),
     [],
@@ -255,6 +291,9 @@ export const CanvasStage = forwardRef<StageHandle, CanvasStageProps>(function Ca
 
   const current = rendered?.sheetId === sheet.id ? rendered : null
   const viewport = current?.viewport ?? null
+  useEffect(() => {
+    renderedRef.current = current
+  }, [current])
 
   const toNormalised = useCallback(
     (clientX: number, clientY: number): Point | null => {
@@ -274,13 +313,89 @@ export const CanvasStage = forwardRef<StageHandle, CanvasStageProps>(function Ca
     [current],
   )
 
+  useEffect(() => {
+    setTrace([])
+    setHover(null)
+  }, [tool, sheet.id])
+
+  const finishTrace = useCallback(() => {
+    if (!tracing) return
+    const points = cleanTrace(trace)
+    if (!traceReady(tracing, points)) return
+    onCreateTraced(tracing, points)
+    setTrace([])
+    setHover(null)
+  }, [tracing, trace, onCreateTraced])
+
+  // Enter finishes, Backspace removes the last point. Captured so the
+  // marker Delete shortcut never fires while tracing.
+  useEffect(() => {
+    if (!tracing) return
+    const onKey = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null
+      if (target && (['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName) || target.isContentEditable)) return
+      if (event.key === 'Enter') {
+        event.preventDefault()
+        event.stopImmediatePropagation()
+        finishTrace()
+      } else if (event.key === 'Backspace' || event.key === 'Delete') {
+        event.preventDefault()
+        event.stopImmediatePropagation()
+        setTrace((points) => points.slice(0, -1))
+      }
+    }
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
+  }, [tracing, finishTrace])
+
+  // Jump to an entity once its sheet has rendered.
+  useEffect(() => {
+    if (!focus || focus.nonce === appliedFocus.current) return
+    if (focus.sheetId !== sheet.id || !current || current.sheetId !== sheet.id || !stageSize.width) return
+    appliedFocus.current = focus.nonce
+    const next = focusTransform(
+      focus.box,
+      (point) => normalisedToViewport(current.viewport, current.box, point),
+      { width: current.viewport.width, height: current.viewport.height, scale: current.viewport.scale },
+      fit,
+      stageSize,
+    )
+    zoomRef.current = next.zoom
+    setZoom(next.zoom)
+    setPan(next.pan)
+  }, [focus, current, sheet.id, fit, stageSize])
+
+  const tracePoint = (event: React.PointerEvent<HTMLDivElement>): NormPoint | null => {
+    const point = toNormalised(event.clientX, event.clientY)
+    if (!point) return null
+    const raw: NormPoint = [point.x, point.y]
+    const last = trace[trace.length - 1]
+    return event.shiftKey && last ? snapAxis(last, raw, sheet.width_pt, sheet.height_pt, snapAngles) : raw
+  }
+
   const viewWidth = viewport?.width ?? rotated.width * renderScale
   const viewHeight = viewport?.height ?? rotated.height * renderScale
   const left = (stageSize.width - viewWidth) / 2 + pan.x
   const top = (stageSize.height - viewHeight) / 2 + pan.y
 
+  const draftEnd = (event: React.PointerEvent<HTMLDivElement>, start: NormPoint): NormPoint | null => {
+    const point = toNormalised(event.clientX, event.clientY)
+    if (!point) return null
+    const end: NormPoint = [point.x, point.y]
+    return event.shiftKey ? snapAxis(start, end, sheet.width_pt, sheet.height_pt, snapAngles) : end
+  }
+
   const onPointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
     if (event.button !== 0) return
+    if (tool === 'axis') {
+      const point = toNormalised(event.clientX, event.clientY)
+      if (!point) return
+      const start: NormPoint = [point.x, point.y]
+      draftRef.current = { pointerId: event.pointerId, start, startX: event.clientX, startY: event.clientY }
+      setDraftAxis({ start, end: start })
+      event.currentTarget.setPointerCapture(event.pointerId)
+      return
+    }
     dragRef.current = {
       pointerId: event.pointerId,
       startX: event.clientX,
@@ -293,6 +408,13 @@ export const CanvasStage = forwardRef<StageHandle, CanvasStageProps>(function Ca
   }
 
   const onPointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (tracing && !dragRef.current?.moved) setHover(tracePoint(event))
+    const draft = draftRef.current
+    if (draft) {
+      const end = draftEnd(event, draft.start)
+      if (end) setDraftAxis({ start: draft.start, end })
+      return
+    }
     const drag = dragRef.current
     if (!drag) return
     const dx = event.clientX - drag.startX
@@ -304,24 +426,42 @@ export const CanvasStage = forwardRef<StageHandle, CanvasStageProps>(function Ca
   }
 
   const onPointerUp = (event: React.PointerEvent<HTMLDivElement>) => {
+    const draft = draftRef.current
+    if (draft) {
+      draftRef.current = null
+      setDraftAxis(null)
+      const end = draftEnd(event, draft.start)
+      const distance = Math.hypot(event.clientX - draft.startX, event.clientY - draft.startY)
+      if (end && distance >= MIN_AXIS_DRAG_PX) onCreateAxis(draft.start, end)
+      return
+    }
     const drag = dragRef.current
     dragRef.current = null
     setDragging(false)
     if (!drag || drag.moved) return
-    if (tool !== 'select') {
+    if (tool === 'door' || tool === 'window') {
       const point = toNormalised(event.clientX, event.clientY)
       if (point) onCreateEntity(point)
       return
     }
+    if (tracing) {
+      const point = tracePoint(event)
+      if (point) setTrace((points) => [...points, point])
+      return
+    }
     onSelectEntity(null)
+    gridLayer.onSelectAxis(null)
   }
 
-  const walls = entities.filter(
-    (entity) => entity.category === 'wall' && entity.points.length > 1,
+  const traced = entities.filter(
+    (entity) => (entity.category === 'wall' || entity.category === 'area') && entity.points.length > 1,
   )
 
-  const hint =
-    tool === 'door' || tool === 'window'
+  const hint = tracing
+    ? traceHint(tracing, cleanTrace(trace).length)
+    : tool === 'axis'
+      ? 'Drag across the drawing to add a grid axis · Shift snaps to grid directions · Esc cancels'
+      : tool === 'door' || tool === 'window'
       ? `Click the drawing to mark ${tool === 'door' ? 'a door' : 'a window'}${
           activeItemLabel ? ` · links to ${activeItemLabel}` : ' · no active bill row'
         }`
@@ -332,12 +472,18 @@ export const CanvasStage = forwardRef<StageHandle, CanvasStageProps>(function Ca
   return (
     <div
       ref={stageRef}
-      className={`canvas-stage${tool !== 'select' ? ' annotating' : ''}${dragging ? ' panning' : ''}`}
+      className={`canvas-stage${tool !== 'select' ? ' annotating' : ''}${tool === 'axis' ? ' drawing-axis' : ''}${dragging ? ' panning' : ''}`}
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}
+      onDoubleClick={() => {
+        if (tracing) finishTrace()
+      }}
+      onPointerLeave={() => setHover(null)}
       onPointerCancel={() => {
         dragRef.current = null
+        draftRef.current = null
+        setDraftAxis(null)
         setDragging(false)
       }}
       role="application"
@@ -383,24 +529,56 @@ export const CanvasStage = forwardRef<StageHandle, CanvasStageProps>(function Ca
               viewBox={`0 0 ${viewWidth} ${viewHeight}`}
               aria-hidden="true"
             >
-              {walls.map((entity) => {
+              <GridOverlay
+                layer={gridLayer}
+                draft={draftAxis}
+                toScreen={toScreen}
+                toNormalised={toNormalised}
+                scale={viewport.scale}
+              />
+              {traced.map((entity) => {
                 const points = entity.points
                   .map(([x, y]) => toScreen({ x, y }))
                   .filter((point): point is Point => point !== null)
                   .map((point) => `${point.x},${point.y}`)
                   .join(' ')
+                const area = entity.category === 'area'
+                const linkedToActive = selectedItemId ? entity.boq_item_id === selectedItemId : false
+                const classes = [
+                  'traced',
+                  area ? 'traced-area' : 'traced-wall',
+                  entity.id === selectedEntityId ? 'selected' : '',
+                  linkedToActive ? 'highlighted' : '',
+                  selectedItemId && !linkedToActive ? 'dimmed' : '',
+                  entity.boq_item_id ? '' : 'unlinked',
+                ]
+                  .filter(Boolean)
+                  .join(' ')
+                const select = (event: React.PointerEvent) => {
+                  if (tool !== 'select') return
+                  event.stopPropagation()
+                  onSelectEntity(entity.id)
+                }
                 return (
-                  <polyline
-                    key={entity.id}
-                    points={points}
-                    fill="none"
-                    stroke="#4b5563"
-                    strokeWidth={2}
-                    strokeDasharray="5 3"
-                    opacity={selectedItemId && entity.boq_item_id !== selectedItemId ? 0.3 : 0.9}
-                  />
+                  <g key={entity.id} className={classes}>
+                    <title>{`${entity.type_name} ${entity.reference}`}</title>
+                    {area ? (
+                      <>
+                        <polygon className="traced-line" points={points} />
+                        <polygon className="traced-hit" points={points} onPointerDown={select} />
+                      </>
+                    ) : (
+                      <>
+                        <polyline className="traced-line" points={points} />
+                        <polyline className="traced-hit" points={points} onPointerDown={select} />
+                      </>
+                    )}
+                  </g>
                 )
               })}
+              {tracing && trace.length ? (
+                <TraceDraft kind={tracing} points={hover ? [...trace, hover] : trace} toScreen={toScreen} />
+              ) : null}
               {entities
                 .filter((entity) => entity.x !== null && entity.y !== null)
                 .map((entity) => {
@@ -437,6 +615,27 @@ export const CanvasStage = forwardRef<StageHandle, CanvasStageProps>(function Ca
     </div>
   )
 })
+
+function TraceDraft({
+  kind,
+  points,
+  toScreen,
+}: {
+  kind: TraceKind
+  points: NormPoint[]
+  toScreen: (point: Point) => Point | null
+}) {
+  const screen = points.map(([x, y]) => toScreen({ x, y })).filter((p): p is Point => p !== null)
+  const list = screen.map((p) => `${p.x},${p.y}`).join(' ')
+  return (
+    <g className={`trace-draft trace-draft-${kind}`}>
+      {kind === 'area' ? <polygon points={list} /> : <polyline points={list} />}
+      {screen.map((p, index) => (
+        <circle key={index} cx={p.x} cy={p.y} r={3} />
+      ))}
+    </g>
+  )
+}
 
 function Marker({
   entity,

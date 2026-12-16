@@ -20,6 +20,7 @@ import type {
   Sheet,
 } from '../api/types'
 import { formatQuantity } from '../lib/coordinates'
+import { EntityReferenceCard } from './EntityReferenceCard'
 import { EditableCell, VerificationBadge } from './ui'
 
 interface EntityInspectorProps {
@@ -115,8 +116,9 @@ export function EntityInspector({
           </div>
           <div className="shortcut-list">
             <span>
-              <kbd>V</kbd> select · <kbd>D</kbd> door · <kbd>W</kbd> window
+              <kbd>V</kbd> select · <kbd>D</kbd> door · <kbd>W</kbd> window · <kbd>L</kbd> wall · <kbd>P</kbd> area
             </span>
+            <span>Walls and areas: click points, <kbd>Enter</kbd> or double-click finishes, <kbd>Backspace</kbd> removes a point</span>
             <span>
               <kbd>Ctrl</kbd>+<kbd>Z</kbd> undo · <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd> redo
             </span>
@@ -193,7 +195,9 @@ function EntityFields({
               selectChange(event, entity.entity_type_id, (value) => onUpdate(entity.id, { entity_type_id: value }))
             }
           >
-            {entityTypes.map((type) => (
+            {entityTypes
+              .filter((type) => (entity.points.length > 1) === (type.category === 'wall' || type.category === 'area'))
+              .map((type) => (
               <option key={type.id} value={type.id}>
                 {type.code} · {type.name} ({type.default_unit})
               </option>
@@ -227,13 +231,19 @@ function EntityFields({
           />
         </div>
 
+        {entity.points.length > 1 ? (
+          <div className="entity-sub">
+            {entity.category === 'area' ? 'Area polygon' : 'Wall polyline'} · {entity.points.length} traced points ·
+            length and area are not inferred
+          </div>
+        ) : null}
         <div className="readout-grid">
           <div className="readout">
-            <div className="readout-label">X (page fraction)</div>
+            <div className="readout-label">{entity.points.length > 1 ? 'Centre X (page fraction)' : 'X (page fraction)'}</div>
             <div className="readout-value">{entity.x === null ? '—' : entity.x.toFixed(6)}</div>
           </div>
           <div className="readout">
-            <div className="readout-label">Y (page fraction)</div>
+            <div className="readout-label">{entity.points.length > 1 ? 'Centre Y (page fraction)' : 'Y (page fraction)'}</div>
             <div className="readout-value">{entity.y === null ? '—' : entity.y.toFixed(6)}</div>
           </div>
         </div>
@@ -242,6 +252,8 @@ function EntityFields({
           zoom and rotation never move it.
         </div>
       </div>
+
+      <EntityReferenceCard entityId={entity.id} />
 
       <div className="inspector-section">
         <div className="field">
