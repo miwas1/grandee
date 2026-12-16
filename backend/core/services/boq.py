@@ -146,6 +146,7 @@ def project_boq(project: Project) -> dict:
         "sort_order", "created_at"
     )
     payloads = [section_payload(section) for section in sections]
+    _attach_references(payloads)
     total = sum(
         (Decimal(section["subtotal"]) for section in payloads), Decimal("0")
     )
@@ -157,6 +158,18 @@ def project_boq(project: Project) -> dict:
         "incomplete": any(section["incomplete"] for section in payloads),
         "currency": project.currency,
     }
+
+
+def _attach_references(sections: list[dict]) -> None:
+    """Add each row's grid reference summary (display only; never a quantity)."""
+    from grids.references import item_summaries  # grids depends on core, not the reverse
+
+    ids = [item["id"] for section in sections for item in section["items"]]
+    summaries = item_summaries(ids) if ids else {}
+    empty = {"texts": [], "review": 0, "missing": 0, "generated": 0}
+    for section in sections:
+        for item in section["items"]:
+            item["references"] = summaries.get(item["id"], empty)
 
 
 @transaction.atomic

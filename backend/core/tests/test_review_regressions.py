@@ -394,8 +394,11 @@ class PerformanceTests(ReviewFixtureMixin, GrandeeAPITestCase):
         self.populate(extra_drawings=3, items=12, markers_per_sheet=6)
         large = [self.query_count(url) for url in urls]
         self.assertEqual(small, large, dict(zip(urls, zip(small, large))))
+        # The export adds three constant queries for grid references, axis
+        # labels and issued references (Day 2); none grows with the project.
+        caps = {urls[3]: 12}
         for url, count in zip(urls, large):
-            self.assertLessEqual(count, 10, url)
+            self.assertLessEqual(count, caps.get(url, 10), url)
 
     def test_project_counts_are_correct_with_many_relations(self):
         self.populate(extra_drawings=2, items=4, markers_per_sheet=3)

@@ -88,7 +88,12 @@ def _auto_label(entity_type: EntityType, sheet: Sheet) -> str:
 
 
 def _is_wall(entity_type: EntityType) -> bool:
-    return entity_type.category == EntityType.Category.WALL
+    """Traced types (wall polylines and area polygons) store points, not x/y."""
+    return entity_type.category in (EntityType.Category.WALL, EntityType.Category.AREA)
+
+
+def _min_points(entity_type: EntityType) -> int:
+    return 3 if entity_type.category == EntityType.Category.AREA else 2
 
 
 def _check_source(source: str) -> str:
@@ -117,8 +122,12 @@ def create_entity(
     is_wall = _is_wall(entity_type)
     if is_wall:
         cleaned_points = _check_points(points or [])
-        if len(cleaned_points) < 2:
-            raise InvalidEntity("Trace at least two points for a wall.")
+        if len(cleaned_points) < _min_points(entity_type):
+            raise InvalidEntity(
+                "Trace at least three points for an area."
+                if _min_points(entity_type) == 3
+                else "Trace at least two points for a wall."
+            )
         cx = round(sum(p[0] for p in cleaned_points) / len(cleaned_points), 6)
         cy = round(sum(p[1] for p in cleaned_points) / len(cleaned_points), 6)
         x_val, y_val = cx, cy
@@ -176,6 +185,8 @@ def update_entity(
                 "A point marker cannot be reclassified as a wall run (or the reverse). "
                 "Remove it and trace the correct type."
             )
+        if len(entity.points or []) < _min_points(entity_type) and _is_wall(entity_type):
+            raise InvalidEntity("An area needs at least three traced points. Trace it again as an area.")
         entity.entity_type = entity_type
         changed = True
     if label is not None:
@@ -197,9 +208,17 @@ def update_entity(
         changed = True
     if points is not ...:
         cleaned = _check_points(points or [])
-        if not point_marker and len(cleaned) < 2:
-            raise InvalidEntity("Trace at least two points for a wall.")
+        if not point_marker and len(cleaned) < _min_points(entity.entity_type):
+            raise InvalidEntity(
+                "Trace at least three points for an area."
+                if _min_points(entity.entity_type) == 3
+                else "Trace at least two points for a wall."
+            )
         entity.points = cleaned
+        if not point_marker and cleaned:
+            # Keep the traced shape's centroid in step with its points.
+            entity.x = round(sum(p[0] for p in cleaned) / len(cleaned), 6)
+            entity.y = round(sum(p[1] for p in cleaned) / len(cleaned), 6)
         changed = True
     if notes is not None:
         entity.notes = notes.strip()

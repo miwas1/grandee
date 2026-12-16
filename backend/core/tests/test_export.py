@@ -78,7 +78,7 @@ class WorkbookExportTests(GrandeeAPITestCase):
 
     def test_workbook_structure_and_formulas(self):
         wb = self.download()
-        self.assertEqual(wb.sheetnames, ["BOQ", "References", "Adjustments"])
+        self.assertEqual(wb.sheetnames, ["BOQ", "References", "Adjustments", "Issued references"])
         boq = wb["BOQ"]
 
         door_row = self.find_row(boq, "Single door D01")
