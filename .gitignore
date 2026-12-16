@@ -12,3 +12,7 @@ node_modules/
 dist/
 *.log
 .pytest_cache/
+private/analysis/
+private/benchmarks/
+private/annotations/
+private/rendered/
