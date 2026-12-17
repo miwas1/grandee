@@ -85,6 +85,14 @@ HEADER_ALIASES = {
         "construction",
         "type of material",
     ),
+    "description": (
+        "description",
+        "desc",
+        "doordescription",
+        "windowdescription",
+        "specification",
+        "spec",
+    ),
     "floor_scope": (
         "floor",
         "floors",
@@ -667,6 +675,7 @@ def _table_from_grid(
         height_raw = cell_text("height")
         units = cell_text("units") or units_inferred
         material = cell_text("material")
+        description = cell_text("description")
         # Never inherit the schedule sheet's own floor: blank means the row is
         # unscoped and applies to the explicit pairing scope.
         floor_scope = cell_text("floor_scope")
@@ -682,6 +691,7 @@ def _table_from_grid(
             "height": height_raw,
             "units": cell_text("units"),
             "material": material,
+            "description": description,
             "floor_scope": cell_text("floor_scope"),
             "all": [cell["text"] for cell in cells],
         }
@@ -692,6 +702,7 @@ def _table_from_grid(
             "height": cells[field_to_col["height"]]["box"] if "height" in field_to_col else [],
             "units": cells[field_to_col["units"]]["box"] if "units" in field_to_col else [],
             "material": cells[field_to_col["material"]]["box"] if "material" in field_to_col else [],
+            "description": cells[field_to_col["description"]]["box"] if "description" in field_to_col else [],
             "floor_scope": cells[field_to_col["floor_scope"]]["box"] if "floor_scope" in field_to_col else [],
         }
         records.append(
@@ -716,6 +727,7 @@ def _table_from_grid(
                 "height_value": _numeric_value(height_raw),
                 "units": units,
                 "material": material,
+                "description": description,
                 "floor_scope": floor_scope,
                 "issues": issues,
                 "column_mapping": {field: col for col, field in mapping.items()},
@@ -1223,7 +1235,7 @@ def rebuild_table_with_mapping(table: dict, mapping_override: dict, sheet, setti
     """
     if not table:
         raise ValueError("No schedule table is available for remapping.")
-    allowed = ("mark", "qty", "width", "height", "units", "material", "floor_scope")
+    allowed = ("mark", "qty", "width", "height", "units", "material", "description", "floor_scope")
     column_labels = {int(k): v for k, v in (table.get("column_labels") or {}).items()}
     rows = table.get("rows") or []
     column_count = len(column_labels)
@@ -1270,6 +1282,7 @@ def rebuild_table_with_mapping(table: dict, mapping_override: dict, sheet, setti
         height_raw = cell_text("height")
         units = cell_text("units") or units_inferred
         material = cell_text("material")
+        description = cell_text("description")
         # Never inherit the schedule sheet's own floor: blank means the row is
         # unscoped and applies to the explicit pairing scope.
         floor_scope = cell_text("floor_scope")
@@ -1294,6 +1307,7 @@ def rebuild_table_with_mapping(table: dict, mapping_override: dict, sheet, setti
                     "height": height_raw,
                     "units": cell_text("units"),
                     "material": material,
+                    "description": description,
                     "floor_scope": cell_text("floor_scope"),
                     "all": cells,
                 },
@@ -1313,6 +1327,7 @@ def rebuild_table_with_mapping(table: dict, mapping_override: dict, sheet, setti
                 "height_value": _numeric_value(height_raw),
                 "units": units,
                 "material": material,
+                "description": description,
                 "floor_scope": floor_scope,
                 "issues": issues,
                 "column_mapping": {field: col for field, col in field_to_col.items()},

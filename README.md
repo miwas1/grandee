@@ -108,6 +108,47 @@ No runtime AI calls, cloud services, Docker, Redis or authentication are require
 
 ---
 
+## Day 5: measured quantities and the typed BOQ (feature-flagged)
+
+Enable with `GRANDEE_ENABLE_WALL_MEASUREMENTS=1 GRANDEE_ENABLE_TYPED_BOQ_LINKS=1
+GRANDEE_ENABLE_MEASURED_BOQ=1` (add `GRANDEE_ENABLE_DIMENSIONS=1` for dimension
+evidence). With the flags off, every Day 1–4 count path is unchanged.
+
+- **Measurement engine** (`backend/core/measurement/`): Decimal, unit-typed
+  (No., mm, m, mm², m², m³), versioned formulas as restricted operation trees
+  (no `eval`), dependency ordering with cycle detection, explicit rounding
+  applied once. A missing input leaves a measurement *pending*; it is never
+  zero.
+- **Walls**: confirmed length/height (or explicit height segments), confirmed
+  thickness and material, internal/external faces; centreline or face basis;
+  confirmed L/T/X junction adjustments so corners are not double counted.
+  Thickness is never inferred from line spacing.
+- **Openings**: deductions proposed from confirmed hosts and applied only when
+  approved; duplicates, deductions above gross, overlaps and moved/resized
+  openings are refused or returned to review. One door stays one occurrence
+  while affecting several finishes.
+- **Rooms**: confirmed internal boundaries (not centreline previews) with holes,
+  zones, ceiling only when confirmed, skirting less approved door interruptions
+  (windows are never deducted automatically).
+- **Bill**: one quantity path per row type — `count` (legacy), `length` /
+  `area` / `volume` (sum of contributing measurements), `manual` (documented
+  source required). *Generate BOQ* groups by specification, never merges
+  incompatible materials/thicknesses and keeps unidentified walls in an
+  *Items requiring review* section. Rates use the project currency (NGN by
+  default); a blank rate is not a zero rate.
+- **Review**: eight row statuses, a central review panel and reviewed-export
+  blockers. Application-level review only — not professional certification.
+- **Exports**: 10-sheet editable workbook with live formulas (count rows use
+  `COUNTIFS`, measured rows `SUMIFS` over measurement lines, never `COUNTIFS`)
+  and an annotated PDF with markers for referenced elements.
+- Measurement rules are a neutral **project-defined** profile; Grandee is not
+  described as BESMM4 compliant.
+
+Details: `docs/day-5-acceptance.md`, `docs/day-5-measurement-validation.md`,
+`docs/day-6-readiness.md`.
+
+---
+
 ## Requirements
 
 - Python **3.12**
@@ -194,6 +235,8 @@ The backend has 223 tests:
 - `grids` (70): label rules, geometry, detection on synthetic sheets, coverage, reference-grid generation, entity-to-grid assignment, review flags, history, issues, export columns, and the HTTP workflows, including failure paths;
 - `similarity` (37): the Find Similar engine on synthetic plans with exact ground truth (rotated, mirrored and scaled doors, other floors, nearby symbols, distractors, tags, negative examples), plus the API: progress, proposal caching, preview equals apply, duplicate protection, history and undo, scopes, failure paths and the training-consent gate;
 - `benchmarks` (58): matching geometry, one-to-one assignment and duplicate detection, metric grouping and metadata, AI/ground-truth safeguards, annotation version/export/import/compare API, discovery splits and rendering helpers, detectors A–G on synthetic fixtures, Claude client cache/budget/concurrency/escalation/validation, and the detector-lab API.
+
+Day 5 adds `core.tests.test_day5_measurement_engine` (mandatory measurement acceptance tests 1–8 and engine unit tests), `core.tests.test_day5_measured_boq` (generation, recalculation, review, workbook evaluated with `pycel`, annotated PDF, AI-suggestion validation) and `core.tests.test_day5_migration` (0017 ↔ 0018 parity and rollback). The full suite count and timing are recorded in `docs/day-5-acceptance.md`. Run the backend suite serially (`--parallel` aborts on a pickling error that predates Day 5). The Day 5 browser workflow is `node scripts/day5-e2e.mjs` and the workbook check is `scripts/validate_workbook.py` (uses LibreOffice when installed, otherwise `pycel`, and says which).
 
 Install the test-only extras first. `pycel` recalculates exported Excel formulas, so the workbook arithmetic is checked by an independent engine:
 
@@ -353,6 +396,10 @@ None of these run today. The assisted-review endpoint exists but is disabled.
 | `GRANDEE_CLAUDE_PRICING_JSON` | built-in estimate | Overrides Detector F per-million-token pricing |
 | `GRANDEE_SIMILARITY_CACHE_DIR` | `MEDIA_ROOT/similarity-cache` | Private cache for Find Similar page renders and vector primitives |
 | `GRANDEE_WEB_PORT` / `GRANDEE_API_PORT` | `5175` / `8000` | Vite dev server port and API proxy target, if the defaults are taken |
+| `GRANDEE_ENABLE_WALL_MEASUREMENTS` / `GRANDEE_ENABLE_TYPED_BOQ_LINKS` | `0` | Day 4 wall runs, opening hosts and typed links |
+| `GRANDEE_ENABLE_DIMENSIONS` | `0` | Day 5 dimension evidence, calibration and measuring tools |
+| `GRANDEE_ENABLE_MEASURED_BOQ` | `0` | Day 5 measurement engine, measured bill rows, Generate BOQ, review panel, typed workbook |
+| `GRANDEE_ALLOW_CLAUDE_DESCRIPTIONS` | `0` | Optional AI wording suggestions for generated descriptions (also needs a key and project AI consent; never auto-applied) |
 
 ---
 

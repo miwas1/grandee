@@ -396,7 +396,9 @@ class PerformanceTests(ReviewFixtureMixin, GrandeeAPITestCase):
         self.assertEqual(small, large, dict(zip(urls, zip(small, large))))
         # The export adds three constant queries for grid references, axis
         # labels and issued references (Day 2); none grows with the project.
-        caps = {urls[3]: 12}
+        # Day 5: the bill prefetches typed measurements once (one constant
+        # query, never per row), so its cap is 11.
+        caps = {urls[2]: 11, urls[3]: 12}
         for url, count in zip(urls, large):
             self.assertLessEqual(count, caps.get(url, 10), url)
 

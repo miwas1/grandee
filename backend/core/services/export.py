@@ -350,11 +350,18 @@ def build_workbook(project: Project, mode: str = "draft") -> tuple[bytes, str]:
                 item_cell=f"${BOQ_ITEM_ID_COL}{current}",
                 verification="<>rejected",
             )
-            boq_sheet.cell(
-                row=current,
-                column=4,
-                value=f'=IF(I{current}="",{counting_formula}+H{current},I{current})',
-            )
+            if getattr(item, "quantity_type", "count") == "count":
+                boq_sheet.cell(
+                    row=current,
+                    column=4,
+                    value=f'=IF(I{current}="",{counting_formula}+H{current},I{current})',
+                )
+            else:
+                # Day 5 typed rows never use the integer COUNTIFS path. This
+                # legacy workbook carries the server quantity as a value; the
+                # typed workbook holds the full measurement formulas.
+                quantity_value = item.effective_quantity if item.quantity_available else None
+                boq_sheet.cell(row=current, column=4, value=quantity_value)
             if item.rate is None:
                 boq_sheet.cell(row=current, column=5, value=None)
             else:

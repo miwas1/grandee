@@ -881,6 +881,9 @@ def _restore_hosts(opening_id, snapshots: list[dict]) -> None:
         }
         OpeningHost.objects.update_or_create(id=snapshot["id"], defaults=defaults)
     OpeningHost.objects.filter(occurrence_id=opening_id).exclude(id__in=keep_ids).delete()
+    from core.services import measurement_service as _measurement_service
+
+    _measurement_service.on_hosts_changed(opening_id, "Opening host decision undone")
 
 
 def _push_history(run: HostSuggestionRun, opening_id, action: str, decision_id: str | None = None) -> None:
@@ -1140,6 +1143,9 @@ def confirm_host(
                 "superseded_at": timezone.now().isoformat(),
             }
             other.save(update_fields=["status", "stale_reason", "location_evidence", "updated_at"])
+    from core.services import measurement_service as _measurement_service
+
+    _measurement_service.on_hosts_changed(entity.id, "Opening host changed")
     decision = OpeningHostDecision.objects.create(
         sheet=sheet,
         drawing_sha256=run.drawing_sha256,
@@ -1291,6 +1297,9 @@ def detach_host(run: HostSuggestionRun, occurrence_id, *, reason: str = "") -> d
         host.save(
             update_fields=["status", "stale_reason", "approval", "location_evidence", "updated_at"]
         )
+    from core.services import measurement_service as _measurement_service
+
+    _measurement_service.on_hosts_changed(occurrence_id, "Opening host detached")
     first = hosts[0]
     decision = OpeningHostDecision.objects.create(
         sheet=sheet,

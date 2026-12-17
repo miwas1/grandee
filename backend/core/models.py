@@ -334,6 +334,18 @@ class BOQItem(TimeStampedModel):
         GENERATED = "generated", "Generated"
         USER = "user", "User"
 
+    class QuantityType(models.TextChoices):
+        COUNT = "count", "Count"
+        LENGTH = "length", "Length"
+        AREA = "area", "Area"
+        VOLUME = "volume", "Volume"
+        MANUAL = "manual", "Documented manual quantity"
+
+    class RowKind(models.TextChoices):
+        ITEM = "item", "Item"
+        SUBHEADING = "subheading", "Subheading"
+        NOTE = "note", "Note"
+
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     section = models.ForeignKey(BOQSection, on_delete=models.CASCADE, related_name="items")
     code = models.CharField(max_length=30, blank=True, default="")
@@ -359,6 +371,16 @@ class BOQItem(TimeStampedModel):
         max_length=12, choices=DescriptionSource.choices, default=DescriptionSource.USER
     )
     flags = models.JSONField(default=list, blank=True)
+    # Day 5 typed quantities. ``count`` keeps the legacy Entity.boq_item path
+    # unchanged; ``length``/``area``/``volume`` sum linked Measurement net
+    # values in this row's unit; ``manual`` is a documented manual quantity.
+    quantity_type = models.CharField(max_length=10, choices=QuantityType.choices, default=QuantityType.COUNT)
+    manual_quantity = models.DecimalField(max_digits=16, decimal_places=3, null=True, blank=True)
+    manual_source = models.CharField(max_length=300, blank=True, default="")
+    row_kind = models.CharField(max_length=12, choices=RowKind.choices, default=RowKind.ITEM)
+    excluded = models.BooleanField(default=False)
+    spec = models.JSONField(default=dict, blank=True)
+    rounding = models.JSONField(default=dict, blank=True)
 
     class Meta:
         ordering = ["sort_order", "created_at"]
@@ -384,8 +406,54 @@ class BOQItem(TimeStampedModel):
         return self.entities.filter(counted_entities_q("")).count()
 
     @property
+    def is_measured(self) -> bool:
+        return self.quantity_type in (
+            self.QuantityType.LENGTH,
+            self.QuantityType.AREA,
+            self.QuantityType.VOLUME,
+        )
+
+    def contributing_measurements(self) -> list:
+        """Included, non-excluded, non-superseded measurements (prefetch friendly)."""
+        if not self.is_measured or self.pk is None:
+            return []
+        return [
+            m
+            for m in self.measurements.all()
+            if m.include_in_boq and m.status not in ("excluded", "superseded")
+        ]
+
+    @property
+    def measured_base_quantity(self) -> Decimal:
+        """Sum of contributing net quantities in this row's unit (pending ones excluded).
+
+        Rounded once, at bill level, under the row's rounding policy. Pending
+        measurements (net ``None``) add nothing and flag the row incomplete;
+        they are never treated as zero quantities.
+        """
+        from core.measurement.rounding import RoundingPolicy
+        from core.measurement.units import convert
+
+        total = Decimal("0")
+        for measurement in self.contributing_measurements():
+            if measurement.net is None:
+                continue
+            total += convert(measurement.net, measurement.unit, self.unit)
+        policy = RoundingPolicy.from_dict(self.rounding, self.unit)
+        return policy.apply(total)
+
+    @property
     def raw_derived_quantity(self) -> Decimal:
-        """Unique counted occurrences plus the explicit adjustment (may be < 0)."""
+        """Unique counted occurrences plus the explicit adjustment (may be < 0).
+
+        Measured rows use their measurement total; manual rows their
+        documented manual quantity. Count rows are unchanged.
+        """
+        if self.is_measured:
+            return (self.measured_base_quantity + self.quantity_adjustment).quantize(QUANTITY)
+        if self.quantity_type == self.QuantityType.MANUAL:
+            base = self.manual_quantity if self.manual_quantity is not None else Decimal("0")
+            return (base + self.quantity_adjustment).quantize(QUANTITY)
         return (Decimal(self.linked_count) + self.quantity_adjustment).quantize(QUANTITY)
 
     @property
@@ -402,8 +470,26 @@ class BOQItem(TimeStampedModel):
         return self.derived_quantity
 
     @property
+    def is_priced_row(self) -> bool:
+        """Headings and notes carry no quantity; excluded rows stay out of totals."""
+        return self.row_kind == self.RowKind.ITEM and not self.excluded
+
+    @property
+    def quantity_available(self) -> bool:
+        """False when a measured/manual row has no calculated quantity at all.
+
+        Such a row is *pending*: it is never priced as zero. Count rows and
+        overridden rows always have a quantity.
+        """
+        if self.override_quantity is not None or self.quantity_type == self.QuantityType.COUNT:
+            return True
+        if self.quantity_type == self.QuantityType.MANUAL:
+            return self.manual_quantity is not None
+        return any(m.net is not None for m in self.contributing_measurements())
+
+    @property
     def amount(self) -> Decimal | None:
-        if self.rate is None:
+        if self.rate is None or not self.is_priced_row or not self.quantity_available:
             return None
         return (self.rate * self.effective_quantity).quantize(MONEY, rounding=ROUND_HALF_UP)
 
@@ -521,6 +607,19 @@ class WallRun(TimeStampedModel):
         "self", null=True, blank=True, on_delete=models.SET_NULL, related_name="splits"
     )
     metadata = models.JSONField(default=dict, blank=True)
+    # Day 5 classification. ``thickness_m`` keeps its legacy 0.100 default for
+    # face previews, but it is *unconfirmed* until ``thickness_confirmed``;
+    # measurements never use an unconfirmed thickness. Material, position and
+    # face sides are user decisions; nothing is inferred from line spacing.
+    position = models.CharField(max_length=10, blank=True, default="")  # internal | external | ""
+    material = models.CharField(max_length=80, blank=True, default="")
+    material_confirmed = models.BooleanField(default=False)
+    thickness_confirmed = models.BooleanField(default=False)
+    wall_type = models.CharField(max_length=80, blank=True, default="")
+    specification = models.CharField(max_length=300, blank=True, default="")
+    height_segments = models.JSONField(default=list, blank=True)
+    face_a_side = models.CharField(max_length=10, blank=True, default="")  # internal | external | ""
+    face_b_side = models.CharField(max_length=10, blank=True, default="")
 
     class Meta:
         ordering = ["created_at", "id"]
@@ -955,6 +1054,10 @@ class ScheduleRecord(TimeStampedModel):
     height_value = models.CharField(max_length=60, blank=True, default="")
     units = models.CharField(max_length=40, blank=True, default="")
     material = models.CharField(max_length=200, blank=True, default="")
+    # Day 5: description column and per-field reviewer confirmations
+    # ({field: {"value": ..., "by": ..., "at": ...}}).
+    description = models.CharField(max_length=300, blank=True, default="")
+    confirmed_fields = models.JSONField(default=dict, blank=True)
     floor_scope = models.CharField(max_length=120, blank=True, default="")
     schedule_type = models.CharField(
         max_length=20, choices=ScheduleType.choices, default=ScheduleType.TYPE_ONLY
@@ -995,6 +1098,11 @@ class SchedulePair(TimeStampedModel):
     status = models.CharField(max_length=20, choices=Status.choices, default=Status.PROPOSED)
     confirmed_by = models.CharField(max_length=120, blank=True, default="")
     note = models.CharField(max_length=300, blank=True, default="")
+    # Day 5: explicit association. ``schedule_kind`` restricts the plan side to
+    # doors or windows; ``plan_sheets`` (when set) restricts it to the named
+    # plan sheets. Matching marks alone never associate documents.
+    schedule_kind = models.CharField(max_length=20, blank=True, default="mixed")
+    plan_sheets = models.ManyToManyField(Sheet, blank=True, related_name="schedule_pairs")
 
     class Meta:
         ordering = ["created_at", "id"]
@@ -1060,3 +1168,704 @@ class ScheduleDiscrepancy(TimeStampedModel):
             models.UniqueConstraint(fields=["pair", "mark_key"], name="unique_schedule_discrepancy_mark")
         ]
         indexes = [models.Index(fields=["pair", "status"])]
+
+
+# ---------------------------------------------------------------------------
+# Day 5 (feature-flagged): dimension evidence, calibration and measurements
+# ---------------------------------------------------------------------------
+class ScaleCalibration(TimeStampedModel):
+    """A drawing scale for one sheet revision, plan region or viewport.
+
+    ``mm_per_pt_x``/``mm_per_pt_y`` convert unrotated PDF points to physical
+    millimetres. They stay ``None`` until established; a calibration that is
+    not ``reliable`` and ``confirmed`` never produces calibrated measurements.
+    Generated reference grids are never calibration evidence.
+    """
+
+    class Method(models.TextChoices):
+        AUTO_PRINTED = "auto_printed", "Automatic from printed dimensions"
+        MANUAL_TWO_POINT = "manual_two_point", "Manual two-point"
+        PRINTED_SCALE = "printed_scale", "Printed drawing scale"
+
+    class Status(models.TextChoices):
+        PROPOSED = "proposed", "Proposed"
+        NEEDS_CONFIRMATION = "needs_confirmation", "Needs manual confirmation"
+        CONFIRMED = "confirmed", "Confirmed"
+        BLOCKED = "blocked", "Blocked (reliability not established)"
+        REJECTED = "rejected", "Rejected"
+        SUPERSEDED = "superseded", "Superseded"
+
+    class Reliability(models.TextChoices):
+        UNKNOWN = "unknown", "Unknown"
+        RELIABLE = "reliable", "Reliable"
+        WARNING = "warning", "Disagreement above tolerance"
+        UNRELIABLE = "unreliable", "Unreliable"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    project = models.ForeignKey(Project, on_delete=models.CASCADE, related_name="scale_calibrations")
+    sheet = models.ForeignKey(Sheet, on_delete=models.CASCADE, related_name="scale_calibrations")
+    drawing_sha256 = models.CharField(max_length=64, blank=True, default="")
+    sheet_revision = models.CharField(max_length=50, blank=True, default="")
+    page_number = models.PositiveIntegerField(default=1)
+    # Normalised plan region / viewport [x0, y0, x1, y1]; [] = whole sheet.
+    region = models.JSONField(default=list, blank=True)
+    viewport_label = models.CharField(max_length=120, blank=True, default="")
+    method = models.CharField(max_length=30, choices=Method.choices)
+    status = models.CharField(max_length=30, choices=Status.choices, default=Status.PROPOSED)
+    reliability = models.CharField(max_length=20, choices=Reliability.choices, default=Reliability.UNKNOWN)
+    mm_per_pt_x = models.DecimalField(max_digits=18, decimal_places=9, null=True, blank=True)
+    mm_per_pt_y = models.DecimalField(max_digits=18, decimal_places=9, null=True, blank=True)
+    anisotropic = models.BooleanField(default=False)
+    xy_disagreement_pct = models.FloatField(null=True, blank=True)
+    tolerance_pct = models.FloatField(default=2.0)
+    max_reference_disagreement_pct = models.FloatField(null=True, blank=True)
+    printed_scale = models.CharField(max_length=40, blank=True, default="")
+    references = models.JSONField(default=list, blank=True)
+    rejected_references = models.JSONField(default=list, blank=True)
+    check_results = models.JSONField(default=list, blank=True)
+    validation = models.JSONField(default=dict, blank=True)
+    warnings = models.JSONField(default=list, blank=True)
+    confirmed_by = models.CharField(max_length=120, blank=True, default="")
+    confirmed_at = models.DateTimeField(null=True, blank=True)
+    note = models.CharField(max_length=300, blank=True, default="")
+    history = models.JSONField(default=list, blank=True)
+
+    class Meta:
+        ordering = ["created_at", "id"]
+        indexes = [models.Index(fields=["sheet", "status"]), models.Index(fields=["project", "status"])]
+
+
+class DimensionEvidence(TimeStampedModel):
+    """One dimensional value with everything needed to verify it on the drawing.
+
+    The printed text, its parsed value and unit, the normalised value, the
+    dimension line, extension lines and terminators are kept separately from
+    what the value is believed to measure (:class:`DimensionAssociation`).
+    ``value_mm`` is ``None`` whenever the value is unknown, never zero.
+    Geometry is stored in normalised unrotated page coordinates.
+    """
+
+    class SourceKind(models.TextChoices):
+        EXPLICIT_PRINTED = "explicit_printed", "Explicit printed dimension"
+        SCHEDULE = "schedule", "Schedule dimension"
+        MANUAL = "manual", "Manually entered measurement"
+        CALIBRATED_GEOMETRIC = "calibrated_geometric", "Calibrated geometric measurement"
+        AI_PROPOSED = "ai_proposed", "AI-proposed measurement"
+        MISSING = "missing", "Missing measurement"
+        CONFLICTING = "conflicting", "Conflicting measurement"
+        DERIVED = "derived", "Derived from a confirmed chain"
+
+    class MeasurementKind(models.TextChoices):
+        LINEAR = "linear", "Linear dimension"
+        DISTANCE = "distance", "Point-to-point distance"
+        HORIZONTAL = "horizontal", "Horizontal distance"
+        VERTICAL = "vertical", "Vertical distance"
+        POLYLINE = "polyline", "Polyline length"
+        AREA = "area", "Polygon area"
+        PERIMETER = "perimeter", "Perimeter"
+        WALL_LENGTH = "wall_length", "Wall length"
+        WALL_THICKNESS = "wall_thickness", "Wall thickness"
+        OPENING_WIDTH = "opening_width", "Opening width"
+        OPENING_HEIGHT = "opening_height", "Opening height"
+        HEIGHT = "height", "Height"
+        SIZE_PAIR = "size_pair", "Width x height"
+
+    class Direction(models.TextChoices):
+        HORIZONTAL = "horizontal", "Horizontal"
+        VERTICAL = "vertical", "Vertical"
+        ROTATED = "rotated", "Rotated"
+        NONE = "", "Not directional"
+
+    class Status(models.TextChoices):
+        PROPOSED = "proposed", "Proposed"
+        CONFIRMED = "confirmed", "Confirmed"
+        REJECTED = "rejected", "Rejected"
+        BLOCKED = "blocked", "Blocked (no reliable calibration)"
+        CONFLICTING = "conflicting", "Conflicting"
+        MISSING = "missing", "Missing"
+        DELETED = "deleted", "Deleted"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    project = models.ForeignKey(Project, on_delete=models.CASCADE, related_name="dimension_evidence")
+    drawing = models.ForeignKey(Drawing, on_delete=models.CASCADE, related_name="dimension_evidence")
+    sheet = models.ForeignKey(Sheet, on_delete=models.CASCADE, related_name="dimension_evidence")
+    sheet_revision = models.CharField(max_length=50, blank=True, default="")
+    drawing_sha256 = models.CharField(max_length=64, blank=True, default="")
+    page_number = models.PositiveIntegerField(default=1)
+    region = models.JSONField(default=list, blank=True)
+    source_kind = models.CharField(max_length=30, choices=SourceKind.choices)
+    measurement_kind = models.CharField(max_length=30, choices=MeasurementKind.choices, default=MeasurementKind.LINEAR)
+    role = models.CharField(max_length=40, blank=True, default="")
+    direction = models.CharField(max_length=20, choices=Direction.choices, blank=True, default=Direction.NONE)
+    angle_deg = models.FloatField(null=True, blank=True)
+    original_text = models.CharField(max_length=200, blank=True, default="")
+    parsed_value = models.DecimalField(max_digits=18, decimal_places=4, null=True, blank=True)
+    original_unit = models.CharField(max_length=10, blank=True, default="")
+    unit_source = models.CharField(max_length=30, blank=True, default="")
+    value_mm = models.DecimalField(max_digits=18, decimal_places=3, null=True, blank=True)
+    secondary_value_mm = models.DecimalField(max_digits=18, decimal_places=3, null=True, blank=True)
+    area_mm2 = models.DecimalField(max_digits=24, decimal_places=1, null=True, blank=True)
+    text_box = models.JSONField(default=list, blank=True)
+    text_polygon = models.JSONField(default=list, blank=True)
+    dimension_line = models.JSONField(default=list, blank=True)
+    extension_lines = models.JSONField(default=list, blank=True)
+    terminators = models.JSONField(default=list, blank=True)
+    points = models.JSONField(default=list, blank=True)
+    geometric_length_pt = models.FloatField(null=True, blank=True)
+    chain_key = models.CharField(max_length=64, blank=True, default="", db_index=True)
+    chain_index = models.IntegerField(null=True, blank=True)
+    span = models.JSONField(default=dict, blank=True)
+    calibration = models.ForeignKey(
+        ScaleCalibration, null=True, blank=True, on_delete=models.SET_NULL, related_name="measurements"
+    )
+    extraction_method = models.CharField(max_length=40, blank=True, default="")
+    extractor_version = models.CharField(max_length=40, blank=True, default="")
+    confidence = models.FloatField(null=True, blank=True)
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.PROPOSED)
+    flags = models.JSONField(default=list, blank=True)
+    parse = models.JSONField(default=dict, blank=True)
+    derivation = models.JSONField(default=dict, blank=True)
+    ai_suggestion = models.JSONField(default=dict, blank=True)
+    corrections = models.JSONField(default=list, blank=True)
+    stable_key = models.CharField(max_length=64, blank=True, default="", db_index=True)
+    version = models.PositiveIntegerField(default=1)
+    verified_by = models.CharField(max_length=120, blank=True, default="")
+    verified_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["created_at", "id"]
+        indexes = [
+            models.Index(fields=["sheet", "status"]),
+            models.Index(fields=["project", "source_kind"]),
+        ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["sheet", "drawing_sha256", "stable_key"],
+                condition=~models.Q(stable_key=""),
+                name="unique_dimension_stable_key",
+            )
+        ]
+
+
+class MeasurementSource(TimeStampedModel):
+    """One source offered for a dimensional value; exactly one is active.
+
+    Replacing a source deactivates the previous one but never deletes it, so
+    the history of where a value came from stays auditable.
+    """
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    dimension = models.ForeignKey(DimensionEvidence, on_delete=models.CASCADE, related_name="sources")
+    kind = models.CharField(max_length=30, choices=DimensionEvidence.SourceKind.choices)
+    method = models.CharField(max_length=40, blank=True, default="")
+    value_mm = models.DecimalField(max_digits=18, decimal_places=3, null=True, blank=True)
+    raw_text = models.CharField(max_length=200, blank=True, default="")
+    details = models.JSONField(default=dict, blank=True)
+    is_active = models.BooleanField(default=True)
+    created_by = models.CharField(max_length=120, blank=True, default="")
+    superseded_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["created_at", "id"]
+        indexes = [models.Index(fields=["dimension", "is_active"])]
+
+
+class DimensionAssociation(TimeStampedModel):
+    """What a dimension is believed to measure (wall, face, opening, room, grid interval).
+
+    Grid-interval associations are references only: changing a grid label or
+    axis never changes the physical value of the dimension.
+    """
+
+    class TargetKind(models.TextChoices):
+        WALL_RUN = "wall_run", "Wall run"
+        WALL_SEGMENT = "wall_segment", "Wall segment"
+        WALL_FACE = "wall_face", "Wall face"
+        DOOR = "door", "Door"
+        WINDOW = "window", "Window"
+        OPENING = "opening", "Opening"
+        ROOM = "room", "Room"
+        GRID_INTERVAL = "grid_interval", "Grid interval"
+
+    class Status(models.TextChoices):
+        PROPOSED = "proposed", "Proposed"
+        CONFIRMED = "confirmed", "Confirmed"
+        REJECTED = "rejected", "Rejected"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    dimension = models.ForeignKey(DimensionEvidence, on_delete=models.CASCADE, related_name="associations")
+    target_kind = models.CharField(max_length=30, choices=TargetKind.choices)
+    target_id = models.CharField(max_length=80)
+    target_detail = models.JSONField(default=dict, blank=True)
+    role = models.CharField(max_length=40, blank=True, default="")
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.PROPOSED)
+    method = models.CharField(max_length=40, blank=True, default="manual")
+    score = models.FloatField(null=True, blank=True)
+    created_by = models.CharField(max_length=120, blank=True, default="")
+    history = models.JSONField(default=list, blank=True)
+
+    class Meta:
+        ordering = ["created_at", "id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["dimension", "target_kind", "target_id", "role"],
+                name="unique_dimension_association",
+            )
+        ]
+        indexes = [models.Index(fields=["target_kind", "target_id"])]
+
+
+class MeasurementRevision(models.Model):
+    """Append-only version history for a dimension or a calculated measurement.
+
+    Exactly one of ``dimension`` (Day 5 dimension evidence) or ``measurement``
+    (Day 5 calculated quantity) is set.
+    """
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    dimension = models.ForeignKey(
+        DimensionEvidence, null=True, blank=True, on_delete=models.CASCADE, related_name="revisions"
+    )
+    measurement = models.ForeignKey(
+        "Measurement", null=True, blank=True, on_delete=models.CASCADE, related_name="revisions"
+    )
+    version = models.PositiveIntegerField()
+    action = models.CharField(max_length=40)
+    before = models.JSONField(default=dict, blank=True)
+    after = models.JSONField(default=dict, blank=True)
+    reason = models.CharField(max_length=300, blank=True, default="")
+    by = models.CharField(max_length=120, blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["dimension_id", "version", "created_at"]
+        indexes = [models.Index(fields=["dimension", "version"])]
+
+
+class ScheduleIssue(TimeStampedModel):
+    """A non-count plan/schedule discrepancy found during reconciliation (Stage 4E).
+
+    Count differences stay in :class:`ScheduleDiscrepancy`. Issues cover
+    unmatched plan occurrences, conflicting dimensions, duplicate schedule
+    definitions, missing specifications and revision conflicts, each with both
+    sources side by side and an append-only decision history.
+    """
+
+    class Kind(models.TextChoices):
+        UNMATCHED_PLAN_ENTITY = "unmatched_plan_entity", "Plan occurrence without a mark"
+        MISSING_SCHEDULE_REFERENCE = "missing_schedule_reference", "Plan mark missing from schedule"
+        CONFLICTING_DIMENSION = "conflicting_dimension", "Conflicting dimensions"
+        DUPLICATE_DEFINITION = "duplicate_definition", "Duplicate schedule definition"
+        MISSING_SPECIFICATION = "missing_specification", "Missing specification"
+        REVISION_CONFLICT = "revision_conflict", "Revision conflict"
+
+    class Status(models.TextChoices):
+        OPEN = "open", "Open"
+        RESOLVED = "resolved", "Resolved"
+        DISMISSED = "dismissed", "Dismissed with note"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    pair = models.ForeignKey(SchedulePair, on_delete=models.CASCADE, related_name="issues")
+    kind = models.CharField(max_length=40, choices=Kind.choices)
+    subject_key = models.CharField(max_length=160)
+    mark_key = models.CharField(max_length=120, blank=True, default="")
+    severity = models.CharField(max_length=20, default="blocking")
+    message = models.CharField(max_length=400, blank=True, default="")
+    plan_side = models.JSONField(default=dict, blank=True)
+    schedule_side = models.JSONField(default=dict, blank=True)
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.OPEN)
+    resolution = models.CharField(max_length=40, blank=True, default="")
+    resolution_note = models.CharField(max_length=300, blank=True, default="")
+    resolution_by = models.CharField(max_length=120, blank=True, default="")
+    resolved_at = models.DateTimeField(null=True, blank=True)
+    fingerprint = models.CharField(max_length=64, blank=True, default="")
+    stale = models.BooleanField(default=False)
+    active = models.BooleanField(default=True)
+    events = models.JSONField(default=list, blank=True)
+
+    class Meta:
+        ordering = ["kind", "mark_key", "subject_key", "created_at"]
+        constraints = [
+            models.UniqueConstraint(fields=["pair", "kind", "subject_key"], name="unique_schedule_issue_subject")
+        ]
+        indexes = [models.Index(fields=["pair", "status"])]
+
+
+# ---------------------------------------------------------------------------
+# Day 5: deterministic measurement engine (typed quantities, deductions,
+# dependencies, profiles, revisions and issued snapshots)
+# ---------------------------------------------------------------------------
+class MeasurementProfile(TimeStampedModel):
+    """Project-defined measurement rules (overrides on the neutral defaults).
+
+    ``standard`` names the rule provider. Only ``project`` is available; the
+    ``besmm4`` provider is an extension point and refuses to supply rules.
+    No profile is described as compliant with any published standard.
+    """
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    project = models.ForeignKey(Project, on_delete=models.CASCADE, related_name="measurement_profiles")
+    name = models.CharField(max_length=120)
+    standard = models.CharField(max_length=20, default="project")
+    version = models.PositiveIntegerField(default=1)
+    rules = models.JSONField(default=dict, blank=True)
+    is_active = models.BooleanField(default=True)
+    notes = models.CharField(max_length=300, blank=True, default="")
+
+    class Meta:
+        ordering = ["created_at", "id"]
+        constraints = [
+            models.UniqueConstraint(fields=["project", "name"], name="unique_measurement_profile_name")
+        ]
+
+
+class RoomBoundary(TimeStampedModel):
+    """A verified *internal* room boundary in metres (not a centreline preview).
+
+    ``outer`` and ``holes`` hold ``[x_m, y_m]`` string pairs. Sources:
+    ``manual_dimensions`` (confirmed internal dimensions), ``manual_polygon``
+    (user-corrected outline) or ``derived_faces`` (centreline polygon offset
+    by confirmed half-thicknesses under a confirmed calibration).
+    """
+
+    class Source(models.TextChoices):
+        MANUAL_DIMENSIONS = "manual_dimensions", "Confirmed internal dimensions"
+        MANUAL_POLYGON = "manual_polygon", "Manually corrected boundary"
+        DERIVED_FACES = "derived_faces", "Derived from confirmed wall faces"
+
+    class Status(models.TextChoices):
+        PROPOSED = "proposed", "Proposed"
+        CONFIRMED = "confirmed", "Confirmed"
+        SUPERSEDED = "superseded", "Superseded"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    project = models.ForeignKey(Project, on_delete=models.CASCADE, related_name="room_boundaries")
+    sheet = models.ForeignKey(Sheet, null=True, blank=True, on_delete=models.SET_NULL, related_name="room_boundaries")
+    room_key = models.CharField(max_length=80, blank=True, default="")
+    name = models.CharField(max_length=200, blank=True, default="")
+    floor = models.CharField(max_length=100, blank=True, default="")
+    source = models.CharField(max_length=30, choices=Source.choices)
+    outer = models.JSONField(default=list, blank=True)
+    holes = models.JSONField(default=list, blank=True)
+    zones = models.JSONField(default=list, blank=True)
+    ceiling_confirmed = models.BooleanField(default=False)
+    ceiling_height_m = models.DecimalField(max_digits=12, decimal_places=3, null=True, blank=True)
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.PROPOSED)
+    evidence = models.JSONField(default=dict, blank=True)
+    confirmed_by = models.CharField(max_length=120, blank=True, default="")
+    confirmed_at = models.DateTimeField(null=True, blank=True)
+    version = models.PositiveIntegerField(default=1)
+    history = models.JSONField(default=list, blank=True)
+
+    class Meta:
+        ordering = ["created_at", "id"]
+        indexes = [models.Index(fields=["project", "status"])]
+
+
+class WallJunction(TimeStampedModel):
+    """A detected wall junction; length adjustments apply only once confirmed."""
+
+    class Kind(models.TextChoices):
+        L_CORNER = "l_corner", "L corner"
+        T_JUNCTION = "t_junction", "T junction"
+        X_CROSSING = "x_crossing", "X crossing"
+        COLLINEAR = "collinear", "Collinear continuation"
+
+    class Status(models.TextChoices):
+        PROPOSED = "proposed", "Proposed"
+        CONFIRMED = "confirmed", "Confirmed"
+        REJECTED = "rejected", "Rejected"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    project = models.ForeignKey(Project, on_delete=models.CASCADE, related_name="wall_junctions")
+    sheet = models.ForeignKey(Sheet, on_delete=models.CASCADE, related_name="wall_junctions")
+    key = models.CharField(max_length=40)
+    kind = models.CharField(max_length=20, choices=Kind.choices)
+    point_pt = models.JSONField(default=list, blank=True)
+    members = models.JSONField(default=list, blank=True)
+    through_wall_id = models.CharField(max_length=40, blank=True, default="")
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.PROPOSED)
+    confirmed_by = models.CharField(max_length=120, blank=True, default="")
+    confirmed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["created_at", "id"]
+        constraints = [models.UniqueConstraint(fields=["sheet", "key"], name="unique_wall_junction_key")]
+
+
+class Measurement(TimeStampedModel):
+    """One calculated construction quantity with its full calculation record.
+
+    ``gross``, ``deductions``, ``additions`` and ``net`` are unrounded Decimal
+    values in ``unit``; ``rounded_net`` applies the rounding policy once.
+    ``net`` is ``None`` whenever a required input is missing (pending
+    measurement); it is never fabricated or zeroed. ``scope_key`` prevents
+    the same wall face / room / work item being measured twice.
+    """
+
+    class QuantityType(models.TextChoices):
+        COUNT = "count", "Count"
+        LENGTH = "length", "Length"
+        AREA = "area", "Area"
+        VOLUME = "volume", "Volume"
+
+    class Status(models.TextChoices):
+        AUTOMATIC = "automatically_extracted", "Automatically extracted"
+        PENDING_MEASUREMENT = "pending_measurement", "Pending measurement"
+        PENDING_VERIFICATION = "pending_verification", "Pending verification"
+        VERIFIED = "verified", "Verified"
+        MANUALLY_ADJUSTED = "manually_adjusted", "Manually adjusted"
+        CONFLICTING = "conflicting_evidence", "Conflicting evidence"
+        EXCLUDED = "excluded", "Excluded"
+        SUPERSEDED = "superseded", "Superseded"
+
+    class Origin(models.TextChoices):
+        GENERATED = "generated", "Generated from confirmed geometry"
+        MANUAL = "manual", "Manual / user-defined"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    project = models.ForeignKey(Project, on_delete=models.CASCADE, related_name="measurements")
+    profile = models.ForeignKey(
+        MeasurementProfile, null=True, blank=True, on_delete=models.SET_NULL, related_name="measurements"
+    )
+    work_item = models.CharField(max_length=60)
+    kind = models.CharField(max_length=40)
+    label = models.CharField(max_length=200, blank=True, default="")
+    description = models.CharField(max_length=500, blank=True, default="")
+    quantity_type = models.CharField(max_length=10, choices=QuantityType.choices)
+    unit = models.CharField(max_length=10)
+    formula_id = models.CharField(max_length=60)
+    formula_version = models.PositiveIntegerField(default=1)
+    expression = models.JSONField(default=dict, blank=True)
+    basis = models.CharField(max_length=30, blank=True, default="")
+    face = models.CharField(max_length=4, blank=True, default="")
+    wall_run = models.ForeignKey(
+        WallRun, null=True, blank=True, on_delete=models.SET_NULL, related_name="measurements"
+    )
+    room_boundary = models.ForeignKey(
+        RoomBoundary, null=True, blank=True, on_delete=models.SET_NULL, related_name="measurements"
+    )
+    sheet = models.ForeignKey(Sheet, null=True, blank=True, on_delete=models.SET_NULL, related_name="measurements")
+    scope_key = models.CharField(max_length=200, blank=True, default="")
+    spec = models.JSONField(default=dict, blank=True)
+    gross = models.DecimalField(max_digits=24, decimal_places=9, null=True, blank=True)
+    deductions = models.DecimalField(max_digits=24, decimal_places=9, default=Decimal("0"))
+    additions = models.DecimalField(max_digits=24, decimal_places=9, default=Decimal("0"))
+    net = models.DecimalField(max_digits=24, decimal_places=9, null=True, blank=True)
+    projected_net = models.DecimalField(max_digits=24, decimal_places=9, null=True, blank=True)
+    rounded_net = models.DecimalField(max_digits=18, decimal_places=3, null=True, blank=True)
+    rounding = models.JSONField(default=dict, blank=True)
+    status = models.CharField(max_length=30, choices=Status.choices, default=Status.PENDING_MEASUREMENT)
+    missing_inputs = models.JSONField(default=list, blank=True)
+    issues = models.JSONField(default=list, blank=True)
+    explanation = models.TextField(blank=True, default="")
+    trace = models.JSONField(default=dict, blank=True)
+    version = models.PositiveIntegerField(default=1)
+    verified_by = models.CharField(max_length=120, blank=True, default="")
+    verified_at = models.DateTimeField(null=True, blank=True)
+    verified_net = models.DecimalField(max_digits=24, decimal_places=9, null=True, blank=True)
+    boq_item = models.ForeignKey(
+        BOQItem, null=True, blank=True, on_delete=models.SET_NULL, related_name="measurements"
+    )
+    include_in_boq = models.BooleanField(default=True)
+    origin = models.CharField(max_length=12, choices=Origin.choices, default=Origin.GENERATED)
+    manual_reason = models.CharField(max_length=300, blank=True, default="")
+    superseded_reason = models.CharField(max_length=200, blank=True, default="")
+    calculated_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["created_at", "id"]
+        indexes = [
+            models.Index(fields=["project", "work_item"]),
+            models.Index(fields=["project", "status"]),
+            models.Index(fields=["wall_run"]),
+        ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["project", "scope_key"],
+                condition=~models.Q(scope_key="") & ~models.Q(status="superseded"),
+                name="unique_active_measurement_scope",
+            )
+        ]
+
+    @property
+    def reference(self) -> str:
+        return self.label.strip() or str(self.id)[:8]
+
+
+class MeasurementInput(TimeStampedModel):
+    """A named operand with its unit, value (or ``None``) and documented source."""
+
+    class SourceKind(models.TextChoices):
+        WALL_RUN = "wall_run", "Confirmed wall run field"
+        DIMENSION = "dimension", "Confirmed dimension evidence"
+        OPENING = "opening", "Opening occurrence attribute"
+        SCHEDULE = "schedule", "Schedule record"
+        ROOM_BOUNDARY = "room_boundary", "Verified room boundary"
+        MANUAL = "manual", "Documented manual input"
+        MEASUREMENT = "measurement", "Another measurement"
+        JUNCTION = "junction", "Confirmed junction adjustment"
+        DERIVED = "derived", "Derived"
+
+    class Status(models.TextChoices):
+        CONFIRMED = "confirmed", "Confirmed"
+        MISSING = "missing", "Missing"
+        CONFLICTING = "conflicting", "Conflicting"
+        MANUAL = "manual", "Manual"
+        DERIVED = "derived", "Derived"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    measurement = models.ForeignKey(Measurement, on_delete=models.CASCADE, related_name="inputs")
+    name = models.CharField(max_length=60)
+    label = models.CharField(max_length=200, blank=True, default="")
+    quantity_type = models.CharField(max_length=10)
+    unit = models.CharField(max_length=10)
+    value = models.DecimalField(max_digits=24, decimal_places=9, null=True, blank=True)
+    source_kind = models.CharField(max_length=20, choices=SourceKind.choices)
+    source_ref = models.JSONField(default=dict, blank=True)
+    evidence_ids = models.JSONField(default=list, blank=True)
+    sheet = models.ForeignKey(Sheet, null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.CONFIRMED)
+    note = models.CharField(max_length=300, blank=True, default="")
+    position = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        ordering = ["position", "created_at"]
+        constraints = [models.UniqueConstraint(fields=["measurement", "name"], name="unique_measurement_input_name")]
+
+
+class MeasurementDependency(models.Model):
+    """``measurement`` depends on another measurement or on a source object."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    measurement = models.ForeignKey(Measurement, on_delete=models.CASCADE, related_name="dependencies")
+    depends_on = models.ForeignKey(
+        Measurement, null=True, blank=True, on_delete=models.CASCADE, related_name="dependents"
+    )
+    source_kind = models.CharField(max_length=30)
+    source_id = models.CharField(max_length=80)
+    role = models.CharField(max_length=40, blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["created_at", "id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["measurement", "source_kind", "source_id", "role"], name="unique_measurement_dependency"
+            )
+        ]
+        indexes = [models.Index(fields=["source_kind", "source_id"])]
+
+
+class MeasurementAdjustment(TimeStampedModel):
+    """A deduction, addition or manual adjustment applied to one measurement.
+
+    Only ``approved`` adjustments change ``Measurement.net``; proposed ones
+    are shown in ``projected_net`` for preview. ``scope_key`` is unique per
+    measurement, so one physical opening is deducted once per measurement
+    scope while still able to affect other measurements (other faces/work
+    items) without becoming another occurrence.
+    """
+
+    class Kind(models.TextChoices):
+        DEDUCTION = "deduction", "Deduction"
+        ADDITION = "addition", "Addition"
+        MANUAL = "manual", "Manual adjustment"
+
+    class Status(models.TextChoices):
+        PROPOSED = "proposed", "Proposed"
+        APPROVED = "approved", "Approved"
+        REJECTED = "rejected", "Rejected"
+        EXCLUDED = "excluded", "Excluded"
+        STALE = "stale", "Stale (source changed)"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    measurement = models.ForeignKey(Measurement, on_delete=models.CASCADE, related_name="adjustments")
+    kind = models.CharField(max_length=12, choices=Kind.choices)
+    rule = models.CharField(max_length=40, blank=True, default="")
+    label = models.CharField(max_length=200, blank=True, default="")
+    opening_host = models.ForeignKey(
+        OpeningHost, null=True, blank=True, on_delete=models.SET_NULL, related_name="measurement_adjustments"
+    )
+    occurrence_id = models.UUIDField(null=True, blank=True, db_index=True)
+    wall_run = models.ForeignKey(
+        WallRun, null=True, blank=True, on_delete=models.SET_NULL, related_name="measurement_adjustments"
+    )
+    face = models.CharField(max_length=4, blank=True, default="")
+    unit = models.CharField(max_length=10, default="m2")
+    width = models.DecimalField(max_digits=18, decimal_places=9, null=True, blank=True)
+    height = models.DecimalField(max_digits=18, decimal_places=9, null=True, blank=True)
+    depth = models.DecimalField(max_digits=18, decimal_places=9, null=True, blank=True)
+    multiplier = models.PositiveIntegerField(default=1)
+    quantity = models.DecimalField(max_digits=24, decimal_places=9, null=True, blank=True)
+    dims_source = models.JSONField(default=dict, blank=True)
+    status = models.CharField(max_length=12, choices=Status.choices, default=Status.PROPOSED)
+    scope_key = models.CharField(max_length=200, blank=True, default="")
+    evidence_version = models.CharField(max_length=64, blank=True, default="")
+    stale_reason = models.CharField(max_length=200, blank=True, default="")
+    approved_by = models.CharField(max_length=120, blank=True, default="")
+    approved_at = models.DateTimeField(null=True, blank=True)
+    reason = models.CharField(max_length=300, blank=True, default="")
+    position = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        ordering = ["position", "created_at", "id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["measurement", "scope_key"],
+                condition=~models.Q(scope_key=""),
+                name="unique_adjustment_scope_per_measurement",
+            )
+        ]
+
+
+class DeductionManager(models.Manager):
+    def get_queryset(self):
+        return super().get_queryset().filter(kind=MeasurementAdjustment.Kind.DEDUCTION)
+
+
+class Deduction(MeasurementAdjustment):
+    """Proxy: only deduction adjustments."""
+
+    objects = DeductionManager()
+
+    class Meta:
+        proxy = True
+
+
+class DeductionApproval(models.Model):
+    """Append-only decision log for an adjustment (approve, reject, undo, invalidate...)."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    adjustment = models.ForeignKey(MeasurementAdjustment, on_delete=models.CASCADE, related_name="approvals")
+    action = models.CharField(max_length=20)
+    by = models.CharField(max_length=120, blank=True, default="")
+    reason = models.CharField(max_length=300, blank=True, default="")
+    before = models.JSONField(default=dict, blank=True)
+    after = models.JSONField(default=dict, blank=True)
+    evidence_version = models.CharField(max_length=64, blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["created_at", "id"]
+
+
+class MeasurementSnapshot(models.Model):
+    """An issued, immutable copy of a measurement (survives later edits)."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    project = models.ForeignKey(Project, on_delete=models.CASCADE, related_name="measurement_snapshots")
+    measurement = models.ForeignKey(
+        Measurement, null=True, blank=True, on_delete=models.SET_NULL, related_name="snapshots"
+    )
+    measurement_key = models.CharField(max_length=40)
+    version = models.PositiveIntegerField()
+    label = models.CharField(max_length=200, blank=True, default="")
+    issue_ref = models.CharField(max_length=60, blank=True, default="")
+    payload = models.JSONField(default=dict, blank=True)
+    issued_by = models.CharField(max_length=120, blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["created_at", "id"]
+        indexes = [models.Index(fields=["project", "issue_ref"])]

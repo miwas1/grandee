@@ -73,6 +73,10 @@ export function ViewerToolbar({
   schedulePanelOpen,
   onToggleSchedulePanel,
   scheduleCount,
+  dimensionsEnabled,
+  dimensionPanelOpen,
+  onToggleDimensionPanel,
+  dimensionCount,
 }: {
   projectId: string
   sheet: Sheet
@@ -116,6 +120,10 @@ export function ViewerToolbar({
   schedulePanelOpen: boolean
   onToggleSchedulePanel: () => void
   scheduleCount: number
+  dimensionsEnabled: boolean
+  dimensionPanelOpen: boolean
+  onToggleDimensionPanel: () => void
+  dimensionCount: number
 }) {
   const invalidate = useInvalidateTakeoff(projectId)
   const [scopePreview, setScopePreview] = useState<SheetScopePreview | null>(null)
@@ -388,6 +396,20 @@ export function ViewerToolbar({
             title="Recover editable room proposals from confirmed wall geometry"
           >
             <Layers size={13} /> Rooms{roomCount ? ` ${roomCount}` : ''}
+          </button>
+        </div>
+      ) : null}
+
+      {dimensionsEnabled ? (
+        <div className="tool-group" aria-label="Dimensions and measurement">
+          <button
+            type="button"
+            className={`tool-btn${dimensionPanelOpen ? ' active' : ''}`}
+            onClick={onToggleDimensionPanel}
+            aria-pressed={dimensionPanelOpen}
+            title="Printed dimensions, calibration and drawing measurements"
+          >
+            <Ruler size={13} /> Dimensions{dimensionCount ? ` ${dimensionCount}` : ''}
           </button>
         </div>
       ) : null}

@@ -16,3 +16,4 @@ private/analysis/
 private/benchmarks/
 private/annotations/
 private/rendered/
+*:Zone.Identifier

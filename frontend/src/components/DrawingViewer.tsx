@@ -14,7 +14,9 @@ import type {
   Project,
   Sheet,
   Tool,
+  MeasureHighlight,
 } from '../api/types'
+import { api } from '../api/client'
 import { useEntityReferences, useItemReferences } from '../api/queries'
 import { useGridWorkspace } from '../hooks/useGridWorkspace'
 import { useBenchmarkWorkspace } from '../hooks/useBenchmarkWorkspace'
@@ -24,6 +26,7 @@ import { useWallWorkspace } from '../hooks/useWallWorkspace'
 import { useHostWorkspace } from '../hooks/useHostWorkspace'
 import { useRoomWorkspace } from '../hooks/useRoomWorkspace'
 import { useScheduleWorkspace } from '../hooks/useScheduleWorkspace'
+import { useDimensionWorkspace } from '../hooks/useDimensionWorkspace'
 import type { TakeoffWorkspace } from '../hooks/useTakeoffWorkspace'
 import { nudgeBox, visibleMatches } from '../lib/similarity'
 import { highlightAxes, type TraceKind } from '../lib/references'
@@ -42,6 +45,7 @@ import { WallSuggestionPanel } from './WallSuggestionPanel'
 import { HostSuggestionPanel } from './HostSuggestionPanel'
 import { RoomProposalPanel } from './RoomProposalPanel'
 import { SchedulePanel } from './SchedulePanel'
+import { DimensionPanel } from './DimensionPanel'
 import { CanvasStage, type StageHandle } from './CanvasStage'
 import { CorrectionBar } from './CorrectionBar'
 import { EntityInspector } from './EntityInspector'
@@ -84,6 +88,7 @@ export function DrawingViewer({
   breakdown,
   highlightedEntityIds,
   extraHighlightAxisIds,
+  measureHighlight,
   reviewOpen,
   onCloseReview,
   onReviewLocate,
@@ -131,6 +136,8 @@ export function DrawingViewer({
   highlightedEntityIds?: string[]
   /** Extra grid axes to highlight from a breakdown grid-location click. */
   extraHighlightAxisIds?: string[]
+  /** Day 5: geometry behind a selected measurement operand (any sheet). */
+  measureHighlight?: MeasureHighlight | null
   /** Day 3 Review workspace: shown in the side panel slot. */
   reviewOpen: boolean
   onCloseReview: () => void
@@ -163,6 +170,7 @@ export function DrawingViewer({
   const host = useHostWorkspace(sheet.id, notify)
   const room = useRoomWorkspace(sheet.id, notify)
   const schedule = useScheduleWorkspace(sheet.id, notify)
+  const dimensions = useDimensionWorkspace(sheet, notify)
   const setGridVisible = grid.setVisible
   // Merge pick mode: the kept occurrence waits for a second marker click.
   const [mergePick, setMergePick] = useState<
@@ -269,6 +277,14 @@ export function DrawingViewer({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tool, schedule.panelOpen])
+  // A drawing tool (door/window/wall/area/axis) takes over the canvas: the
+  // dimension panel's point tools are cancelled, its draft is dropped.
+  useEffect(() => {
+    if (dimensions.panelOpen && tool !== 'select' && dimensions.tool.mode !== 'none') {
+      dimensions.cancelTool()
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tool])
 
   // Review and the drawing-side panels (Grid, Benchmark, Detector, Find
   // Similar) share one side-panel slot: opening Review closes the others.
@@ -287,6 +303,8 @@ export function DrawingViewer({
     room.setTool('none')
     schedule.setPanelOpen(false)
     schedule.setTool('none')
+    dimensions.setPanelOpen(false)
+    dimensions.cancelTool()
     selectAxis(null)
     if (tool !== 'select') onToolChange('select')
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -308,6 +326,8 @@ export function DrawingViewer({
     room.setTool('none')
     schedule.setPanelOpen(false)
     schedule.setTool('none')
+    dimensions.setPanelOpen(false)
+    dimensions.cancelTool()
     selectAxis(null)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [modalOpen])
@@ -810,6 +830,29 @@ export function DrawingViewer({
         scheduleExtractionEnabled={schedule.enabled}
         schedulePanelOpen={schedule.panelOpen}
         scheduleCount={schedule.records.length}
+        dimensionsEnabled={dimensions.enabled}
+        dimensionPanelOpen={dimensions.panelOpen}
+        dimensionCount={dimensions.visibleDimensions.length}
+        onToggleDimensionPanel={() => {
+          const next = !dimensions.panelOpen
+          dimensions.setPanelOpen(next)
+          if (next) {
+            onCloseReview()
+            grid.setPanelOpen(false)
+            benchmark.setPanelOpen(false)
+            detector.setPanelOpen(false)
+            similarity.setPanelOpen(false)
+            wall.setPanelOpen(false)
+            host.setPanelOpen(false)
+            room.setPanelOpen(false)
+            schedule.setPanelOpen(false)
+            selectAxis(null)
+            onSelectEntity(null)
+            onToolChange('select')
+          } else {
+            dimensions.cancelTool()
+          }
+        }}
         onToggleSchedulePanel={() => {
           const next = !schedule.panelOpen
           schedule.setPanelOpen(next)
@@ -936,6 +979,40 @@ export function DrawingViewer({
                   }
                 : null
             }
+            dimensionLayer={
+              dimensions.panelOpen
+                ? {
+                    tool: dimensions.tool,
+                    dimensions: dimensions.visibleDimensions,
+                    selectedId: dimensions.selectedId,
+                    draft: dimensions.draft,
+                    regionBox: dimensions.region,
+                    calibrationRegion: dimensions.calibrationRegion,
+                    calibrations: dimensions.calibrations,
+                    snaps: dimensions.snaps
+                      ? [
+                          ...(dimensions.snapping
+                            ? []
+                            : []),
+                          ...(dimensions.snapKinds.wall_endpoint !== false ? dimensions.snaps.wall_endpoints : []),
+                          ...(dimensions.snapKinds.wall_intersection !== false ? dimensions.snaps.wall_intersections : []),
+                          ...(dimensions.snapKinds.grid_intersection !== false ? dimensions.snaps.grid_intersections : []),
+                          ...(dimensions.snapKinds.opening_jamb !== false ? dimensions.snaps.opening_jambs : []),
+                          ...(dimensions.snapKinds.vector_endpoint !== false ? dimensions.snaps.vector_endpoints : []),
+                        ]
+                      : [],
+                    snapping: dimensions.snapping,
+                    sheet: { width_pt: sheet.width_pt, height_pt: sheet.height_pt, rotation: sheet.rotation },
+                    onSelect: (dimensionId) => dimensions.setSelectedId(dimensionId),
+                    onAddPoint: dimensions.addPoint,
+                    onFinish: dimensions.finishDraft,
+                    onUndo: dimensions.undoPoint,
+                    onCancel: dimensions.cancelTool,
+                    onDrawRegion: dimensions.setRegionFromBox,
+                    onStartMove: (dimensionId, index) => dimensions.startTool({ mode: 'move', dimensionId, index }),
+                  }
+                : null
+            }
             scheduleLayer={
               schedule.panelOpen
                 ? {
@@ -1002,6 +1079,7 @@ export function DrawingViewer({
             }}
             reviewLayer={reviewOpen ? reviewLayer : null}
             highlightedEntityIds={highlightedEntityIds}
+            measureHighlight={measureHighlight && (!measureHighlight.sheet_id || measureHighlight.sheet_id === sheet.id) ? measureHighlight : null}
             lockMarkers={Boolean(activeMerge)}
             correctionHint={
               activeMerge
@@ -1033,7 +1111,17 @@ export function DrawingViewer({
             </span>
           ) : null}
         </div>
-        {schedule.panelOpen ? (
+        {dimensions.panelOpen ? (
+          <DimensionPanel
+            workspace={dimensions}
+            onConfirmScheduleFields={(recordId, fields) => {
+              void api
+                .confirmScheduleFields(recordId, { fields, by: 'QS' })
+                .then(() => notify('Schedule fields confirmed; a blank quantity stays unknown.', 'info'))
+                .catch((cause) => notify(cause instanceof Error ? cause.message : 'The confirmation failed.', 'error'))
+            }}
+          />
+        ) : schedule.panelOpen ? (
           <SchedulePanel
             workspace={schedule}
             sheet={sheet}

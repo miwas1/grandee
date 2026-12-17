@@ -278,7 +278,50 @@ def _pairing_plan_entities(pair: SchedulePair) -> list[Entity]:
     )
     if has_buildings:
         entities = entities.filter(sheet__building=pair.building)
+    kind = getattr(pair, "schedule_kind", "mixed") or "mixed"
+    if kind in ("door", "window"):
+        entities = entities.filter(entity_type__category=kind)
+    plan_sheet_ids = _explicit_plan_sheet_ids(pair)
+    if plan_sheet_ids:
+        entities = entities.filter(sheet_id__in=plan_sheet_ids)
     return [entity for entity in entities if _floor_matches(pair.floor_scope, entity.sheet.floor)]
+
+
+def _explicit_plan_sheet_ids(pair: SchedulePair) -> list:
+    """Explicit plan sheets for the pairing (unsaved previews carry ``_plan_sheet_ids``)."""
+    preset = getattr(pair, "_plan_sheet_ids", None)
+    if preset is not None:
+        return list(preset)
+    if pair.pk is None:
+        return []
+    return list(pair.plan_sheets.values_list("id", flat=True))
+
+
+SCHEDULE_KINDS = ("door", "window", "mixed")
+
+
+def _validate_plan_sheets(project: Project, plan_sheet_ids, *, schedule_run: ScheduleExtractionRun, building: str, floor_scope: str, sheet_revision: str) -> list:
+    """Explicit plan association: same project, revision, building and floor scope."""
+    from core.models import Sheet as _SheetModel
+
+    ids = [str(value) for value in (plan_sheet_ids or []) if str(value).strip()]
+    if not ids:
+        return []
+    sheets = list(_SheetModel.objects.filter(id__in=ids).select_related("drawing"))
+    if len(sheets) != len(set(ids)):
+        raise SchedulePairError("A plan sheet was not found.", status=404)
+    for sheet in sheets:
+        if sheet.drawing.project_id != project.id:
+            raise SchedulePairError("A plan sheet belongs to a different project; unrelated documents are never paired.", status=400)
+        if sheet.id == schedule_run.sheet_id:
+            raise SchedulePairError("The schedule sheet cannot also be the plan sheet.", status=400)
+        if sheet.revision != sheet_revision:
+            raise SchedulePairError(f"Plan sheet {sheet.full_label} is revision {sheet.revision or '(blank)'}, not {sheet_revision}.", status=400)
+        if sheet.building and building and sheet.building != building:
+            raise SchedulePairError(f"Plan sheet {sheet.full_label} belongs to building {sheet.building}, not {building}.", status=400)
+        if sheet.floor and not _floor_matches(floor_scope, sheet.floor):
+            raise SchedulePairError(f"Plan sheet {sheet.full_label} ({sheet.floor}) is outside the floor scope.", status=400)
+    return sheets
 
 
 def _grid_rows(entities: list[Entity]) -> dict[str, dict]:
@@ -566,10 +609,13 @@ def reconcile_pair(pair: SchedulePair) -> dict:
         existing.status = _status_for(row, existing)
         existing.events = events
         existing.save()
+    from core.services import schedule_issues
+
+    schedule_issues.sync_issues(pair, rows)
     return pair_payload(pair)
 
 
-def pairing_preview(project: Project, schedule_run: ScheduleExtractionRun, *, floor_scope: str, sheet_revision: str) -> dict:
+def pairing_preview(project: Project, schedule_run: ScheduleExtractionRun, *, floor_scope: str, sheet_revision: str, schedule_kind: str = "mixed", plan_sheet_ids=None, building: str = "") -> dict:
     _require_pairing_fields(building="preview", floor_scope=floor_scope, sheet_revision=sheet_revision)
     if schedule_run.sheet.drawing.project_id != project.id:
         raise SchedulePairError("The schedule belongs to a different project.", status=400)
@@ -577,13 +623,18 @@ def pairing_preview(project: Project, schedule_run: ScheduleExtractionRun, *, fl
         raise SchedulePairError(
             "The schedule extraction revision does not match the pairing revision.", status=400
         )
+    if schedule_kind not in SCHEDULE_KINDS:
+        raise SchedulePairError("Schedule kind must be door, window or mixed.")
+    sheets = _validate_plan_sheets(project, plan_sheet_ids, schedule_run=schedule_run, building=building, floor_scope=floor_scope, sheet_revision=(sheet_revision or "").strip())
     pair = SchedulePair(
         project=project,
         schedule_run=schedule_run,
-        building="preview",
+        building=building or "preview",
         floor_scope=floor_scope,
         sheet_revision=sheet_revision,
+        schedule_kind=schedule_kind,
     )
+    pair._plan_sheet_ids = [sheet.id for sheet in sheets]
     preview = _alias_preview(pair)
     rows = _compute_rows(pair)
     preview["counts"] = {
@@ -605,8 +656,12 @@ def create_pairing(
     confirmed: bool = False,
     confirmed_by: str = "",
     note: str = "",
+    schedule_kind: str = "mixed",
+    plan_sheet_ids=None,
 ) -> SchedulePair:
     _require_pairing_fields(building=building, floor_scope=floor_scope, sheet_revision=sheet_revision)
+    if schedule_kind not in SCHEDULE_KINDS:
+        raise SchedulePairError("Schedule kind must be door, window or mixed.")
     if schedule_run.sheet.drawing.project_id != project.id:
         raise SchedulePairError("The schedule belongs to a different project.", status=400)
     if schedule_run.sheet_revision != (sheet_revision or "").strip():
@@ -616,6 +671,8 @@ def create_pairing(
     building = building.strip()[:120]
     floor_scope = ",".join(token.strip() for token in _scope_tokens(floor_scope))[:200]
     sheet_revision = sheet_revision.strip()[:50]
+    # Explicit plan association is validated before any scope conflict.
+    plan_sheets = _validate_plan_sheets(project, plan_sheet_ids, schedule_run=schedule_run, building=building, floor_scope=floor_scope, sheet_revision=sheet_revision)
     duplicate = SchedulePair.objects.filter(
         project=project,
         schedule_run=schedule_run,
@@ -625,12 +682,17 @@ def create_pairing(
     ).first()
     if duplicate is not None:
         raise SchedulePairError("This schedule is already paired to that building/floor/revision scope.", status=409)
-    other_run = SchedulePair.objects.filter(
+    others = SchedulePair.objects.filter(
         project=project,
         building=building,
         floor_scope=floor_scope,
         sheet_revision=sheet_revision,
-    ).exclude(schedule_run=schedule_run).first()
+    ).exclude(schedule_run=schedule_run)
+    # A door schedule and a window schedule may share a scope; overlapping kinds may not.
+    other_run = next(
+        (other for other in others if "mixed" in (other.schedule_kind or "mixed", schedule_kind) or (other.schedule_kind or "mixed") == schedule_kind),
+        None,
+    )
     if other_run is not None:
         raise SchedulePairError(
             "This building/floor/revision scope is already paired to another schedule extraction. "
@@ -646,7 +708,10 @@ def create_pairing(
         status=SchedulePair.Status.CONFIRMED if confirmed else SchedulePair.Status.PROPOSED,
         confirmed_by=(confirmed_by or "").strip()[:120] if confirmed else "",
         note=(note or "").strip()[:300],
+        schedule_kind=schedule_kind,
     )
+    if plan_sheets:
+        pair.plan_sheets.set(plan_sheets)
     reconcile_pair(pair)
     return pair
 
@@ -692,6 +757,12 @@ def pair_payload(pair: SchedulePair) -> dict:
         "status": pair.status,
         "confirmed_by": pair.confirmed_by,
         "note": pair.note,
+        "schedule_kind": pair.schedule_kind or "mixed",
+        "plan_sheets": [
+            {"id": str(sheet.id), "reference": sheet.full_label, "floor": sheet.floor, "building": sheet.building, "revision": sheet.revision}
+            for sheet in pair.plan_sheets.order_by("drawing_id", "page_number")
+        ],
+        "issues": _issue_payloads(pair),
         "preview": _alias_preview(pair),
         "counts": {
             "discrepancies": len(discrepancies),
@@ -708,6 +779,12 @@ def pair_payload(pair: SchedulePair) -> dict:
         "created_at": pair.created_at.isoformat(),
         "updated_at": pair.updated_at.isoformat(),
     }
+
+
+def _issue_payloads(pair: SchedulePair) -> list[dict]:
+    from core.services import schedule_issues
+
+    return [schedule_issues.issue_payload(issue) for issue in pair.issues.order_by("kind", "mark_key", "subject_key")]
 
 
 def list_pairs(project: Project) -> list[dict]:
@@ -736,7 +813,14 @@ def project_discrepancy_summary(project: Project) -> dict:
         "open_material": len(open_material),
         "unknown": sum(1 for row in rows if row.status == ScheduleDiscrepancy.Status.UNKNOWN),
         "marks": sorted({row.mark_key for row in open_material})[:10],
+        "issues": _issue_summary(project),
     }
+
+
+def _issue_summary(project: Project) -> dict:
+    from core.services import schedule_issues
+
+    return schedule_issues.project_issue_summary(project)
 
 
 def reviewed_export_blocker_reasons(project: Project) -> list[str]:
@@ -763,6 +847,9 @@ def reviewed_export_blocker_reasons(project: Project) -> list[str]:
             "Resolve them (change mark, add the missing occurrence on the plan, reject a false detection, "
             "correct the schedule transcription or document a governing source) before a reviewed export."
         )
+    from core.services import schedule_issues
+
+    blockers.extend(schedule_issues.blocker_reasons(project))
     return blockers
 
 

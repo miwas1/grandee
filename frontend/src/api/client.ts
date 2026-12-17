@@ -1,4 +1,22 @@
 import type {
+  ChangePreview,
+  EntityContributions,
+  GenerateDryRun,
+  GenerateOptions,
+  GenerateSummary,
+  ItemMeasurements,
+  MeasureStatus,
+  Measurement,
+  MeasurementAdjustmentRow,
+  ReviewPanelData,
+  CalibrationPayload,
+  Day5Status,
+  DimensionAssociationPayload,
+  DimensionExtractionResult,
+  DimensionPayload,
+  DimensionRevisionPayload,
+  SnapPointsPayload,
+  TwoPointPreview,
   AnalysisApplyResult,
   AnalysisDismissResult,
   AnalysisOptions,
@@ -349,6 +367,8 @@ export const api = {
       confirmed_by?: string
       note?: string
       preview_only?: boolean
+      schedule_kind?: 'door' | 'window' | 'mixed'
+      plan_sheet_ids?: string[]
     },
   ) => request<SchedulePairPayload>(`/projects/${projectId}/schedule-pairs`, jsonBody('POST', body)),
   getSchedulePair: (pairId: string) => request<SchedulePairPayload>(`/schedule-pairs/${pairId}`),
@@ -425,6 +445,58 @@ export const api = {
     let response: Response
     try {
       response = await fetch(`/api/projects/${projectId}/export.xlsx?mode=${mode}`)
+    } catch {
+      throw new ApiError('Cannot reach the Grandee server. Is the backend running?', 0)
+    }
+    if (!response.ok) throw await errorFromResponse(response)
+    return response.blob()
+  },
+
+  // ---- Day 5 measurement engine and measured BOQ ----
+  measureStatus: () => request<MeasureStatus>('/day5/measure/status'),
+  generateMeasuredBoq: (projectId: string, options: GenerateOptions) =>
+    request<GenerateSummary | GenerateDryRun>(`/projects/${projectId}/boq/generate-measured`, jsonBody('POST', options)),
+  itemMeasurements: (itemId: string) => request<ItemMeasurements>(`/items/${itemId}/measurements`),
+  getMeasurement: (measurementId: string) => request<Measurement>(`/measurements/${measurementId}`),
+  verifyMeasurement: (measurementId: string) =>
+    request<Measurement>(`/measurements/${measurementId}/verify`, jsonBody('POST', {})),
+  excludeMeasurement: (measurementId: string, excluded: boolean, reason: string) =>
+    request<Measurement>(`/measurements/${measurementId}/exclude`, jsonBody('POST', { excluded, reason })),
+  setMeasurementInput: (
+    measurementId: string,
+    name: string,
+    body: { value?: string | null; unit?: string; note?: string; clear_override?: boolean; expected_version?: number; preview?: boolean },
+  ) => request<ChangePreview | { changes: unknown[]; measurement: Measurement }>(
+    `/measurements/${measurementId}/inputs/${encodeURIComponent(name)}`,
+    jsonBody('PATCH', body),
+  ),
+  adjustmentAction: (adjustmentId: string, action: 'approve' | 'reject' | 'exclude' | 'undo' | 'restore', body: { reason?: string; preview?: boolean } = {}) =>
+    request<MeasurementAdjustmentRow | ChangePreview>(`/adjustments/${adjustmentId}/${action}`, jsonBody('POST', body)),
+  modifyAdjustment: (
+    adjustmentId: string,
+    body: { width?: string; height?: string; multiplier?: number; reason: string; approve?: boolean; preview?: boolean; expected_version?: number },
+  ) => request<MeasurementAdjustmentRow | ChangePreview>(`/adjustments/${adjustmentId}`, jsonBody('PATCH', body)),
+  addAdjustment: (measurementId: string, body: Record<string, unknown>) =>
+    request<MeasurementAdjustmentRow | ChangePreview>(`/measurements/${measurementId}/adjustments`, jsonBody('POST', body)),
+  entityContributions: (entityId: string) => request<EntityContributions>(`/entities/${entityId}/contributions`),
+  reviewPanel: (projectId: string) => request<ReviewPanelData>(`/projects/${projectId}/review-panel`),
+  patchTypedItem: (itemId: string, body: Record<string, unknown>) =>
+    request<BOQItem>(`/items/${itemId}/typed`, jsonBody('PATCH', body)),
+  insertRow: (sectionId: string, body: { row_kind?: string; quantity_type?: string; position?: number; description?: string; unit?: string }) =>
+    request<BOQItem>(`/sections/${sectionId}/rows`, jsonBody('POST', body)),
+  duplicateRow: (itemId: string) => request<BOQItem>(`/items/${itemId}/duplicate`, jsonBody('POST', {})),
+  moveRow: (itemId: string, body: { section_id?: string; position: number }) =>
+    request<BOQ>(`/items/${itemId}/move`, jsonBody('POST', body)),
+  renumberSection: (sectionId: string) => request<BOQ>(`/sections/${sectionId}/renumber`, jsonBody('POST', {})),
+  splitMeasured: (itemId: string, measurementIds: string[]) =>
+    request<{ original: BOQItem; new: BOQItem }>(`/items/${itemId}/split-measured`, jsonBody('POST', { measurement_ids: measurementIds })),
+  workbookUrl: (projectId: string, mode: ExportMode = 'draft') =>
+    `/api/projects/${projectId}/boq-workbook.xlsx?mode=${mode}`,
+  annotatedPdfUrl: (projectId: string) => `/api/projects/${projectId}/annotated.pdf`,
+  downloadWorkbook: async (projectId: string, mode: ExportMode = 'draft'): Promise<Blob> => {
+    let response: Response
+    try {
+      response = await fetch(`/api/projects/${projectId}/boq-workbook.xlsx?mode=${mode}`)
     } catch {
       throw new ApiError('Cannot reach the Grandee server. Is the backend running?', 0)
     }
@@ -721,4 +793,60 @@ export const api = {
       `/projects/${projectId}/classification${groupBy ? `?group_by=${encodeURIComponent(groupBy)}` : ''}`,
     ),
   getReview: (projectId: string) => request<ReviewWorkspace>(`/projects/${projectId}/review`),
+  // Stage 4E completion
+  resolveScheduleIssue: (issueId: string, body: Record<string, unknown>) =>
+    request<SchedulePairPayload>(`/schedule-issues/${issueId}/resolve`, jsonBody('POST', body)),
+  confirmScheduleFields: (recordId: string, body: { fields: string[]; by?: string }) =>
+    request<ScheduleRecordPayload>(`/schedule-records/${recordId}/confirm-fields`, jsonBody('POST', body)),
+  // Day 5: dimension evidence and calibration
+  day5Status: () => request<Day5Status>('/day5/status'),
+  extractDimensions: (sheetId: string, body: { region?: number[] | null; convention?: string | null; by?: string }) =>
+    request<DimensionExtractionResult>(`/sheets/${sheetId}/dimensions/extract`, jsonBody('POST', body)),
+  listDimensions: (sheetId: string) =>
+    request<{ sheet_id: string; dimensions: DimensionPayload[] }>(`/sheets/${sheetId}/dimensions`),
+  getDimension: (dimensionId: string) => request<DimensionPayload>(`/dimensions/${dimensionId}`),
+  createMeasurement: (sheetId: string, body: Record<string, unknown>) =>
+    request<DimensionPayload>(`/sheets/${sheetId}/measurements`, jsonBody('POST', body)),
+  patchDimension: (dimensionId: string, body: Record<string, unknown>) =>
+    request<DimensionPayload>(`/dimensions/${dimensionId}`, jsonBody('PATCH', body)),
+  confirmDimension: (dimensionId: string, body: { by?: string } = {}) =>
+    request<DimensionPayload>(`/dimensions/${dimensionId}/confirm`, jsonBody('POST', body)),
+  rejectDimension: (dimensionId: string, body: { by?: string; reason?: string } = {}) =>
+    request<DimensionPayload>(`/dimensions/${dimensionId}/reject`, jsonBody('POST', body)),
+  deleteDimension: (dimensionId: string, body: { by?: string; reason?: string } = {}) =>
+    request<{ id: string; status: string }>(`/dimensions/${dimensionId}/delete`, jsonBody('POST', body)),
+  replaceDimensionSource: (dimensionId: string, body: Record<string, unknown>) =>
+    request<DimensionPayload>(`/dimensions/${dimensionId}/sources`, jsonBody('POST', body)),
+  recalculateDimension: (dimensionId: string) =>
+    request<DimensionPayload>(`/dimensions/${dimensionId}/recalculate`, jsonBody('POST', {})),
+  dimensionRevisions: (dimensionId: string) =>
+    request<{ dimension_id: string; revisions: DimensionRevisionPayload[] }>(`/dimensions/${dimensionId}/revisions`),
+  addDimensionAssociation: (dimensionId: string, body: Record<string, unknown>) =>
+    request<DimensionAssociationPayload>(`/dimensions/${dimensionId}/associations`, jsonBody('POST', body)),
+  reviewDimensionAssociation: (associationId: string, body: { status: string; by?: string }) =>
+    request<DimensionAssociationPayload>(`/dimension-associations/${associationId}/review`, jsonBody('POST', body)),
+  interpretDimension: (dimensionId: string) =>
+    request<DimensionPayload>(`/dimensions/${dimensionId}/ai-interpret`, jsonBody('POST', {})),
+  deriveDimension: (sheetId: string, body: { overall_id: string; component_ids: string[]; target_id?: string | null; by?: string }) =>
+    request<DimensionPayload>(`/sheets/${sheetId}/dimension-chains/derive`, jsonBody('POST', body)),
+  snapPoints: (sheetId: string) => request<SnapPointsPayload>(`/sheets/${sheetId}/snap-points`),
+  listCalibrations: (sheetId: string) =>
+    request<{ sheet_id: string; calibrations: CalibrationPayload[] }>(`/sheets/${sheetId}/calibrations`),
+  autoCalibrate: (sheetId: string, body: { region?: number[] | null; viewport_label?: string; tolerance_pct?: number; by?: string }) =>
+    request<CalibrationPayload>(`/sheets/${sheetId}/calibrations/auto`, jsonBody('POST', body)),
+  previewTwoPoint: (sheetId: string, body: { points: number[][]; distance: number | string; unit: string }) =>
+    request<TwoPointPreview>(`/sheets/${sheetId}/calibrations/two-point`, jsonBody('POST', { ...body, preview_only: true })),
+  createTwoPoint: (sheetId: string, body: Record<string, unknown>) =>
+    request<CalibrationPayload>(`/sheets/${sheetId}/calibrations/two-point`, jsonBody('POST', body)),
+  printedScale: (sheetId: string, body: { scale: string; paper?: string | null; region?: number[] | null; viewport_label?: string; by?: string }) =>
+    request<CalibrationPayload>(`/sheets/${sheetId}/calibrations/printed-scale`, jsonBody('POST', body)),
+  confirmCalibration: (calibrationId: string, body: { by?: string; acknowledge_warnings?: boolean; note?: string }) =>
+    request<CalibrationPayload>(`/calibrations/${calibrationId}/confirm`, jsonBody('POST', body)),
+  rejectCalibration: (calibrationId: string, body: { by?: string; reason?: string } = {}) =>
+    request<CalibrationPayload>(`/calibrations/${calibrationId}/reject`, jsonBody('POST', body)),
+  checkCalibration: (calibrationId: string, body: { dimension_ids?: string[]; manual?: Record<string, unknown>[]; by?: string }) =>
+    request<{ calibration: CalibrationPayload; results: CalibrationPayload['check_results'] }>(
+      `/calibrations/${calibrationId}/check`,
+      jsonBody('POST', body),
+    ),
 }

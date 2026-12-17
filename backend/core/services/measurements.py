@@ -454,6 +454,9 @@ def upsert_opening_host(
             setattr(existing, field, value)
         existing.save()
         host = existing
+    from core.services import measurement_service as _measurement_service
+
+    _measurement_service.on_hosts_changed(entity.id, f"Opening {entity.reference} hosted on {wall_run.reference}")
     return host
 
 

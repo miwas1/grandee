@@ -169,7 +169,34 @@ export interface BOQItem {
   confirmed_count: number
   pending_count: number
   rejected_count: number
+  /** Day 5 typed quantities (absent on older servers). */
+  quantity_type?: QuantityType
+  quantity_path?: 'count' | 'measured' | 'manual'
+  display_unit?: string
+  row_kind?: 'item' | 'subheading' | 'note'
+  excluded?: boolean
+  manual_quantity?: string | null
+  manual_source?: string
+  spec?: Record<string, unknown>
+  measurement_count?: number
+  measurement_statuses?: Record<string, number>
+  pending_measurements?: number
+  quantity_incomplete?: boolean
+  quantity_available?: boolean
+  review_status?: ReviewStatus
 }
+
+export type QuantityType = 'count' | 'length' | 'area' | 'volume' | 'manual'
+
+export type ReviewStatus =
+  | 'automatically_extracted'
+  | 'pending_measurement'
+  | 'pending_verification'
+  | 'verified'
+  | 'manually_adjusted'
+  | 'conflicting_evidence'
+  | 'excluded'
+  | 'superseded'
 
 export interface ItemReferenceSummary {
   texts: string[]
@@ -186,8 +213,9 @@ export interface BOQSection {
   items: BOQItem[]
   subtotal: string
   incomplete: boolean
-  /** Set on sections owned by bill generation: door, window or opening. */
-  generated_category?: '' | 'door' | 'window' | 'opening'
+  quantity_incomplete?: boolean
+  /** Set on sections owned by bill generation (door/window/opening or measured_*). */
+  generated_category?: string
 }
 
 export interface BOQ {
@@ -196,7 +224,224 @@ export interface BOQ {
   total: string
   item_count: number
   incomplete: boolean
+  quantity_incomplete?: boolean
   currency: string
+}
+
+// ---------------------------------------------------------------------------
+// Day 5 measurement engine and measured BOQ
+// ---------------------------------------------------------------------------
+export interface MeasureStatus {
+  measured_boq_enabled: boolean
+  wall_measurements_enabled: boolean
+  typed_links_enabled: boolean
+  ai_descriptions_enabled: boolean
+  units: string[]
+  quantity_types: QuantityType[]
+  work_sections: string[]
+  compliance_note: string
+}
+
+export type MeasurementStatus = ReviewStatus
+
+export interface MeasureHighlight {
+  kind: 'wall' | 'opening' | 'room' | 'dimension' | 'measurement' | 'junction'
+  sheet_id?: string | null
+  points?: number[][]
+  polygon?: number[][]
+  bbox?: number[]
+  x?: number | null
+  y?: number | null
+  wall_run_id?: string
+  occurrence_id?: string
+  dimension_id?: string
+  measurement_id?: string
+  room_key?: string
+  label?: string
+}
+
+export interface MeasurementInputRow {
+  id: string
+  name: string
+  label: string
+  quantity_type: string
+  unit: string
+  display_unit: string
+  value: string | null
+  source_kind: string
+  source_ref: Record<string, unknown>
+  evidence_ids: string[]
+  sheet_id: string | null
+  status: string
+  note: string
+  highlight: MeasureHighlight | null
+}
+
+export interface MeasurementAdjustmentRow {
+  id: string
+  measurement_id: string
+  kind: 'deduction' | 'addition' | 'manual'
+  rule: string
+  label: string
+  occurrence_id: string | null
+  opening_host_id: string | null
+  wall_run_id: string | null
+  face: string
+  unit: string
+  width: string | null
+  height: string | null
+  depth: string | null
+  multiplier: number
+  quantity: string | null
+  dims_source: Record<string, unknown>
+  status: 'proposed' | 'approved' | 'rejected' | 'excluded' | 'stale'
+  scope_key: string
+  stale_reason: string
+  approved_by: string
+  approved_at: string | null
+  reason: string
+  affects_faces: string[]
+  highlight: MeasureHighlight | null
+  history: { action: string; by: string; reason: string; at: string }[]
+}
+
+export interface MeasurementIssue {
+  code: string
+  message: string
+  blocking?: boolean
+  conflict?: boolean
+}
+
+export interface Measurement {
+  id: string
+  project_id: string
+  work_item: string
+  kind: string
+  label: string
+  reference: string
+  description: string
+  quantity_type: string
+  unit: string
+  display_unit: string
+  formula_id: string
+  formula_version: number
+  formula_text: string
+  basis: string
+  face: string
+  wall_run_id: string | null
+  room_boundary_id: string | null
+  sheet_id: string | null
+  drawing_reference: string
+  drawing_revision: string
+  grid_reference: string
+  scope_key: string
+  spec: Record<string, unknown>
+  gross: string | null
+  deductions: string | null
+  additions: string | null
+  net: string | null
+  projected_net: string | null
+  rounded_net: string | null
+  rounding: { places?: number; mode?: string }
+  status: MeasurementStatus
+  missing_inputs: string[]
+  issues: MeasurementIssue[]
+  explanation: string
+  version: number
+  verified_by: string
+  verified_at: string | null
+  boq_item_id: string | null
+  include_in_boq: boolean
+  origin: string
+  superseded_reason: string
+  updated_at: string
+  inputs?: MeasurementInputRow[]
+  adjustments?: MeasurementAdjustmentRow[]
+  dependents?: { id: string; label: string; work_item: string }[]
+  revisions?: { version: number; action: string; reason: string; by: string; at: string; before: Record<string, unknown>; after: Record<string, unknown> }[]
+  snapshots?: { id: string; version: number; label: string; issue_ref: string; net: string | null; status: string; at: string }[]
+  wall?: { id: string; reference: string; points: number[][]; sheet_id: string }
+}
+
+export interface ItemMeasurements {
+  item: BOQItem
+  measurements: Measurement[]
+  formula: string
+}
+
+export interface ChangePreview {
+  measurements: { id: string; label: string; work_item: string; before: Record<string, unknown> | null; after: Record<string, unknown>; boq_item_id: string | null }[]
+  items: { id: string; code: string; description: string; quantity_before: string | null; quantity_after: string; amount_before: string | null; amount_after: string | null }[]
+  total_before: string
+  total_after: string
+  applied: false
+}
+
+export interface GenerateOptions {
+  drawing_ids?: string[]
+  sheet_ids?: string[]
+  building?: string
+  floors?: string[]
+  active_revisions_only?: boolean
+  profile_id?: string
+  work_sections?: string[]
+  quantity_mode?: 'draft' | 'confirmed'
+  dry_run?: boolean
+}
+
+export interface GenerateSummary {
+  created_items: string[]
+  updated_items: string[]
+  attached: number
+  skipped_unverified: { id: string; label: string; status: string }[]
+  pending_measurements: { id: string; label: string; missing: string[] }[]
+  review_items: string[]
+  flagged_empty_items: string[]
+  sections: { key: string; id: string; code: string; title: string }[]
+  dry_run: boolean
+}
+
+export interface GenerateDryRun extends ChangePreview {
+  dry_run: true
+  summary: GenerateSummary
+}
+
+export interface ContributionRow {
+  role: string
+  label: string
+  item: { id: string; code: string; description: string; section: string; unit: string; quantity_type: string } | null
+  quantity: string | null
+  unit: string
+  status: string
+  face?: string
+  counts: boolean
+  measurement_id?: string
+  measurement_label?: string
+  adjustment_id?: string
+}
+
+export interface EntityContributions {
+  occurrence_id: string
+  reference: string
+  category: string
+  physical_count: number
+  note: string
+  hosted_on: { wall_run_id: string; faces: string[]; status: string }[]
+  contributions: ContributionRow[]
+}
+
+export interface ReviewIssueRow {
+  target: { type: string; id: string; measurement_id?: string }
+  message: string
+  sheet_id?: string | null
+  item_id?: string | null
+}
+
+export interface ReviewPanelData {
+  groups: Record<string, ReviewIssueRow[]>
+  counts: Record<string, number>
+  total: number
+  note: string
 }
 
 export interface ItemSummarySheet {
@@ -2057,6 +2302,8 @@ export interface ScheduleRecordPayload {
   height_value: string
   units: string
   material: string
+  description?: string
+  confirmed_fields?: Record<string, { value: string | number | null; by: string; at: string }>
   floor_scope: string
   schedule_type: 'counted' | 'type_only' | 'unsupported' | string
   status: string
@@ -2164,6 +2411,9 @@ export interface SchedulePairPayload {
   }
   counts: Record<string, number>
   discrepancies: ScheduleDiscrepancyPayload[]
+  schedule_kind?: 'door' | 'window' | 'mixed' | string
+  plan_sheets?: { id: string; reference: string; floor: string; building: string; revision: string }[]
+  issues?: ScheduleIssuePayload[]
   created_at: string
   updated_at: string
 }
@@ -2220,4 +2470,280 @@ export interface ScheduleDiscrepancyPayload {
   events: { at: string; action: string; by: string; details: Record<string, unknown> }[]
   created_at: string
   updated_at: string
+}
+
+// ---------------------------------------------------------------------------
+// Day 5: dimension evidence, calibration, measurement and schedule issues
+// ---------------------------------------------------------------------------
+export interface ScheduleIssueSide {
+  occurrences?: {
+    entity_id: string
+    reference: string
+    tag: string
+    type_code: string
+    category: string
+    sheet_id: string
+    sheet_reference: string
+    sheet_revision: string
+    floor: string
+    highlight_box: number[] | null
+  }[]
+  records?: {
+    record_id: string
+    original_mark: string
+    description: string
+    width_raw: string
+    height_raw: string
+    width_mm: string | null
+    height_mm: string | null
+    units: string
+    material: string
+    qty: number | null
+    qty_explicit: boolean
+    floor_scope: string
+    sheet_revision: string
+    row_index: number
+    highlight_box: number[] | null
+    sheet_id: string
+    confirmed_fields: string[]
+  }[]
+  dimensions?: { field: string; schedule_mm: string; plan_mm: string; record_id: string; plan_evidence: Record<string, unknown> }[]
+  sheets?: { id: string; reference: string; revision: string }[]
+  missing_fields?: string[]
+  [key: string]: unknown
+}
+
+export interface ScheduleIssuePayload {
+  id: string
+  pair_id: string
+  kind:
+    | 'unmatched_plan_entity'
+    | 'missing_schedule_reference'
+    | 'conflicting_dimension'
+    | 'duplicate_definition'
+    | 'missing_specification'
+    | 'revision_conflict'
+    | string
+  subject_key: string
+  mark_key: string
+  severity: 'blocking' | 'warning' | string
+  message: string
+  plan_side: ScheduleIssueSide
+  schedule_side: ScheduleIssueSide
+  status: 'open' | 'resolved' | 'dismissed' | string
+  resolution: string
+  resolution_note: string
+  resolution_by: string
+  resolved_at: string | null
+  stale: boolean
+  active: boolean
+  events: { at: string; action: string; by: string; details: Record<string, unknown> }[]
+}
+
+export interface Day5Status {
+  dimensions_enabled: boolean
+  ai_dimensions_enabled: boolean
+  ocr: { preferred: string; rapidocr: boolean; tesseract: boolean; onnxruntime: boolean; paddleocr: boolean; policy: string }
+  default_tolerance_pct: number
+  live_measured_boq: boolean
+}
+
+export type DimensionSourceKind =
+  | 'explicit_printed'
+  | 'schedule'
+  | 'manual'
+  | 'calibrated_geometric'
+  | 'ai_proposed'
+  | 'missing'
+  | 'conflicting'
+  | 'derived'
+
+export type DimensionStatus = 'proposed' | 'confirmed' | 'rejected' | 'blocked' | 'conflicting' | 'missing' | 'deleted'
+
+export type MeasureTool =
+  | 'distance'
+  | 'horizontal'
+  | 'vertical'
+  | 'polyline'
+  | 'area'
+  | 'perimeter'
+  | 'wall_length'
+  | 'wall_thickness'
+  | 'opening_width'
+  | 'opening_height'
+
+export interface MeasurementSourcePayload {
+  id: string
+  kind: DimensionSourceKind | string
+  method: string
+  value_mm: string | null
+  raw_text: string
+  details: Record<string, unknown>
+  is_active: boolean
+  created_by: string
+  created_at: string
+  superseded_at: string | null
+}
+
+export interface DimensionAssociationPayload {
+  id: string
+  dimension_id: string
+  target_kind: string
+  target_id: string
+  target_detail: Record<string, unknown>
+  role: string
+  status: 'proposed' | 'confirmed' | 'rejected' | string
+  method: string
+  score: number | null
+  created_by: string
+  history: Record<string, unknown>[]
+}
+
+export interface DimensionPayload {
+  id: string
+  project_id: string
+  drawing_id: string
+  sheet_id: string
+  sheet_revision: string
+  drawing_sha256: string
+  page_number: number
+  region: number[]
+  source_kind: DimensionSourceKind | string
+  measurement_kind: string
+  role: string
+  direction: 'horizontal' | 'vertical' | 'rotated' | ''
+  angle_deg: number | null
+  original_text: string
+  parsed_value: string | null
+  original_unit: string
+  unit_source: string
+  value_mm: string | null
+  secondary_value_mm: string | null
+  area_mm2: string | null
+  value_display: string
+  text_box: number[]
+  text_polygon: number[][]
+  dimension_line: number[][]
+  extension_lines: { points: number[][]; along_pt: number; segment_id: number }[]
+  terminators: { kind: string; points: number[][]; along_pt: number }[]
+  points: number[][]
+  geometric_length_pt: number | null
+  chain_key: string
+  chain_index: number | null
+  span: Record<string, unknown> & { start?: number[]; end?: number[]; bounded?: boolean; support?: string }
+  calibration_id: string | null
+  extraction_method: string
+  extractor_version: string
+  confidence: number | null
+  status: DimensionStatus | string
+  flags: string[]
+  derivation: Record<string, unknown> & { formula?: string; inputs?: string[] }
+  ai_suggestion: Record<string, unknown>
+  corrections: Record<string, unknown>[]
+  version: number
+  verified_by: string
+  verified_at: string | null
+  created_at: string
+  updated_at: string
+  parse?: Record<string, unknown>
+  sources?: MeasurementSourcePayload[]
+  associations?: DimensionAssociationPayload[]
+  revision_count?: number
+}
+
+export interface DimensionExtractionResult {
+  sheet_id: string
+  region: number[]
+  unit_convention: { convention: string; source: string; evidence: string }
+  counts: Record<string, number>
+  rejected: { text: string; category: string; reason: string; text_box: number[] }[]
+  rejected_by_category: Record<string, number>
+  timings_ms: Record<string, number>
+  image_coverage: number
+  ocr: { recommended: boolean; native_text_items: number; image_coverage: number; engines: Day5Status['ocr'] }
+  graph: DimensionGraph
+  dimensions: DimensionPayload[]
+}
+
+export interface DimensionGraph {
+  chains: {
+    chain_key: string
+    segments: string[]
+    overall: string[]
+    checks: { overall_id: string; status: string; sum_mm: string; overall_mm?: string; difference_mm?: string; remaining_mm?: string; unknown_segments: string[] }[]
+  }[]
+}
+
+export interface CalibrationPayload {
+  id: string
+  project_id: string
+  sheet_id: string
+  drawing_sha256: string
+  sheet_revision: string
+  page_number: number
+  region: number[]
+  viewport_label: string
+  method: 'auto_printed' | 'manual_two_point' | 'printed_scale' | string
+  status: 'proposed' | 'needs_confirmation' | 'confirmed' | 'blocked' | 'rejected' | 'superseded' | string
+  reliability: 'unknown' | 'reliable' | 'warning' | 'unreliable' | string
+  usable: boolean
+  mm_per_pt_x: string | null
+  mm_per_pt_y: string | null
+  equivalent_scale: string | null
+  anisotropic: boolean
+  xy_disagreement_pct: number | null
+  tolerance_pct: number
+  max_reference_disagreement_pct: number | null
+  printed_scale: string
+  references: Record<string, unknown>[]
+  rejected_references: Record<string, unknown>[]
+  check_results: { kind: string; passed: boolean; expected_mm: number; predicted_mm: number; error_pct: number | null; abs_error_pct: number | null; text?: string; dimension_id?: string }[]
+  validation: Record<string, unknown>
+  warnings: { kind: string; message: string }[]
+  confirmed_by: string
+  confirmed_at: string | null
+  note: string
+  history: Record<string, unknown>[]
+  created_at: string
+}
+
+export interface TwoPointPreview {
+  method: string
+  distance_mm: number
+  length_pt: number
+  mm_per_pt: number
+  direction: string
+  angle_deg: number
+  equivalent_scale: string
+  warnings: { kind: string; message: string }[]
+  points: number[][]
+}
+
+export interface SnapPoint {
+  point: [number, number]
+  kind: 'wall_endpoint' | 'wall_intersection' | 'grid_intersection' | 'opening_jamb' | 'vector_endpoint' | string
+  ref?: string
+  labels?: string[]
+  generated?: boolean
+}
+
+export interface SnapPointsPayload {
+  sheet_id: string
+  region: number[]
+  wall_endpoints: SnapPoint[]
+  wall_intersections: SnapPoint[]
+  grid_intersections: SnapPoint[]
+  opening_jambs: SnapPoint[]
+  vector_endpoints: SnapPoint[]
+  truncated: boolean
+}
+
+export interface DimensionRevisionPayload {
+  version: number
+  action: string
+  before: Record<string, unknown>
+  after: Record<string, unknown>
+  reason: string
+  by: string
+  at: string
 }

@@ -159,6 +159,8 @@ def record_payload(record: ScheduleRecord) -> dict:
         "height_value": record.height_value,
         "units": record.units,
         "material": record.material,
+        "description": record.description,
+        "confirmed_fields": record.confirmed_fields or {},
         "floor_scope": record.floor_scope,
         "schedule_type": record.schedule_type,
         "status": record.status,
@@ -219,6 +221,7 @@ def _sync_records(run: ScheduleExtractionRun, result: dict) -> None:
             height_value=row.get("height_value", ""),
             units=row.get("units", ""),
             material=row.get("material", ""),
+            description=(row.get("description") or "")[:300],
             floor_scope=row.get("floor_scope", ""),
             schedule_type=row.get("schedule_type") or table.get("schedule_type") or ScheduleRecord.ScheduleType.TYPE_ONLY,
             status=ScheduleRecord.Status.UNSUPPORTED if unsupported else ScheduleRecord.Status.PROPOSED,
@@ -527,7 +530,7 @@ def patch_record(record: ScheduleRecord, payload: dict) -> dict:
         record.height_raw = raw[:60]
         record.height_value = value[:60]
         changed_fields.extend(["height_raw", "height_value"])
-    for field, limit in (("units", 40), ("material", 200), ("floor_scope", 120)):
+    for field, limit in (("units", 40), ("material", 200), ("description", 300), ("floor_scope", 120)):
         if field in payload:
             setattr(record, field, str(payload[field] or "").strip()[:limit])
             changed_fields.append(field)
@@ -548,6 +551,13 @@ def patch_record(record: ScheduleRecord, payload: dict) -> dict:
         }
     )
     record.manual_corrections = corrections
+    # A correction supersedes any earlier confirmation of the changed fields.
+    field_names = {"original_mark": "mark", "qty": "qty", "width_raw": "width", "height_raw": "height", "material": "material", "description": "description", "floor_scope": "floor_scope", "units": "units"}
+    confirmed = dict(record.confirmed_fields or {})
+    for name in changed_fields:
+        confirmed.pop(field_names.get(name, name), None)
+    record.confirmed_fields = confirmed
+    changed_fields.append("confirmed_fields")
     record.status = (
         ScheduleRecord.Status.MANUAL if record.source == "manual" else ScheduleRecord.Status.CORRECTED
     )
@@ -616,6 +626,7 @@ def create_manual_record(sheet: Sheet, payload: dict) -> dict:
         height_value=height_value[:60],
         units=str(payload.get("units") or "")[:40],
         material=str(payload.get("material") or "")[:200],
+        description=str(payload.get("description") or "")[:300],
         floor_scope=str(payload.get("floor_scope") or sheet.floor or "")[:120],
         schedule_type=schedule_type,
         status=ScheduleRecord.Status.MANUAL,
@@ -656,3 +667,42 @@ def update_mapping(run: ScheduleExtractionRun, column_mapping: dict) -> dict:
     run.save(update_fields=["result", "updated_at"])
     _sync_records(run, result)
     return run_payload(run)
+
+
+CONFIRMABLE_FIELDS = ("mark", "description", "width", "height", "material", "qty", "floor_scope", "units")
+
+
+@transaction.atomic
+def confirm_record_fields(record: ScheduleRecord, fields: list[str], *, by: str = "") -> dict:
+    """Record a reviewer's confirmation of field values (entity reference,
+    description, width, height, material, quantity, applicable floors).
+
+    A blank quantity confirmed stays unknown (``qty`` null); confirming never
+    creates plan occurrences.
+    """
+    require_schedules()
+    if not fields:
+        raise ScheduleError("Select at least one field to confirm.")
+    unknown = [field for field in fields if field not in CONFIRMABLE_FIELDS]
+    if unknown:
+        raise ScheduleError(f"Unknown schedule field(s): {', '.join(unknown)}.")
+    values = {
+        "mark": record.original_mark,
+        "description": record.description,
+        "width": record.width_raw,
+        "height": record.height_raw,
+        "material": record.material,
+        "qty": record.qty if record.qty_explicit else None,
+        "floor_scope": record.floor_scope,
+        "units": record.units,
+    }
+    confirmed = dict(record.confirmed_fields or {})
+    now = timezone.now().isoformat()
+    for field in fields:
+        confirmed[field] = {"value": values[field], "by": (by or "QS")[:120], "at": now}
+    record.confirmed_fields = confirmed
+    corrections = list(record.manual_corrections or [])
+    corrections.append({"at": now, "action": "confirmed_fields", "fields": sorted(fields), "by": (by or "QS")[:120]})
+    record.manual_corrections = corrections
+    record.save(update_fields=["confirmed_fields", "manual_corrections", "updated_at"])
+    return record_payload(record)

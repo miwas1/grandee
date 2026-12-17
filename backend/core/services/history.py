@@ -129,6 +129,15 @@ def item_snapshot(item: BOQItem) -> dict:
         "group_key": item.group_key,
         "description_source": item.description_source,
         "flags": list(item.flags or []),
+        # Day 5 typed quantity fields (absent in older snapshots).
+        "quantity_type": item.quantity_type,
+        "manual_quantity": _decimal_str(item.manual_quantity),
+        "manual_source": item.manual_source,
+        "row_kind": item.row_kind,
+        "excluded": item.excluded,
+        "spec": item.spec or {},
+        "rounding": item.rounding or {},
+        "measurement_ids": sorted(str(v) for v in item.measurements.values_list("id", flat=True)) if item.pk else [],
     }
 
 
@@ -260,7 +269,21 @@ def _apply_item(snapshot: dict, *, allow_create: bool) -> None:
     item.group_key = snapshot.get("group_key", item.group_key)
     item.description_source = snapshot.get("description_source", item.description_source)
     item.flags = list(snapshot.get("flags", item.flags) or [])
+    if "quantity_type" in snapshot:
+        item.quantity_type = snapshot.get("quantity_type") or BOQItem.QuantityType.COUNT
+        item.manual_quantity = _optional_decimal(snapshot, "manual_quantity")
+        item.manual_source = snapshot.get("manual_source", "")
+        item.row_kind = snapshot.get("row_kind") or BOQItem.RowKind.ITEM
+        item.excluded = bool(snapshot.get("excluded", False))
+        item.spec = snapshot.get("spec") or {}
+        item.rounding = snapshot.get("rounding") or {}
     item.save()
+    if "measurement_ids" in snapshot:
+        from core.models import Measurement
+
+        ids = list(snapshot.get("measurement_ids") or [])
+        Measurement.objects.filter(id__in=ids).update(boq_item=item)
+        Measurement.objects.filter(boq_item=item).exclude(id__in=ids).update(boq_item=None)
 
 
 def _apply_section(snapshot: dict, *, allow_create: bool) -> None:

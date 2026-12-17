@@ -116,8 +116,12 @@ def negative_quantity_conflicts(item_ids) -> list[str]:
             label = item.code or str(item.id)[:8]
             reasons.append(
                 f"Bill row {label} would have a negative quantity ({raw.normalize()}: "
-                f"{item.linked_count} counted occurrence(s) with an adjustment of "
-                f"{item.quantity_adjustment}). Reduce the negative adjustment first."
+                + (
+                    f"{item.linked_count} counted occurrence(s)"
+                    if item.quantity_type == BOQItem.QuantityType.COUNT
+                    else f"{(raw - item.quantity_adjustment).normalize()} {item.unit} measured"
+                )
+                + f" with an adjustment of {item.quantity_adjustment}). Reduce the negative adjustment first."
             )
     return reasons
 
@@ -240,29 +244,96 @@ def item_payload(item: BOQItem) -> dict:
         "pending_count": counts["pending"],
         "rejected_count": counts["rejected"],
         "excluded_count": excluded_count,
+        **typed_fields(item, counts),
     }
+
+
+def typed_fields(item: BOQItem, counts: dict | None = None) -> dict:
+    """Day 5 typed-quantity fields (count rows report the legacy path)."""
+    from core.measurement.units import display_unit
+
+    measured = item.contributing_measurements() if item.is_measured else []
+    statuses: dict[str, int] = {}
+    for measurement in measured:
+        statuses[measurement.status] = statuses.get(measurement.status, 0) + 1
+    pending = sum(1 for m in measured if m.net is None)
+    return {
+        "quantity_type": item.quantity_type,
+        "quantity_path": "measured" if item.is_measured else ("manual" if item.quantity_type == "manual" else "count"),
+        "display_unit": display_unit(item.unit),
+        "row_kind": item.row_kind,
+        "excluded": item.excluded,
+        "manual_quantity": quantity_str(item.manual_quantity),
+        "manual_source": item.manual_source,
+        "spec": item.spec or {},
+        "rounding": item.rounding or {},
+        "measurement_count": len(measured),
+        "measurement_statuses": statuses,
+        "pending_measurements": pending,
+        "quantity_incomplete": pending > 0 or (item.is_measured and not measured) or not item.quantity_available,
+        "quantity_available": item.quantity_available,
+        "review_status": review_status(item, counts or {}, measured),
+    }
+
+
+def review_status(item: BOQItem, counts: dict, measured: list) -> str:
+    """One of the eight Day 5 review statuses for a bill row."""
+    if item.excluded:
+        return "excluded"
+    if item.row_kind != BOQItem.RowKind.ITEM:
+        return "verified"
+    if item.is_measured:
+        if measured and all(m.status == "superseded" for m in measured):
+            return "superseded"
+        if not measured or any(m.net is None for m in measured):
+            return "pending_measurement"
+        if any(m.status == "conflicting_evidence" for m in measured):
+            return "conflicting_evidence"
+        if item.override_quantity is not None or item.quantity_adjustment != 0:
+            return "manually_adjusted"
+        if item.verification_state == "verified" and all(m.status == "verified" for m in measured):
+            return "verified"
+        if any(m.status == "manually_adjusted" for m in measured):
+            return "manually_adjusted"
+        return "pending_verification"
+    if item.quantity_type == BOQItem.QuantityType.MANUAL:
+        if item.manual_quantity is None:
+            return "pending_measurement"
+        return "verified" if item.verification_state == "verified" else "manually_adjusted"
+    if "conflicting_specification" in (item.flags or []):
+        return "conflicting_evidence"
+    if item.override_quantity is not None or item.quantity_adjustment != 0:
+        return "manually_adjusted" if item.verification_state != "verified" else "verified"
+    if item.verification_state == "verified" and not counts.get("pending"):
+        return "verified"
+    if item.origin == BOQItem.Origin.GENERATED and counts.get("pending"):
+        return "automatically_extracted"
+    return "pending_verification"
 
 
 def section_payload(section: BOQSection) -> dict:
     items = list(section.items.all())
-    amounts = [item.amount for item in items]
+    priced = [item for item in items if item.is_priced_row]
+    amounts = [item.amount for item in priced]
     subtotal = sum((a for a in amounts if a is not None), Decimal("0"))
+    payloads = [item_payload(item) for item in items]
     return {
         "id": str(section.id),
         "code": section.code,
         "title": section.title,
         "sort_order": section.sort_order,
         "generated_category": section.generated_category,
-        "items": [item_payload(item) for item in items],
+        "items": payloads,
         "subtotal": money_str(subtotal),
         "incomplete": any(a is None for a in amounts),
+        "quantity_incomplete": any(p.get("quantity_incomplete") for p in payloads if p.get("row_kind") == "item" and not p.get("excluded")),
     }
 
 
 def project_boq(project: Project) -> dict:
     items = (
         annotated_items()
-        .prefetch_related("adjustments")
+        .prefetch_related("adjustments", "measurements")
         .order_by("sort_order", "created_at")
     )
     sections = project.sections.prefetch_related(Prefetch("items", queryset=items)).order_by(
@@ -286,6 +357,7 @@ def project_boq(project: Project) -> dict:
         "total": money_str(total),
         "item_count": item_count,
         "incomplete": any(section["incomplete"] for section in payloads),
+        "quantity_incomplete": any(section.get("quantity_incomplete") for section in payloads),
         "currency": project.currency,
         "schedule_discrepancies": schedule_discrepancies,
     }
@@ -347,11 +419,18 @@ def update_item(
     override_changes = new_override is not ... and new_override != item.override_quantity
 
     if adjustment_changes:
-        linked = item.linked_count
-        if Decimal(linked) + new_adjustment < 0:
-            raise InvalidBillValue(
-                f"The adjustment would make the quantity negative ({linked} linked)."
-            )
+        if item.quantity_type == BOQItem.QuantityType.COUNT:
+            linked = item.linked_count
+            if Decimal(linked) + new_adjustment < 0:
+                raise InvalidBillValue(
+                    f"The adjustment would make the quantity negative ({linked} linked)."
+                )
+        else:
+            base = item.raw_derived_quantity - item.quantity_adjustment
+            if base + new_adjustment < 0:
+                raise InvalidBillValue(
+                    f"The adjustment would make the quantity negative ({base.normalize()} {item.unit} measured)."
+                )
 
     effective_override_reason = ""
     if override_changes and new_override is not None:

@@ -322,3 +322,46 @@ Untested:
 - Windows;
 - sheets with thousands of entities, where recomputation is synchronous per sheet;
 - non-orthogonal or curved plans (documented limitation).
+
+---
+
+## 17 December 2026 — Day 5: measurement engine and measured BOQ
+
+Session: Claude Code, local, on branch `day-2-reference-grids` (uncommitted;
+nothing pushed, deployed or published). No Nexus dashboard session or metric was
+used.
+
+Task: deterministic construction measurement engine and its integration into
+the live editable BOQ (Generate BOQ, review workflow, 10-sheet typed workbook,
+annotated PDF), feature-flagged with `GRANDEE_ENABLE_MEASURED_BOQ`.
+
+Decisions:
+- Formulas are restricted JSON operation trees (text formulas parsed with an
+  `ast` whitelist); no `eval`. Every result records formula id and version.
+- Only confirmed evidence feeds a measurement; missing → pending (never zero);
+  disagreeing confirmed sources → conflicting.
+- Deductions are proposed, then applied only when approved; moves/resizes
+  return approvals to review; issued snapshots are immutable.
+- One quantity path per bill row type; measured rows never use COUNTIFS in the
+  workbook; pending measured rows are never priced as zero.
+- Measurement rules are a neutral project profile; BESMM4 is an extension stub.
+
+Files: `backend/core/measurement/*`, `core/services/{measurement_service,
+measurement_setup, measurement_sources, measured_boq, workbook, annotated_pdf,
+description_ai, quantity_parity}.py`, `core/api_measure.py`, migration
+`0018_day5_measurement_engine`, hooks in `entities.py`, `measurements.py`,
+`host_suggestions.py`, `history.py`, `boq.py`, `export.py`,
+`analysis/review.py`; frontend `MeasurementSheet.tsx`,
+`MeasuredBoqPanels.tsx`, `WallClassification.tsx`, `lib/measure.ts`,
+`BOQPanel.tsx`, `App.tsx`, `CanvasStage.tsx`, `DrawingViewer.tsx`; scripts
+`day5-e2e.mjs`, `validate_workbook.py`, `perf_day5.py`.
+
+Commands tested and observed results: see `docs/day-5-acceptance.md`
+(backend/frontend suites, browser E2E 33/33, pycel workbook check 24/24,
+performance probe) and `docs/day-5-measurement-validation.md` (acceptance tests
+1–8 with expected vs actual values).
+
+Limitations: workbook recalculation verified with pycel only (LibreOffice not
+installable here); PostgreSQL untested; synthetic drawings only; synchronous
+processing; several Day 5 features are API-only (junction review, profile
+editing, custom measurements, derived room boundaries).

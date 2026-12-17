@@ -728,4 +728,8 @@ def reviewed_export_blockers(project) -> list[str]:
         reasons.extend(_schedules.reviewed_export_blocker_reasons(project))
     except Exception:
         pass
+    # Day 5: measured and manual rows must be complete, verified and documented.
+    from core.services import measured_boq as _measured_boq
+
+    reasons.extend(_measured_boq.export_blockers(project))
     return reasons

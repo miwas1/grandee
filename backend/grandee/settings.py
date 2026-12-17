@@ -123,6 +123,15 @@ GRANDEE_ENABLE_WALL_MEASUREMENTS = os.environ.get("GRANDEE_ENABLE_WALL_MEASUREME
 GRANDEE_ENABLE_TYPED_BOQ_LINKS = os.environ.get("GRANDEE_ENABLE_TYPED_BOQ_LINKS", "0") == "1"
 # Performance trial: opt-in pypdfium2 vector extractor path. The old pdfminer
 # path stays the default unless parity is proven and the flag is enabled.
+# Day 5: dimension evidence, calibration and measurement tools (default off).
+GRANDEE_ENABLE_DIMENSIONS = os.environ.get("GRANDEE_ENABLE_DIMENSIONS", "0") == "1"
+# Day 5: typed measurement engine and measured BOQ integration (default off).
+# When off, every count-based Day 1-4 path is unchanged.
+GRANDEE_ENABLE_MEASURED_BOQ = os.environ.get("GRANDEE_ENABLE_MEASURED_BOQ", "0") == "1"
+# Optional AI wording suggestions for generated descriptions (needs consent and a key).
+GRANDEE_ALLOW_CLAUDE_DESCRIPTIONS = os.environ.get("GRANDEE_ALLOW_CLAUDE_DESCRIPTIONS", "0") == "1"
+# AI-assisted dimension interpretation also needs project consent and a key.
+GRANDEE_ALLOW_CLAUDE_DIMENSIONS = os.environ.get("GRANDEE_ALLOW_CLAUDE_DIMENSIONS", "0") == "1"
 GRANDEE_PDFIUM_VECTOR_EXTRACTOR = os.environ.get("GRANDEE_PDFIUM_VECTOR_EXTRACTOR", "0") == "1"
 GRANDEE_CONTEXT_CACHE_MAX_BYTES = int(os.environ.get("GRANDEE_CONTEXT_CACHE_MAX_BYTES", str(64 * 1024 * 1024)))
 GRANDEE_VECTOR_CACHE_MAX_BYTES = int(os.environ.get("GRANDEE_VECTOR_CACHE_MAX_BYTES", str(64 * 1024 * 1024)))

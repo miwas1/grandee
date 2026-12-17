@@ -3,6 +3,7 @@ import { Check, Ruler } from 'lucide-react'
 
 import { api } from '../api/client'
 import type { Entity, Sheet, WallBreakdownPayload, WallRunPayload } from '../api/types'
+import { WallClassification } from './WallClassification'
 
 /**
  * Feature-flagged Day 4 wall run panel. It turns a manually traced wall
@@ -164,6 +165,7 @@ export function Day4WallPanel({
               A hosted opening is split by a wall split point and needs its relationship resolved.
             </div>
           ) : null}
+          {wallRun?.status === 'confirmed' ? <WallClassification wallRunId={wallRun.id} /> : null}
           <div className="entity-sub">Host openings</div>
           {openings.map((opening) => (
             <div key={opening.id} className="benchmark-actions">

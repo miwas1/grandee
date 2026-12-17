@@ -1,7 +1,17 @@
 import { Fragment, useCallback, useEffect, useMemo, useState } from 'react'
-import { useMutation, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   AlertTriangle,
+  ArrowDown,
+  ArrowUp,
+  ClipboardCopy,
+  Copy,
+  FileDown,
+  Heading,
+  ListOrdered,
+  ListTodo,
+  Search,
+  Wand2,
   CheckCircle2,
   ChevronDown,
   ChevronLeft,
@@ -49,6 +59,21 @@ import {
   sheetNavigation,
 } from '../lib/takeoff'
 import { ItemBreakdown as ItemBreakdownView } from './ItemBreakdown'
+import { MeasurementSheet } from './MeasurementSheet'
+import { ContributionsCard, GenerateBoqDialog, ReviewIssuesDialog, RoomBoundaryDialog } from './MeasuredBoqPanels'
+import {
+  REVIEW_STATUS_LABELS,
+  displayUnit,
+  filterSections,
+  isMultiCellPaste,
+  parseClipboardGrid,
+  pastePatches,
+  PASTE_COLUMNS,
+  reviewTone,
+  rowsToClipboard,
+  type PasteColumn,
+} from '../lib/measure'
+import type { MeasureHighlight, ReviewIssueRow, ReviewStatus } from '../api/types'
 import {
   ConfirmDialog,
   EditableCell,
@@ -79,6 +104,11 @@ interface BOQPanelProps {
   onHighlightAxes: (axisIds: string[], sheetId: string | null) => void
   /** Stage 4E: open the schedule reconciliation panel linked to this bill. */
   onOpenReconcile?: () => void
+  /** Day 5: measured quantities, generation and review are enabled on the server. */
+  measured?: boolean
+  workSections?: string[]
+  onMeasureHighlight?: (highlight: MeasureHighlight | null) => void
+  onReviewTarget?: (row: ReviewIssueRow) => void
 }
 
 export function BOQPanel({
@@ -100,6 +130,10 @@ export function BOQPanel({
   onOpenOccurrence,
   onHighlightAxes,
   onOpenReconcile,
+  measured = false,
+  workSections = [],
+  onMeasureHighlight,
+  onReviewTarget,
 }: BOQPanelProps) {
   const queryClient = useQueryClient()
   const invalidateTakeoff = useInvalidateTakeoff(project.id)
@@ -117,11 +151,27 @@ export function BOQPanel({
     { targetId: string; sourceIds: string[]; targetLabel: string } | null
   >(null)
   const [pendingRegenerate, setPendingRegenerate] = useState(false)
+  // Day 5 measured BOQ workspace state.
+  const [generateOpen, setGenerateOpen] = useState(false)
+  const [reviewIssuesOpen, setReviewIssuesOpen] = useState(false)
+  const [roomOpen, setRoomOpen] = useState(false)
+  const [search, setSearch] = useState('')
+  const [statusFilter, setStatusFilter] = useState<ReviewStatus | 'all' | 'attention'>('all')
+  const reviewPanelQuery = useQuery({
+    queryKey: ['review-panel', project.id],
+    queryFn: () => api.reviewPanel(project.id),
+    enabled: measured,
+  })
 
   const summaryQuery = useItemSummary(selectedItemId)
 
   const sections = useMemo(() => boq?.sections ?? [], [boq])
   const allItems = useMemo(() => sections.flatMap((section) => section.items), [sections])
+  const visibleSections = useMemo(
+    () => (measured ? filterSections(sections, search, statusFilter) : sections),
+    [measured, sections, search, statusFilter],
+  )
+  const visibleItems = useMemo(() => visibleSections.flatMap((section) => section.items), [visibleSections])
   const breakdownIds = useMemo(
     () =>
       allItems
@@ -243,6 +293,47 @@ export function BOQPanel({
     },
   })
 
+  const rowOp = useMutation({
+    mutationFn: (fn: () => Promise<unknown>) => fn(),
+    onSuccess: () => {
+      void invalidateTakeoff()
+      void queryClient.invalidateQueries({ queryKey: ['review-panel', project.id] })
+    },
+    onError,
+  })
+
+  const moveRow = (section: BOQSection, item: BOQItem, delta: number) => {
+    const index = section.items.findIndex((row) => row.id === item.id)
+    const position = index + delta
+    if (index < 0 || position < 0 || position >= section.items.length) return
+    rowOp.mutate(() => api.moveRow(item.id, { position }))
+  }
+
+  // Spreadsheet-style paste of a block of cells (code, description, unit, rate).
+  const onGridPaste = (event: React.ClipboardEvent<HTMLDivElement>) => {
+    const target = event.target as HTMLElement
+    const column = target.getAttribute?.('data-grid-col') as PasteColumn | null
+    const rowId = target.closest?.('[data-item-id]')?.getAttribute('data-item-id')
+    const text = event.clipboardData.getData('text/plain')
+    if (!column || !rowId || !PASTE_COLUMNS.includes(column) || !isMultiCellPaste(text)) return
+    event.preventDefault()
+    const patches = pastePatches(visibleItems, rowId, column, parseClipboardGrid(text))
+    rowOp.mutate(async () => {
+      for (const { itemId, patch } of patches) await api.updateItem(itemId, patch)
+      notify(`Pasted into ${patches.length} row${patches.length === 1 ? '' : 's'}. Undo with Ctrl+Z.`, 'info')
+    })
+  }
+
+  const copyRows = async (ids: Set<string>) => {
+    const rows = allItems.filter((row) => ids.has(row.id))
+    try {
+      await navigator.clipboard.writeText(rowsToClipboard(rows))
+      notify(`Copied ${rows.length} row${rows.length === 1 ? '' : 's'} for a spreadsheet.`, 'info')
+    } catch {
+      notify('The clipboard is not available in this browser context.', 'error')
+    }
+  }
+
   const toggleChecked = (itemId: string) => {
     setCheckedIds((current) => {
       const next = new Set(current)
@@ -346,13 +437,77 @@ export function BOQPanel({
                 : ''}
             </button>
           ) : null}
+          {measured ? (
+            <>
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                onClick={() => setGenerateOpen(true)}
+                title="Generate measured and counted bill rows from confirmed drawing information"
+              >
+                <Wand2 size={12} /> Generate BOQ
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => setReviewIssuesOpen(true)}
+                aria-label={`Open review issues panel${reviewPanelQuery.data ? ` (${reviewPanelQuery.data.total} open)` : ''}`}
+                title="Central review panel: unverified entities, measurements, missing dimensions and more"
+              >
+                <ListTodo size={12} /> Review {reviewPanelQuery.data ? reviewPanelQuery.data.total : ''}
+              </button>
+              <button type="button" className="btn btn-sm" onClick={() => setRoomOpen(true)} title="Add a room from confirmed internal dimensions">
+                <Plus size={12} /> Room
+              </button>
+              <a className="btn btn-sm" href={api.annotatedPdfUrl(project.id)} download title="Annotated drawings with markers for referenced elements">
+                <FileDown size={12} /> Annotated PDF
+              </a>
+            </>
+          ) : null}
           <IssueReferencesButton projectId={project.id} notify={notify} />
           {boq?.incomplete ? (
-            <span className="badge badge-stale" title="One or more rows have no rate">
-              <AlertTriangle size={10} /> Rate missing
+            <span className="badge badge-stale" title="One or more rows have no rate or no calculated quantity">
+              <AlertTriangle size={10} /> Pricing incomplete
+            </span>
+          ) : null}
+          {boq?.quantity_incomplete ? (
+            <span className="badge badge-stale" title="One or more measured rows have pending measurements">
+              <AlertTriangle size={10} /> Quantities pending
             </span>
           ) : null}
         </div>
+        {measured ? (
+          <div className="bill-filter" role="search">
+            <Search size={12} aria-hidden="true" />
+            <input
+              className="input"
+              aria-label="Search bill rows"
+              placeholder="Search rows…"
+              value={search}
+              onChange={(event) => setSearch(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === 'Escape') setSearch('')
+              }}
+            />
+            <select
+              className="select"
+              aria-label="Filter rows by review status"
+              value={statusFilter}
+              onChange={(event) => setStatusFilter(event.target.value as ReviewStatus | 'all' | 'attention')}
+            >
+              <option value="all">All statuses</option>
+              <option value="attention">Needs attention</option>
+              {Object.entries(REVIEW_STATUS_LABELS).map(([key, label]) => (
+                <option key={key} value={key}>
+                  {label}
+                </option>
+              ))}
+            </select>
+          </div>
+        ) : null}
+        {measured && selectedEntityId ? (
+          <ContributionsCard entityId={selectedEntityId} onSelectItem={(itemId) => onSelectItem(itemId)} />
+        ) : null}
 
         {checkedIds.size > 0 ? (
           <div className="merge-bar" role="region" aria-label="Merge selected bill rows">
@@ -392,6 +547,9 @@ export function BOQPanel({
             >
               <GitMerge size={11} /> Merge
             </button>
+            <button type="button" className="btn btn-sm" onClick={() => void copyRows(checkedIds)} title="Copy as tab-separated rows">
+              <ClipboardCopy size={11} /> Copy
+            </button>
             <button type="button" className="btn btn-sm" onClick={clearChecked}>
               Clear
             </button>
@@ -399,7 +557,7 @@ export function BOQPanel({
         ) : null}
       </div>
 
-      <div className="boq-scroll" role="table" aria-label="Bill rows" data-grid-scope>
+      <div className="boq-scroll" role="table" aria-label="Bill rows" data-grid-scope onPaste={measured ? onGridPaste : undefined}>
         <div className="boq-head day3" role="row">
           <div role="columnheader">
             <span className="sr-only">Select for merge</span>
@@ -450,7 +608,13 @@ export function BOQPanel({
           />
         ) : null}
 
-        {sections.map((section) => (
+        {measured && sections.length > 0 && visibleSections.length === 0 ? (
+          <div className="row-detail" style={{ paddingLeft: 48, color: 'var(--muted)' }}>
+            No rows match the search or status filter.
+          </div>
+        ) : null}
+
+        {visibleSections.map((section) => (
           <Fragment key={section.id}>
             <div
               className={`section-row${section.generated_category ? ' generated' : ''}`}
@@ -481,6 +645,30 @@ export function BOQPanel({
               ) : null}
               <span className="section-subtotal">{formatAmount(section.subtotal)}</span>
               <div className="section-actions">
+                {measured ? (
+                  <>
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      title="Add subheading"
+                      aria-label={`Add subheading to ${section.title}`}
+                      disabled={rowOp.isPending}
+                      onClick={() => rowOp.mutate(() => api.insertRow(section.id, { row_kind: 'subheading', description: 'New subheading', position: 0 }))}
+                    >
+                      <Heading size={13} />
+                    </button>
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      title="Renumber items in order"
+                      aria-label={`Renumber items in ${section.title}`}
+                      disabled={rowOp.isPending}
+                      onClick={() => rowOp.mutate(() => api.renumberSection(section.id))}
+                    >
+                      <ListOrdered size={13} />
+                    </button>
+                  </>
+                ) : null}
                 <button
                   type="button"
                   className="icon-btn"
@@ -520,6 +708,8 @@ export function BOQPanel({
                 <Fragment key={item.id}>
                   <ItemRow
                     item={item}
+                    measured={measured}
+                    onMove={(delta) => moveRow(section, item, delta)}
                     breakdown={breakdown}
                     currency={project.currency}
                     focusDescription={item.id === focusItemId}
@@ -644,6 +834,26 @@ export function BOQPanel({
                       >
                         <CheckCircle2 size={11} /> Verify
                       </button>
+                      {measured ? (
+                        <>
+                          <button type="button" className="icon-btn" aria-label={`Move ${item.code || 'row'} up`} title="Move up" disabled={rowOp.isPending} onClick={() => moveRow(section, item, -1)}>
+                            <ArrowUp size={12} />
+                          </button>
+                          <button type="button" className="icon-btn" aria-label={`Move ${item.code || 'row'} down`} title="Move down" disabled={rowOp.isPending} onClick={() => moveRow(section, item, 1)}>
+                            <ArrowDown size={12} />
+                          </button>
+                          <button
+                            type="button"
+                            className="icon-btn"
+                            aria-label={`Duplicate ${item.code || 'row'}`}
+                            title="Duplicate row (wording, unit and rate; never quantities)"
+                            disabled={rowOp.isPending}
+                            onClick={() => rowOp.mutate(() => api.duplicateRow(item.id))}
+                          >
+                            <Copy size={12} />
+                          </button>
+                        </>
+                      ) : null}
                     </div>
                   ) : null}
 
@@ -654,7 +864,17 @@ export function BOQPanel({
                     <ItemReferenceList itemId={item.id} onOpenReference={onOpenReference} notify={notify} />
                   ) : null}
 
-                  {expanded ? (
+                  {expanded && measured && item.quantity_path === 'measured' ? (
+                    <MeasurementSheet
+                      key={`measure-${item.id}`}
+                      item={item}
+                      projectId={project.id}
+                      notify={notify}
+                      onHighlight={(highlight) => onMeasureHighlight?.(highlight)}
+                    />
+                  ) : null}
+
+                  {expanded && !(measured && item.quantity_path === 'measured') ? (
                     <ItemBreakdownView
                       key={item.id}
                       item={item}
@@ -726,6 +946,51 @@ export function BOQPanel({
         />
       ) : null}
 
+      {generateOpen ? (
+        <GenerateBoqDialog
+          project={project}
+          workSections={workSections}
+          onClose={() => setGenerateOpen(false)}
+          onGenerated={(summary) => {
+            setGenerateOpen(false)
+            void invalidateTakeoff()
+            void queryClient.invalidateQueries({ queryKey: ['review-panel', project.id] })
+            void queryClient.invalidateQueries({ queryKey: ['item-measurements'] })
+            notify(
+              `Bill generated: ${summary.created_items.length} new row(s), ${summary.attached} measurement assignment(s)` +
+                (summary.pending_measurements.length ? `, ${summary.pending_measurements.length} pending measurement(s) flagged` : '') +
+                (summary.review_items.length ? `, ${summary.review_items.length} row(s) need review` : '') +
+                '.',
+              'info',
+            )
+          }}
+        />
+      ) : null}
+
+      {roomOpen ? (
+        <RoomBoundaryDialog
+          project={project}
+          onClose={() => setRoomOpen(false)}
+          onCreated={(message) => {
+            setRoomOpen(false)
+            void queryClient.invalidateQueries({ queryKey: ['review-panel', project.id] })
+            notify(`Room saved. ${message} Generate the bill to add floor, ceiling and skirting rows.`, 'info')
+          }}
+        />
+      ) : null}
+
+      {reviewIssuesOpen ? (
+        <ReviewIssuesDialog
+          projectId={project.id}
+          onClose={() => setReviewIssuesOpen(false)}
+          onOpenTarget={(row) => {
+            setReviewIssuesOpen(false)
+            onReviewTarget?.(row)
+            if (row.item_id) setExpandedItemId(row.item_id)
+          }}
+        />
+      ) : null}
+
       {pendingRegenerate ? (
         <ConfirmDialog
           title="Regenerate draft bill?"
@@ -742,6 +1007,8 @@ export function BOQPanel({
 
 function ItemRow({
   item,
+  measured,
+  onMove,
   breakdown,
   currency,
   focusDescription,
@@ -757,6 +1024,8 @@ function ItemRow({
   onToggleExpanded,
 }: {
   item: BOQItem
+  measured: boolean
+  onMove: (delta: number) => void
   breakdown: ItemBreakdown | undefined
   currency: string
   focusDescription: boolean
@@ -776,9 +1045,51 @@ function ItemRow({
   const drawingTitle = drawingReferenceTitle(breakdown)
   const gridTitle = grids.all.join('\n')
   const pending = item.pending_count
+  const typedPath = item.quantity_path ?? 'count'
+  const quantityPending = item.quantity_available === false
+  if (item.row_kind && item.row_kind !== 'item') {
+    return (
+      <div
+        className={`boq-row day3 heading-row ${item.row_kind}${selected ? ' selected' : ''}`}
+        role="row"
+        aria-selected={selected}
+        onClick={onSelect}
+        tabIndex={-1}
+        data-item-id={item.id}
+      >
+        <div className="cell cell-check" role="cell" />
+        <div className="cell" role="cell" />
+        <div className="cell cell-desc heading-desc" role="cell">
+          <EditableCell
+            value={item.description}
+            ariaLabel={`${item.row_kind === 'subheading' ? 'Subheading' : 'Note'} text`}
+            placeholder={item.row_kind === 'subheading' ? 'Subheading' : 'Note'}
+            maxLength={500}
+            gridColumn="description"
+            onCommit={(description) => onUpdate({ description })}
+          />
+        </div>
+        <div className="row-actions always heading-actions" role="cell">
+          {measured ? (
+            <>
+              <button type="button" className="icon-btn" aria-label="Move up" title="Move up" onClick={(event) => { event.stopPropagation(); onMove(-1) }}>
+                <ArrowUp size={12} />
+              </button>
+              <button type="button" className="icon-btn" aria-label="Move down" title="Move down" onClick={(event) => { event.stopPropagation(); onMove(1) }}>
+                <ArrowDown size={12} />
+              </button>
+            </>
+          ) : null}
+          <button type="button" className="icon-btn danger" aria-label={`Delete ${item.row_kind}`} title="Delete" onClick={(event) => { event.stopPropagation(); onDelete() }}>
+            <Trash2 size={12} />
+          </button>
+        </div>
+      </div>
+    )
+  }
   return (
     <div
-      className={`boq-row day3${selected ? ' selected' : ''}${expanded ? ' expanded' : ''}`}
+      className={`boq-row day3${selected ? ' selected' : ''}${expanded ? ' expanded' : ''}${item.excluded ? ' excluded' : ''}`}
       role="row"
       aria-selected={selected}
       onClick={onSelect}
@@ -837,14 +1148,20 @@ function ItemRow({
         ) : null}
       </div>
       <div className="cell" role="cell">
-        <EditableCell
-          value={item.unit}
-          ariaLabel={`Unit for item ${item.code || ''}`}
-          maxLength={20}
-          required
-          gridColumn="unit"
-          onCommit={(unit) => onUpdate({ unit })}
-        />
+        {typedPath === 'measured' ? (
+          <span className="unit-fixed" title="Measured rows take their unit from the measurements">
+            {item.display_unit ?? displayUnit(item.unit)}
+          </span>
+        ) : (
+          <EditableCell
+            value={item.unit}
+            ariaLabel={`Unit for item ${item.code || ''}`}
+            maxLength={20}
+            required
+            gridColumn="unit"
+            onCommit={(unit) => onUpdate({ unit })}
+          />
+        )}
       </div>
       <div className="cell cell-qty" role="cell">
         <button
@@ -861,9 +1178,15 @@ function ItemRow({
               : `Derived from ${item.linked_count} linked occurrence(s)`
           }
         >
-          {item.linked_count > 0 || item.quantity_adjustment !== '0.000' ? <span className="qty-dot" /> : null}
-          {formatQuantity(item.effective_quantity)}
+          {item.linked_count > 0 || item.quantity_adjustment !== '0.000' || typedPath !== 'count' ? <span className={`qty-dot${typedPath !== 'count' ? ' measured' : ''}`} /> : null}
+          {quantityPending ? 'Pending' : formatQuantity(item.effective_quantity)}
         </button>
+        {typedPath === 'measured' && item.measurement_count ? (
+          <div className="qty-chips" title={`${item.measurement_count} contributing measurement(s)`}>
+            <span className="qty-chip confirmed">{item.measurement_count} meas.</span>
+            {item.pending_measurements ? <span className="qty-chip pending">{item.pending_measurements} pending</span> : null}
+          </div>
+        ) : null}
         {item.confirmed_count > 0 || pending > 0 ? (
           <div className="qty-chips" title={`${item.confirmed_count} confirmed · ${pending} pending`}>
             {item.confirmed_count > 0 ? (
@@ -929,7 +1252,13 @@ function ItemRow({
         )}
       </div>
       <div className="cell cell-status" role="cell">
-        <VerificationBadge state={item.verification_state} />
+        {measured && item.review_status ? (
+          <span className={`status-pill tone-${reviewTone(item.review_status)}`} title={`Bill row: ${item.verification_state}`}>
+            {REVIEW_STATUS_LABELS[item.review_status]}
+          </span>
+        ) : (
+          <VerificationBadge state={item.verification_state} />
+        )}
       </div>
       <div className="row-actions always" role="cell">
         <button

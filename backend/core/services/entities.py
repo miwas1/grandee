@@ -484,6 +484,16 @@ def update_entity(
                 from core.services import schedules as _schedules
 
                 _schedules.invalidate_for_entity(entity)
+            # Day 5: a moved, resized or reclassified opening recalculates the
+            # measurements it contributes to and returns approvals to review.
+            _size_keys = ("width_m", "height_m", "width_mm", "height_mm", "sill_height_m", "reveal_depth_m", "reveal_depth_mm")
+            _before_sizes = {k: (before.get("attributes") or {}).get(k) for k in _size_keys}
+            _after_sizes = {k: (entity.attributes or {}).get(k) for k in _size_keys}
+            if _after_opening_snapshot != _before_opening_snapshot or _before_sizes != _after_sizes or _was_opening != _is_opening:
+                from core.services import measurement_service as _measurement_service
+
+                _reason = "opening resized" if _before_sizes != _after_sizes else "opening moved or reshaped"
+                _measurement_service.on_occurrence_changed(entity, _reason)
         history.record(
             project,
             "entity.update",
@@ -558,7 +568,17 @@ def delete_entity(entity: Entity) -> dict:
 
         _host_suggestions.invalidate_hosts_for_entity(entity, "opening_deleted")
         _schedules.invalidate_for_entity(entity)
+    _affected_measurements = []
+    from core.services import measurement_service as _measurement_service
+
+    _affected_measurements = _measurement_service.measurements_for_source("opening", entity.id)
+    _deleted_reference = entity.reference
     entity.delete()
+    if _affected_measurements:
+        # Deduction history is kept: adjustments become stale, never vanish.
+        _measurement_service.recalculate_many(
+            _affected_measurements, by="system", reason=f"Opening {_deleted_reference}: opening deleted"
+        )
     if item_id:
         from core.services import boq as boq_service
 

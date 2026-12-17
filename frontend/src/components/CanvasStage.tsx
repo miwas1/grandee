@@ -36,8 +36,12 @@ import { WallSuggestionOverlay, type WallSuggestionDraft, type WallSuggestionLay
 import { HostSuggestionOverlay, type HostSuggestionDraft, type HostSuggestionLayerProps } from './HostSuggestionOverlay'
 import { RoomProposalOverlay, type RoomProposalDraft, type RoomProposalLayerProps } from './RoomProposalOverlay'
 import { ScheduleOverlay, type ScheduleDraft, type ScheduleLayerProps } from './ScheduleOverlay'
+import { DimensionOverlay, type DimensionDraft, type DimensionHover, type DimensionLayerProps } from './DimensionOverlay'
+import { nearestSnap } from '../lib/dimensions'
 import { DRAWING_TOOLS } from '../hooks/useSimilarityWorkspace'
 import { EmptyState } from './ui'
+import { MeasureHighlightOverlay } from './MeasuredBoqPanels'
+import type { MeasureHighlight } from '../api/types'
 
 type Viewport = ReturnType<PDFPageProxy['getViewport']>
 
@@ -84,12 +88,16 @@ interface CanvasStageProps {
   roomLayer?: RoomProposalLayerProps | null
   /** Schedule extraction region/guides/records (only while Schedules is open). */
   scheduleLayer?: ScheduleLayerProps | null
+  /** Day 5 dimensions, measurement and calibration tools (only while Dimensions is open). */
+  dimensionLayer?: DimensionLayerProps | null
   /** Entities that contribute to the selected bill row (distinct from selection). */
   highlightedEntityIds?: string[]
   /** Highest-priority hint while a correction mode (e.g. merge pick) is active. */
   correctionHint?: string | null
   /** Disable marker dragging while picking a merge target. */
   lockMarkers?: boolean
+  /** Day 5: drawing geometry behind a selected measurement operand. */
+  measureHighlight?: MeasureHighlight | null
 }
 
 const MIN_ZOOM = 0.25
@@ -120,7 +128,9 @@ export const CanvasStage = forwardRef<StageHandle, CanvasStageProps>(function Ca
     hostLayer,
     roomLayer,
     scheduleLayer,
+    dimensionLayer,
     highlightedEntityIds,
+    measureHighlight,
     correctionHint,
     lockMarkers,
   },
@@ -162,6 +172,12 @@ export const CanvasStage = forwardRef<StageHandle, CanvasStageProps>(function Ca
   const roomDraftRef = useRef<{ start: NormPoint; startX: number; startY: number } | null>(null)
   const [scheduleDraft, setScheduleDraft] = useState<ScheduleDraft | null>(null)
   const scheduleDraftRef = useRef<{ start: NormPoint; startX: number; startY: number } | null>(null)
+  const [dimDraft, setDimDraft] = useState<DimensionDraft | null>(null)
+  const dimDraftRef = useRef<{ start: NormPoint; startX: number; startY: number } | null>(null)
+  const [dimHover, setDimHover] = useState<DimensionHover | null>(null)
+  const dimMode = dimensionLayer?.tool.mode ?? 'none'
+  const dimRegion = dimMode === 'region'
+  const dimPointTool = dimMode === 'measure' || dimMode === 'calibrate' || dimMode === 'check' || dimMode === 'move'
   const similarityDrawing = Boolean(similarityLayer && DRAWING_TOOLS.includes(similarityLayer.tool))
   const renderTaskRef = useRef<RenderTask | null>(null)
   // Latest rendered viewport, read by imperative helpers outside render.
@@ -463,6 +479,48 @@ export const CanvasStage = forwardRef<StageHandle, CanvasStageProps>(function Ca
     return () => window.removeEventListener('keydown', onKey, true)
   }, [scheduleLayer])
 
+  useEffect(() => {
+    dimDraftRef.current = null
+    setDimDraft(null)
+    setDimHover(null)
+  }, [dimMode, sheet.id])
+
+  // Dimension tools: Enter finishes, Backspace removes the last point, Esc
+  // cancels. Captured so marker shortcuts never fire while measuring.
+  useEffect(() => {
+    if (!dimensionLayer || (!dimPointTool && !dimRegion)) return
+    const onKey = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null
+      if (target && (['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName) || target.isContentEditable)) return
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        event.stopImmediatePropagation()
+        dimDraftRef.current = null
+        setDimDraft(null)
+        dimensionLayer.onCancel()
+      } else if (dimPointTool && event.key === 'Enter') {
+        event.preventDefault()
+        event.stopImmediatePropagation()
+        dimensionLayer.onFinish()
+      } else if (dimPointTool && (event.key === 'Backspace' || event.key === 'Delete')) {
+        event.preventDefault()
+        event.stopImmediatePropagation()
+        dimensionLayer.onUndo()
+      }
+    }
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
+  }, [dimensionLayer, dimPointTool, dimRegion])
+
+  const dimTarget = (event: React.PointerEvent<HTMLDivElement>): DimensionHover | null => {
+    if (!dimensionLayer) return null
+    const point = toNormalised(event.clientX, event.clientY)
+    if (!point) return null
+    // Alt temporarily disables snapping; the panel toggle disables it fully.
+    const snap = dimensionLayer.snapping && !event.altKey ? nearestSnap(point, dimensionLayer.snaps, toScreen, 10) : null
+    return { point: snap ? [snap.point[0], snap.point[1]] : [point.x, point.y], snap }
+  }
+
   const finishTrace = useCallback(() => {
     if (!tracing) return
     const points = cleanTrace(trace)
@@ -532,6 +590,15 @@ export const CanvasStage = forwardRef<StageHandle, CanvasStageProps>(function Ca
 
   const onPointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
     if (event.button !== 0) return
+    if (dimensionLayer && dimRegion) {
+      const point = toNormalised(event.clientX, event.clientY)
+      if (!point) return
+      const start: NormPoint = [point.x, point.y]
+      dimDraftRef.current = { start, startX: event.clientX, startY: event.clientY }
+      setDimDraft({ start, end: start })
+      event.currentTarget.setPointerCapture(event.pointerId)
+      return
+    }
     if (scheduleLayer && scheduleLayer.tool === 'region') {
       const point = toNormalised(event.clientX, event.clientY)
       if (!point) return
@@ -613,6 +680,13 @@ export const CanvasStage = forwardRef<StageHandle, CanvasStageProps>(function Ca
 
   const onPointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
     if (tracing && !dragRef.current?.moved) setHover(tracePoint(event))
+    if (dimPointTool && !dragRef.current?.moved) setDimHover(dimTarget(event))
+    const dimActive = dimDraftRef.current
+    if (dimActive) {
+      const point = toNormalised(event.clientX, event.clientY)
+      if (point) setDimDraft({ start: dimActive.start, end: [point.x, point.y] })
+      return
+    }
     const scheduleActive = scheduleDraftRef.current
     if (scheduleActive) {
       const point = toNormalised(event.clientX, event.clientY)
@@ -672,6 +746,22 @@ export const CanvasStage = forwardRef<StageHandle, CanvasStageProps>(function Ca
   }
 
   const onPointerUp = (event: React.PointerEvent<HTMLDivElement>) => {
+    const dimActive = dimDraftRef.current
+    if (dimActive) {
+      dimDraftRef.current = null
+      setDimDraft(null)
+      const point = toNormalised(event.clientX, event.clientY)
+      const distance = Math.hypot(event.clientX - dimActive.startX, event.clientY - dimActive.startY)
+      if (!dimensionLayer || !point || distance < 4) return
+      const bbox = [
+        Math.min(dimActive.start[0], point.x),
+        Math.min(dimActive.start[1], point.y),
+        Math.max(dimActive.start[0], point.x),
+        Math.max(dimActive.start[1], point.y),
+      ]
+      if (bbox[2] - bbox[0] > 0.002 && bbox[3] - bbox[1] > 0.002) dimensionLayer.onDrawRegion(bbox)
+      return
+    }
     const scheduleActive = scheduleDraftRef.current
     if (scheduleActive) {
       scheduleDraftRef.current = null
@@ -810,6 +900,11 @@ export const CanvasStage = forwardRef<StageHandle, CanvasStageProps>(function Ca
     dragRef.current = null
     setDragging(false)
     if (!drag || drag.moved) return
+    if (dimensionLayer && dimPointTool) {
+      const target = dimTarget(event)
+      if (target) dimensionLayer.onAddPoint(target.point, target.snap)
+      return
+    }
     if (tool === 'door' || tool === 'window') {
       const point = toNormalised(event.clientX, event.clientY)
       if (point) onCreateEntity(point)
@@ -865,6 +960,27 @@ export const CanvasStage = forwardRef<StageHandle, CanvasStageProps>(function Ca
       ? 'Drag a rectangle over the door/window schedule · Esc cancels'
       : null
 
+  const dimensionHint = (() => {
+    if (!dimensionLayer) return null
+    const snapNote = dimensionLayer.snapping ? ' · hold Alt to place without snapping' : ' · snapping off'
+    switch (dimensionLayer.tool.mode) {
+      case 'region':
+        return dimensionLayer.tool.purpose === 'extract'
+          ? 'Drag a rectangle over the plan region to read its printed dimensions · Esc cancels'
+          : 'Drag a rectangle over one viewport or plan region to calibrate it separately · Esc cancels'
+      case 'measure':
+        return `Click points to measure${snapNote} · Enter finishes · Backspace removes a point · Esc cancels`
+      case 'calibrate':
+        return `Click two points a known distance apart${snapNote} · Esc cancels`
+      case 'check':
+        return `Click two points of an independent known distance${snapNote} · Esc cancels`
+      case 'move':
+        return `Click the new position for the endpoint${snapNote} · Esc cancels`
+      default:
+        return null
+    }
+  })()
+
   const similarityHint = (() => {
     switch (similarityLayer?.tool) {
       case 'draw':
@@ -885,6 +1001,8 @@ export const CanvasStage = forwardRef<StageHandle, CanvasStageProps>(function Ca
   const contributingIds = new Set(highlightedEntityIds ?? [])
   const hint = correctionHint
     ? correctionHint
+    : dimensionHint
+    ? dimensionHint
     : scheduleHint
     ? scheduleHint
     : roomHint
@@ -916,14 +1034,17 @@ export const CanvasStage = forwardRef<StageHandle, CanvasStageProps>(function Ca
   return (
     <div
       ref={stageRef}
-      className={`canvas-stage${tool !== 'select' || similarityDrawing || Boolean(wallLayer && wallLayer.tool === 'region') || Boolean(hostLayer && hostLayer.tool === 'region') || Boolean(roomLayer && roomLayer.tool === 'region') || Boolean(scheduleLayer && scheduleLayer.tool === 'region') ? ' annotating' : ''}${tool === 'axis' ? ' drawing-axis' : ''}${dragging ? ' panning' : ''}`}
+      className={`canvas-stage${tool !== 'select' || similarityDrawing || Boolean(wallLayer && wallLayer.tool === 'region') || Boolean(hostLayer && hostLayer.tool === 'region') || Boolean(roomLayer && roomLayer.tool === 'region') || Boolean(scheduleLayer && scheduleLayer.tool === 'region') || dimRegion || dimPointTool ? ' annotating' : ''}${tool === 'axis' ? ' drawing-axis' : ''}${dragging ? ' panning' : ''}`}
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}
       onDoubleClick={() => {
         if (tracing) finishTrace()
       }}
-      onPointerLeave={() => setHover(null)}
+      onPointerLeave={() => {
+        setHover(null)
+        setDimHover(null)
+      }}
       onPointerCancel={() => {
         dragRef.current = null
         draftRef.current = null
@@ -933,6 +1054,8 @@ export const CanvasStage = forwardRef<StageHandle, CanvasStageProps>(function Ca
         hostDraftRef.current = null
         roomDraftRef.current = null
         scheduleDraftRef.current = null
+        dimDraftRef.current = null
+        setDimDraft(null)
         setDraftAxis(null)
         setBenchDraft(null)
         setSimDraft(null)
@@ -1012,6 +1135,10 @@ export const CanvasStage = forwardRef<StageHandle, CanvasStageProps>(function Ca
               {scheduleLayer ? (
                 <ScheduleOverlay layer={scheduleLayer} draft={scheduleDraft} toScreen={toScreen} />
               ) : null}
+              {dimensionLayer ? (
+                <DimensionOverlay layer={dimensionLayer} draft={dimDraft} hover={dimHover} toScreen={toScreen} />
+              ) : null}
+              {measureHighlight ? <MeasureHighlightOverlay highlight={measureHighlight} toScreen={toScreen} /> : null}
               {traced.map((entity) => {
                 const points = entity.points
                   .map(([x, y]) => toScreen({ x, y }))

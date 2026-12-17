@@ -23,8 +23,10 @@ import type {
   EntityPatch,
   EntityReferences,
   FocusRequest,
+  MeasureHighlight,
   NormPoint,
   Project,
+  ReviewIssueRow,
   Tool,
 } from './api/types'
 import { AnalysisPanel } from './components/AnalysisPanel'
@@ -49,6 +51,7 @@ import { handled } from './lib/async'
 import type { TraceKind } from './lib/references'
 import type { ReviewLocateTarget, SimilarityOpenRequest } from './lib/review'
 import { movedEntityPatch, occurrenceFocusBox, rowNavigationTarget } from './lib/takeoff'
+import { highlightBox } from './lib/measure'
 
 const PROJECT_KEY = 'grandee.projectId'
 
@@ -113,6 +116,14 @@ export default function App() {
     refetchOnWindowFocus: false,
   })
   const reconciliationEnabled = Boolean(day4StatusQuery.data?.schedule_reconciliation_enabled)
+  // Day 5: measured quantities, generation, review panel and typed workbook.
+  const measureStatusQuery = useQuery({
+    queryKey: ['measure-status'],
+    queryFn: () => api.measureStatus(),
+    refetchOnWindowFocus: false,
+  })
+  const measuredEnabled = Boolean(measureStatusQuery.data?.measured_boq_enabled)
+  const [measureHighlight, setMeasureHighlight] = useState<MeasureHighlight | null>(null)
   const projectsQuery = useProjects()
   const projectQuery = useProject(projectId)
   const boqQuery = useBoq(projectId)
@@ -409,6 +420,49 @@ export default function App() {
     setSelectedEntityId(null)
     setTool('select')
   }, [])
+
+  // Day 5: selecting a measurement operand highlights its drawing geometry,
+  // opening its sheet and zooming to it when needed.
+  const handleMeasureHighlight = useCallback(
+    (highlight: MeasureHighlight | null) => {
+      setMeasureHighlight(highlight)
+      if (!highlight) return
+      const targetSheet = highlight.sheet_id ?? sheetId
+      if (!targetSheet) return
+      if (targetSheet !== sheetId) {
+        setSheetId(targetSheet)
+        setSelectedEntityId(null)
+      }
+      if (highlight.occurrence_id) setSelectedEntityId(highlight.occurrence_id)
+      const box = highlightBox(highlight)
+      if (box) setFocus({ sheetId: targetSheet, box, nonce: Date.now() })
+    },
+    [sheetId],
+  )
+
+  // Opening a review issue target from the central review panel.
+  const handleReviewTarget = useCallback(
+    (row: ReviewIssueRow) => {
+      if (row.target.type === 'entity') {
+        if (row.sheet_id && row.sheet_id !== sheetId) {
+          pendingEntity.current = row.target.id
+          setSheetId(row.sheet_id)
+        } else {
+          setSelectedEntityId(row.target.id)
+        }
+        return
+      }
+      if (row.item_id) {
+        setSelectedItemId(row.item_id)
+        setFocusRequest((value) => value + 1)
+      }
+      if (row.sheet_id && row.sheet_id !== sheetId) {
+        setSheetId(row.sheet_id)
+        setSelectedEntityId(null)
+      }
+    },
+    [sheetId],
+  )
 
   // Navigating to an occurrence from the breakdown or evidence table.
   const handleOpenOccurrence = useCallback(
@@ -711,6 +765,10 @@ export default function App() {
             onOpenOccurrence={handleOpenOccurrence}
             onHighlightAxes={handleHighlightAxes}
             onOpenReconcile={reconciliationEnabled ? () => setReconcileOpen(true) : undefined}
+            measured={measuredEnabled}
+            workSections={measureStatusQuery.data?.work_sections ?? []}
+            onMeasureHighlight={handleMeasureHighlight}
+            onReviewTarget={handleReviewTarget}
           />
           <div
             className="splitter"
@@ -761,6 +819,7 @@ export default function App() {
               breakdown={selectedBreakdownData}
               highlightedEntityIds={contributingEntityIds}
               extraHighlightAxisIds={extraHighlightAxisIds}
+              measureHighlight={measureHighlight}
               reviewOpen={reviewOpen}
               onCloseReview={closeReview}
               onReviewLocate={handleReviewLocate}

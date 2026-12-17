@@ -104,6 +104,14 @@ def _mount_day4() -> None:
     api.add_router("/", day4_router)
 
 
+def _mount_day5() -> None:
+    from core.api_day5 import router as day5_router
+    from core.api_measure import router as measure_router
+
+    api.add_router("/", day5_router)
+    api.add_router("/", measure_router)
+
+
 def _annotated_sheets(queryset):
     entity_count = (
         Entity.objects.filter(sheet=OuterRef("pk")).order_by().values("sheet")
@@ -902,7 +910,15 @@ def export_workbook(request, project_id: UUID, mode: str = "draft"):
                 },
                 status=409,
             )
-    content, filename = build_workbook(project, mode=mode)
+    from core.services import measurement_service as _measurement_service
+
+    if _measurement_service.measured_boq_enabled():
+        # Day 5: the typed 10-sheet workbook (count, measured and manual paths).
+        from core.services import workbook as _workbook
+
+        content, filename = _workbook.build(project, mode=mode)
+    else:
+        content, filename = build_workbook(project, mode=mode)
     response = HttpResponse(
         content,
         content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -918,3 +934,4 @@ _mount_analysis()
 _mount_takeoff()
 _mount_review()
 _mount_day4()
+_mount_day5()
