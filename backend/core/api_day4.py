@@ -11,9 +11,11 @@ from django.shortcuts import get_object_or_404
 from ninja import Router, Schema
 from ninja.errors import HttpError
 
-from core.models import BOQItem, Entity, HostSuggestionRun, Project, Sheet, WallRun, WallSuggestionRun
+from core.models import BOQItem, Entity, HostSuggestionRun, Project, RoomPlanVersion, RoomTopologyRun, Sheet, WallRun, WallSuggestionRun
 from core.services import host_suggestions
 from core.services import measurements
+from core.services import room_proposals
+from core.services import room_topology
 from core.services import wall_geometry
 from core.services import wall_suggestions
 
@@ -106,6 +108,38 @@ class HostDetachIn(Schema):
     reason: str = ""
 
 
+class RoomSuggestIn(Schema):
+    region: list[float] | None = None
+    settings: dict | None = None
+    refresh: bool = False
+
+
+class RoomCorrectIn(Schema):
+    points: list[Any] = []
+
+
+class RoomRenameIn(Schema):
+    name: str = ""
+
+
+class RoomReviewIn(Schema):
+    status: str = "confirmed"
+    reviewed_by: str = ""
+
+
+class RoomSplitIn(Schema):
+    params: dict | None = None
+
+
+class RoomMergeIn(Schema):
+    other_room_id: str = ""
+
+
+class RoomApproveIn(Schema):
+    approved_by: str = ""
+    note: str = ""
+
+
 def _handle(fn):
     try:
         return fn()
@@ -114,6 +148,8 @@ def _handle(fn):
         measurements.MeasurementError,
         wall_suggestions.SuggestionError,
         host_suggestions.HostSuggestionError,
+        room_proposals.RoomProposalError,
+        room_topology.RoomTopologyError,
     ) as exc:
         raise HttpError(exc.status, str(exc))
 
@@ -124,6 +160,7 @@ def day4_status(request):
         "wall_measurements_enabled": measurements.wall_measurements_enabled(),
         "wall_suggestions_enabled": wall_suggestions.suggestions_enabled(),
         "host_suggestions_enabled": host_suggestions.suggestions_enabled(),
+        "room_suggestions_enabled": room_proposals.rooms_enabled(),
         "typed_boq_links_enabled": measurements.typed_links_enabled(),
         "pdfium_vector_extractor_enabled": bool(
             getattr(settings, "GRANDEE_PDFIUM_VECTOR_EXTRACTOR", False)
@@ -419,3 +456,99 @@ def undo_host_suggestions(request, run_id: UUID):
         HostSuggestionRun.objects.select_related("sheet__drawing"), id=run_id
     )
     return _handle(lambda: host_suggestions.undo_last(run))
+
+
+# ---------------------------------------------------------------------------
+# Stage 4C: editable room topology proposals, review, corrections and versions
+# ---------------------------------------------------------------------------
+@router.post("/sheets/{sheet_id}/room-proposals")
+def suggest_rooms(request, sheet_id: UUID, payload: RoomSuggestIn):
+    sheet = get_object_or_404(Sheet.objects.select_related("drawing__project"), id=sheet_id)
+    return _handle(
+        lambda: room_proposals.suggest_rooms(
+            sheet,
+            region=payload.region,
+            settings=payload.settings,
+            refresh=payload.refresh,
+        )[1]
+    )
+
+
+@router.get("/room-proposals/{run_id}")
+def get_room_proposals(request, run_id: UUID):
+    run = get_object_or_404(
+        RoomTopologyRun.objects.select_related("sheet__drawing"), id=run_id
+    )
+    return _handle(lambda: room_proposals.run_payload(run))
+
+
+@router.post("/room-proposals/{run_id}/rooms/{room_id}/correct")
+def correct_room_boundary(request, run_id: UUID, room_id: str, payload: RoomCorrectIn):
+    run = get_object_or_404(
+        RoomTopologyRun.objects.select_related("sheet__drawing"), id=run_id
+    )
+    return _handle(lambda: room_proposals.correct_room(run, room_id, payload.points))
+
+
+@router.post("/room-proposals/{run_id}/rooms/{room_id}/rename")
+def rename_room(request, run_id: UUID, room_id: str, payload: RoomRenameIn):
+    run = get_object_or_404(
+        RoomTopologyRun.objects.select_related("sheet__drawing"), id=run_id
+    )
+    return _handle(lambda: room_proposals.rename_room(run, room_id, payload.name))
+
+
+@router.post("/room-proposals/{run_id}/rooms/{room_id}/review")
+def review_room(request, run_id: UUID, room_id: str, payload: RoomReviewIn):
+    run = get_object_or_404(
+        RoomTopologyRun.objects.select_related("sheet__drawing"), id=run_id
+    )
+    return _handle(
+        lambda: room_proposals.review_room(
+            run, room_id, payload.status, reviewed_by=payload.reviewed_by
+        )
+    )
+
+
+@router.post("/room-proposals/{run_id}/rooms/{room_id}/split")
+def split_room(request, run_id: UUID, room_id: str, payload: RoomSplitIn | None = None):
+    run = get_object_or_404(
+        RoomTopologyRun.objects.select_related("sheet__drawing"), id=run_id
+    )
+    data = payload or RoomSplitIn()
+    return _handle(lambda: room_proposals.split_room(run, room_id, data.params))
+
+
+@router.post("/room-proposals/{run_id}/rooms/{room_id}/merge")
+def merge_room(request, run_id: UUID, room_id: str, payload: RoomMergeIn):
+    run = get_object_or_404(
+        RoomTopologyRun.objects.select_related("sheet__drawing"), id=run_id
+    )
+    return _handle(lambda: room_proposals.merge_rooms(run, room_id, payload.other_room_id))
+
+
+@router.post("/room-proposals/{run_id}/undo")
+def undo_room_edit(request, run_id: UUID):
+    run = get_object_or_404(
+        RoomTopologyRun.objects.select_related("sheet__drawing"), id=run_id
+    )
+    return _handle(lambda: room_proposals.undo_last(run))
+
+
+@router.post("/room-proposals/{run_id}/approve")
+def approve_room_version(request, run_id: UUID, payload: RoomApproveIn | None = None):
+    run = get_object_or_404(
+        RoomTopologyRun.objects.select_related("sheet__drawing"), id=run_id
+    )
+    data = payload or RoomApproveIn()
+    return _handle(
+        lambda: room_proposals.approve_version(
+            run, approved_by=data.approved_by, note=data.note
+        )
+    )
+
+
+@router.get("/room-plan-versions/{version_id}")
+def get_room_version(request, version_id: UUID):
+    version = get_object_or_404(RoomPlanVersion.objects.select_related("sheet"), id=version_id)
+    return _handle(lambda: room_proposals.version_payload_for(version))

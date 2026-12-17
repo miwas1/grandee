@@ -789,3 +789,71 @@ class OpeningHostDecision(TimeStampedModel):
             models.Index(fields=["sheet", "opening_occurrence_id", "action"]),
             models.Index(fields=["opening_occurrence_id", "candidate_key"]),
         ]
+
+
+class RoomTopologyRun(TimeStampedModel):
+    """Cached editable room proposals derived from confirmed wall centrelines.
+
+    Rooms are a topology preview only; physical floor areas need verified
+    internal boundaries and measurement inputs later. Manual corrections,
+    review decisions and undo history live on the run; approved snapshots are
+    preserved separately in :class:`RoomPlanVersion` when walls move.
+    """
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    sheet = models.ForeignKey(Sheet, on_delete=models.CASCADE, related_name="room_topology_runs")
+    drawing_sha256 = models.CharField(max_length=64, blank=True, default="")
+    page_number = models.PositiveIntegerField(default=1)
+    sheet_revision = models.CharField(max_length=50, blank=True, default="")
+    floor = models.CharField(max_length=100, blank=True, default="")
+    region = models.JSONField(default=list, blank=True)
+    region_key = models.CharField(max_length=80, blank=True, default="")
+    settings = models.JSONField(default=dict, blank=True)
+    settings_key = models.CharField(max_length=40, blank=True, default="")
+    detector_version = models.CharField(max_length=40, blank=True, default="")
+    wall_geometry_fingerprint = models.CharField(max_length=64, blank=True, default="")
+    result = models.JSONField(default=dict, blank=True)
+    history = models.JSONField(default=list, blank=True)
+
+    class Meta:
+        ordering = ["created_at", "id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=[
+                    "sheet",
+                    "drawing_sha256",
+                    "page_number",
+                    "sheet_revision",
+                    "floor",
+                    "region_key",
+                    "settings_key",
+                ],
+                name="unique_room_topology_cache",
+            )
+        ]
+        indexes = [models.Index(fields=["sheet", "detector_version"])]
+
+
+class RoomPlanVersion(TimeStampedModel):
+    """An approved room-plan snapshot preserved across wall changes."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    sheet = models.ForeignKey(Sheet, on_delete=models.CASCADE, related_name="room_plan_versions")
+    drawing_sha256 = models.CharField(max_length=64, blank=True, default="")
+    page_number = models.PositiveIntegerField(default=1)
+    sheet_revision = models.CharField(max_length=50, blank=True, default="")
+    floor = models.CharField(max_length=100, blank=True, default="")
+    version_number = models.PositiveIntegerField(default=1)
+    wall_geometry_fingerprint = models.CharField(max_length=64, blank=True, default="")
+    rooms = models.JSONField(default=list, blank=True)
+    approved_by = models.CharField(max_length=120, blank=True, default="")
+    note = models.CharField(max_length=300, blank=True, default="")
+
+    class Meta:
+        ordering = ["-version_number", "-created_at"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["sheet", "version_number"],
+                name="unique_room_plan_version_per_sheet",
+            )
+        ]

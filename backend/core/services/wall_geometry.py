@@ -80,6 +80,8 @@ def polygonize_room_topology(segments, *, closures=()):
             {
                 "geometry": "polygon",
                 "coordinates": _coords(polygon),
+                "holes": [_coords(ring) for ring in polygon.interiors],
+                "has_holes": bool(polygon.interiors),
                 "area": round(float(polygon.area), 6),
                 "source": "wall_topology",
                 "temporary_closures_are_not_billable": True,
