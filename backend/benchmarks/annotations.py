@@ -201,6 +201,7 @@ def normalise_document(document: dict) -> dict:
         "drawing_id": str(document.get("drawing_id") or ""),
         "filename": str(document.get("filename") or ""),
         "sha256": str(document.get("sha256") or ""),
+        "file_revision": str(document.get("file_revision") or ""),
         "project": str(document.get("project") or ""),
         "format": str(document.get("format") or "").strip().lower(),
         "pages": pages,
@@ -228,11 +229,41 @@ def validate_annotation_payload(payload: dict) -> dict:
     documents = [normalise_document(document) for document in documents_in]
     if not documents:
         raise AnnotationError("The annotation document contains no documents.")
+    identity_map = payload.get("identity_map") or []
+    if not isinstance(identity_map, list):
+        raise AnnotationError("'identity_map' must be a list of mapping entries.")
+    clean_map = []
+    for entry in identity_map:
+        if not isinstance(entry, dict):
+            raise AnnotationError("Each identity_map entry must be a JSON object.")
+        clean = {
+            key: entry[key]
+            for key in (
+                "drawing_id",
+                "sha256",
+                "file_revision",
+                "page_number",
+                "region",
+                "canonical",
+            )
+            if entry.get(key) not in (None, "")
+        }
+        if not any(key in clean for key in ("drawing_id", "sha256", "canonical")):
+            raise AnnotationError(
+                "Each identity_map entry needs a drawing_id, sha256 or canonical value."
+            )
+        if "page_number" in clean:
+            try:
+                clean["page_number"] = int(clean["page_number"])
+            except (TypeError, ValueError) as exc:
+                raise AnnotationError("identity_map page_number must be numeric.") from exc
+        clean_map.append(clean)
     return {
         "schema_version": SCHEMA_VERSION,
         "kind": KIND,
         "annotation_set": dict(payload.get("annotation_set") or {}),
         "drawing": dict(payload.get("drawing") or {}),
+        "identity_map": clean_map,
         "documents": documents,
     }
 

@@ -201,3 +201,34 @@ class EngineValidationTests(SimpleTestCase):
         weights = saliency_weights(door)
         self.assertLess(weights[38, 20], 1.0)
         self.assertEqual(weights[14, 26], 1.0)
+
+
+class SeedExclusionTests(SimpleTestCase):
+    def test_seed_is_excluded_from_both_truth_and_predictions(self):
+        from types import SimpleNamespace
+
+        from similarity.evaluation import exclude_seed_from_page
+
+        seed = {"document": "a.pdf", "page": 1, "bbox": [0.10, 0.10, 0.20, 0.20]}
+        truth = [
+            {"bbox": [0.10, 0.10, 0.20, 0.20], "note": "seed"},
+            {"bbox": [0.50, 0.50, 0.60, 0.60], "note": "other"},
+        ]
+        matches = [
+            SimpleNamespace(bbox=[0.10, 0.10, 0.20, 0.20]),
+            SimpleNamespace(bbox=[0.50, 0.50, 0.60, 0.60]),
+        ]
+        kept_truth, kept_matches, truth_removed, matches_removed = exclude_seed_from_page(
+            truth, matches, [seed], "a.pdf", 1
+        )
+        self.assertEqual(truth_removed, 1)
+        self.assertEqual(matches_removed, 1)
+        self.assertEqual([t["note"] for t in kept_truth], ["other"])
+        self.assertEqual(len(kept_matches), 1)
+        # A different page is untouched.
+        kept_truth2, kept_matches2, t2, m2 = exclude_seed_from_page(
+            truth, matches, [seed], "a.pdf", 2
+        )
+        self.assertEqual((t2, m2), (0, 0))
+        self.assertEqual(len(kept_truth2), 2)
+        self.assertEqual(len(kept_matches2), 2)

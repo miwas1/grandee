@@ -297,7 +297,9 @@ class GeometricWindowDetector(BaseDetector):
                     continue
                 if abs(a["spread"] - b["spread"]) > 0.20 * max(a["spread"], b["spread"]):
                     continue
-                if abs(len(a["lines"]) - len(b["lines"])) > 1:
+                # Only glazing panels with the same frame structure join;
+                # two-line wall runs must never be merged into a window.
+                if len(a["lines"]) != len(b["lines"]):
                     continue
                 # Project b's span onto a's axis.
                 corners_b = [
@@ -306,12 +308,12 @@ class GeometricWindowDetector(BaseDetector):
                 b_along = [x * ux + y * uy for x, y in corners_b]
                 b_low, b_high = min(b_along), max(b_along)
                 gap = max(a["start"], b_low) - min(a["end"], b_high)
-                if gap > max(1.5, 0.08 * max(a["width"], b["width"])):
+                if gap > max(0.75, 0.02 * max(a["width"], b["width"])):
                     continue
                 # Ensure the merged span is not implausibly long (two separate
                 # windows far apart on the same wall must stay separate).
                 merged_width = max(a["end"], b_high) - min(a["start"], b_low)
-                if merged_width > max(a["width"], b["width"]) * 1.8:
+                if merged_width > max(a["width"], b["width"]) * 1.5:
                     continue
                 union(i, j)
         clusters: dict[int, list[dict]] = {}
@@ -450,13 +452,12 @@ class GeometricWindowDetector(BaseDetector):
         if raw_score < min_score:
             return None
 
+        # Bound the candidate by local frame evidence only: the glazing lines,
+        # end caps and mullions. Wall continuation lines are context evidence,
+        # never part of the window's own bounding box.
         bbox_points = [(point_a[0], point_a[1]), (point_b[0], point_b[1])]
         for line in assembly["lines"] + caps + mullions:
             bbox_points.extend([(line.x0, line.y0), (line.x1, line.y1)])
-        for wall_line in wall["wall_lines"]:
-            segment = wall_line.get("segment") if isinstance(wall_line, dict) else None
-            if segment and len(segment) == 2:
-                bbox_points.extend([(segment[0][0], segment[0][1]), (segment[1][0], segment[1][1])])
         bbox_pdf = bbox_from_points(bbox_points)
         bbox_norm = frame.normalise_box(bbox_pdf)
         opening_norm = [
@@ -496,6 +497,7 @@ class GeometricWindowDetector(BaseDetector):
             "coverage": round(assembly["coverage"], 4),
             "size_fraction_of_region": round(size_fraction, 4),
             "window_tag_associated": has_window_tag,
+            "bbox_bounded_by": "local_frame_evidence",
             "score_components": {
                 "parallel": round(parallel_support, 4),
                 "wall_gap": round(wall_support, 4),

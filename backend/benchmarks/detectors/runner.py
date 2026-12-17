@@ -666,7 +666,7 @@ def evaluate_detector_suite(
             output_g = ensemble.merge(
                 source_outputs,
                 region=contexts_by_id.get(region_id),
-                options={},
+                options=options,
             )
             merged_dicts = [candidate.to_dict() for candidate in output_g.candidates]
             context = contexts_by_id.get(region_id)

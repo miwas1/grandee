@@ -205,7 +205,18 @@ class PlanRegion:
         }
 
 
-def _is_border(seg: Segment, width: float, height: float) -> bool:
+def _is_border(seg: Segment, frame) -> bool:
+    """True when a segment lies on the sheet border of ``frame``.
+
+    ``frame`` is a :class:`PageFrame`, so a non-zero CropBox origin is
+    respected: the sheet edges are frame.x/frame.y to frame.x+width/y+height,
+    not zero-based.
+    """
+    width, height = frame.width, frame.height
+    ox, oy = frame.x, frame.y
+    mid_x, mid_y = (seg.x0 + seg.x1) / 2.0, (seg.y0 + seg.y1) / 2.0
+    if not (ox <= mid_x <= ox + width and oy <= mid_y <= oy + height):
+        return False
     margin_x, margin_y = 0.04 * width, 0.04 * height
     horizontal = angle_difference(seg.angle, 0) < 2
     vertical = angle_difference(seg.angle, 90) < 2
@@ -214,10 +225,10 @@ def _is_border(seg: Segment, width: float, height: float) -> bool:
     if vertical and seg.length >= 0.8 * height:
         return True
     near = lambda a, b, lim: abs(a - b) <= lim  # noqa: E731
-    for edge_x in (0.0, width):
+    for edge_x in (ox, ox + width):
         if near(seg.x0, edge_x, margin_x) and near(seg.x1, edge_x, margin_x) and vertical:
             return True
-    for edge_y in (0.0, height):
+    for edge_y in (oy, oy + height):
         if near(seg.y0, edge_y, margin_y) and near(seg.y1, edge_y, margin_y) and horizontal:
             return True
     return False
@@ -238,12 +249,11 @@ def _on_axis(seg: Segment, axes_pt: list[tuple[float, float, float, float]], tol
 
 def usable_segments(geometry: PageGeometry, existing_axes_pt=()) -> list[Segment]:
     """Solid line work that can describe a building."""
-    width, height = geometry.frame.width, geometry.frame.height
     out = []
     for seg in geometry.segments:
         if seg.length < 3.0 or seg.dash:
             continue
-        if _is_border(seg, width, height):
+        if _is_border(seg, geometry.frame):
             continue
         if existing_axes_pt and _on_axis(seg, list(existing_axes_pt)):
             continue

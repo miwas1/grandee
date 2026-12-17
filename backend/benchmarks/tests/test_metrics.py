@@ -351,3 +351,114 @@ class AnnotationUtilityTests(SimpleTestCase):
         markdown = metrics.format_markdown_report(report, "Test run")
         self.assertIn("# Test run", markdown)
         self.assertIn("By entity category", markdown)
+
+
+class IdentityReconciliationTests(SimpleTestCase):
+    """F-05: DB UUID exports and CLI SHA-256 predictions share explicit identity."""
+
+    def _db_reference(self, *, uuid="11111111-1111-1111-1111-111111111111", sha="a" * 64):
+        return {
+            "schema_version": 1,
+            "kind": "grandee_reference_annotations",
+            "identity_map": [
+                {
+                    "drawing_id": uuid,
+                    "sha256": sha,
+                    "file_revision": sha,
+                    "page_number": 1,
+                    "region": "",
+                }
+            ],
+            "documents": [
+                {
+                    "drawing_id": uuid,
+                    "filename": "plan.pdf",
+                    "sha256": sha,
+                    "file_revision": sha,
+                    "project": "P",
+                    "format": "vector",
+                    "pages": [
+                        {
+                            "page_number": 1,
+                            "annotation_status": "fully_annotated",
+                            "objects": [bbox_object("r1", "door", [0.1, 0.1, 0.2, 0.2])],
+                            "regions": [],
+                        }
+                    ],
+                }
+            ],
+        }
+
+    def _cli_prediction(self, *, sha="a" * 64, page=1, drawing_id=None):
+        return {
+            "schema_version": 1,
+            "kind": "grandee_predictions",
+            "documents": [
+                {
+                    "drawing_id": drawing_id or sha,
+                    "filename": "plan.pdf",
+                    "sha256": sha,
+                    "project": "P",
+                    "format": "vector",
+                    "pages": [
+                        {
+                            "page_number": page,
+                            "objects": [bbox_object("p1", "door", [0.1, 0.1, 0.2, 0.2])],
+                            "regions": [],
+                        }
+                    ],
+                }
+            ],
+        }
+
+    def test_same_perfect_prediction_via_db_uuid_and_cli_sha256(self):
+        reference = self._db_reference()
+        cli = self._cli_prediction()
+        report = metrics.evaluate_documents(reference, cli)
+        overall = report["overall"]
+        self.assertEqual(overall["true_positives"], 1)
+        self.assertEqual(overall["false_positives"], 0)
+        self.assertEqual(overall["false_negatives"], 0)
+        # The same document evaluated through the export route also scores 1.
+        db_route = metrics.evaluate_documents(reference, reference)
+        self.assertEqual(db_route["overall"]["true_positives"], 1)
+        self.assertEqual(db_route["overall"]["false_positives"], 0)
+        self.assertEqual(db_route["overall"]["false_negatives"], 0)
+
+    def test_explicit_identity_map_links_uuid_only_to_sha_only(self):
+        reference = self._db_reference()
+        reference["documents"][0]["sha256"] = ""
+        reference["documents"][0]["file_revision"] = ""
+        reference["identity_map"] = [
+            {"drawing_id": "11111111-1111-1111-1111-111111111111", "sha256": "b" * 64, "file_revision": "rev-1"}
+        ]
+        prediction = self._cli_prediction(sha="b" * 64)
+        prediction["documents"][0]["file_revision"] = "rev-1"
+        report = metrics.evaluate_documents(reference, prediction)
+        self.assertEqual(report["overall"]["true_positives"], 1)
+
+    def test_different_page_is_a_negative_control(self):
+        reference = self._db_reference()
+        report = metrics.evaluate_documents(reference, self._cli_prediction(page=2))
+        overall = report["overall"]
+        self.assertEqual(overall["true_positives"], 0)
+        self.assertEqual(overall["false_positives"], 1)
+        self.assertEqual(overall["false_negatives"], 1)
+
+    def test_different_file_revision_and_region_do_not_cross_match(self):
+        reference = self._db_reference()
+        other_revision = self._cli_prediction()
+        other_revision["documents"][0]["file_revision"] = "rev-2"
+        report = metrics.evaluate_documents(reference, other_revision)
+        self.assertEqual(report["overall"]["true_positives"], 0)
+        other_region = self._cli_prediction()
+        other_region["documents"][0]["pages"][0]["objects"][0]["region"] = "sheet-region-2"
+        report = metrics.evaluate_documents(reference, other_region)
+        self.assertEqual(report["overall"]["true_positives"], 0)
+
+    def test_unknown_identity_fails_visibly(self):
+        reference = self._db_reference()
+        unknown = self._cli_prediction(sha="c" * 64)
+        with self.assertRaises(metrics.IdentityError) as ctx:
+            metrics.evaluate_documents(reference, unknown)
+        self.assertIn("Unknown prediction drawing identity", str(ctx.exception))

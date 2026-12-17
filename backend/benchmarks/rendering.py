@@ -30,23 +30,37 @@ def render_page_bgr(
 
     ``upright=True`` applies the PDF's intrinsic /Rotate for human reading;
     ``upright=False`` renders the unrotated page that stored coordinates use.
+    Every pdfium call is serialised through the process-wide lock.
     """
-    document = _pdfium_document(pdf)
-    try:
-        page = document[page_number - 1]
-        if upright:
-            page.set_rotation(page.get_rotation())
-        else:
-            page.set_rotation(0)
-        bitmap = page.render(scale=float(dpi) / 72.0, grayscale=False, rotation=0)
-        array = np.array(bitmap.to_numpy())
-    finally:
-        document.close()
+    from grids.detection.pdfium_guard import PDFIUM_LOCK
+
+    with PDFIUM_LOCK:
+        document = _pdfium_document(pdf)
+        mode = ""
+        try:
+            page = document[page_number - 1]
+            if upright:
+                page.set_rotation(page.get_rotation())
+            else:
+                page.set_rotation(0)
+            bitmap = page.render(scale=float(dpi) / 72.0, grayscale=False, rotation=0)
+            mode = str(getattr(bitmap, "mode", "") or "").upper()
+            array = np.array(bitmap.to_numpy())
+            try:
+                bitmap.close()
+            except Exception:
+                pass
+        finally:
+            document.close()
     if array.ndim == 2:
         array = np.stack([array, array, array], axis=-1)
     if array.shape[-1] == 4:
         array = array[..., :3]
-    return cv2.cvtColor(array, cv2.COLOR_RGB2BGR)
+    # pypdfium2 returns BGRA/BGR bitmaps on this build; only convert when the
+    # bitmap actually reports RGB/RGBA so red and blue never swap.
+    if mode.startswith("RGB"):
+        array = cv2.cvtColor(array, cv2.COLOR_RGB2BGR)
+    return np.ascontiguousarray(array)
 
 
 def render_page_grey(
@@ -204,12 +218,15 @@ def contact_sheet_for_pdf(
     """Render every (or selected) page as a thumbnail contact sheet."""
     import pypdfium2 as pdfium
 
-    document = pdfium.PdfDocument(pdf)
-    try:
-        count = len(document)
-        numbers = page_numbers or list(range(1, count + 1))
-    finally:
-        document.close()
+    from grids.detection.pdfium_guard import PDFIUM_LOCK
+
+    with PDFIUM_LOCK:
+        document = pdfium.PdfDocument(pdf)
+        try:
+            count = len(document)
+            numbers = page_numbers or list(range(1, count + 1))
+        finally:
+            document.close()
     tiles = []
     for number in numbers:
         try:

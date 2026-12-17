@@ -173,14 +173,17 @@ def render_grey(pdf: str | Path | bytes, page_number: int, dpi: float) -> np.nda
     """Render the unrotated page in greyscale (no network, no external services)."""
     import pypdfium2 as pdfium
 
-    document = pdfium.PdfDocument(pdf)
-    try:
-        page = document[page_number - 1]
-        page.set_rotation(0)
-        bitmap = page.render(scale=float(dpi) / 72.0, grayscale=True, rotation=0)
-        array = np.array(bitmap.to_numpy())
-    finally:
-        document.close()
+    from grids.detection.pdfium_guard import PDFIUM_LOCK
+
+    with PDFIUM_LOCK:
+        document = pdfium.PdfDocument(pdf)
+        try:
+            page = document[page_number - 1]
+            page.set_rotation(0)
+            bitmap = page.render(scale=float(dpi) / 72.0, grayscale=True, rotation=0)
+            array = np.array(bitmap.to_numpy())
+        finally:
+            document.close()
     if array.ndim == 3:
         if array.shape[-1] == 4:
             array = array[..., :3]
@@ -192,13 +195,16 @@ def page_size_pt(pdf: str | Path | bytes, page_number: int) -> tuple[float, floa
     """Unrotated page size in points."""
     import pypdfium2 as pdfium
 
-    document = pdfium.PdfDocument(pdf)
-    try:
-        page = document[page_number - 1]
-        width, height = page.get_size()
-        rotation = page.get_rotation() % 180
-    finally:
-        document.close()
+    from grids.detection.pdfium_guard import PDFIUM_LOCK
+
+    with PDFIUM_LOCK:
+        document = pdfium.PdfDocument(pdf)
+        try:
+            page = document[page_number - 1]
+            width, height = page.get_size()
+            rotation = page.get_rotation() % 180
+        finally:
+            document.close()
     # pdfium reports the rotated size; stored coordinates use the unrotated page.
     if rotation == 90:
         width, height = height, width

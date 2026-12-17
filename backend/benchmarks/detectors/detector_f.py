@@ -67,48 +67,110 @@ class ClaudeConfig:
     cache_dir: str = ""
     escalate_confidence: float = 0.55
     pricing: dict = field(default_factory=lambda: dict(DEFAULT_PRICING))
+    # Server-enforced project consent. Detector F sets this only after checking
+    # Project.ai_enabled; direct low-level clients default to allowed for tests.
+    consent_granted: bool = True
+
+
+SAFE_CLIENT_OPTIONS = frozenset(
+    {
+        "experiment",
+        "min_confidence",
+        "max_source_candidates",
+        "max_visual_tiles",
+        "crop_dpi",
+        "visual_dpi",
+        "visual_overlap",
+        "local_source_detectors",
+        "local_options",
+        "source_candidates",
+        "escalate_confidence",
+    }
+)
 
 
 def claude_config(options: dict | None = None) -> ClaudeConfig:
+    """Build the Claude client config from server-owned settings only.
+
+    Client request options may tune safe, non-security behaviour (experiment,
+    thresholds, tile count). Endpoint, API key, models, pricing, cache path,
+    call/cost budget, workers, token cap and timeout come from Django settings
+    or the environment. Unknown pricing stays unknown: ``_price`` fails closed.
+    """
     from django.conf import settings
 
     opts = options or {}
     pricing = dict(DEFAULT_PRICING)
-    raw_pricing = os.environ.get("GRANDEE_CLAUDE_PRICING_JSON", "")
+    raw_pricing = getattr(settings, "GRANDEE_CLAUDE_PRICING_JSON", "") or os.environ.get(
+        "GRANDEE_CLAUDE_PRICING_JSON", ""
+    )
     if raw_pricing:
         try:
-            pricing.update(json.loads(raw_pricing))
+            configured = json.loads(raw_pricing)
+            if isinstance(configured, dict):
+                pricing.update(configured)
         except json.JSONDecodeError:
             pass
-    if isinstance(opts.get("pricing"), dict):
-        pricing.update(opts["pricing"])
-    cache_dir = opts.get("cache_dir") or getattr(settings, "GRANDEE_CLAUDE_CACHE_DIR", "")
+    cache_dir = getattr(settings, "GRANDEE_CLAUDE_CACHE_DIR", "")
     if not cache_dir:
         cache_dir = str(Path(settings.BASE_DIR).resolve().parent / "private" / "benchmarks" / "claude_cache")
+    try:
+        escalate = float(opts.get("escalate_confidence", getattr(settings, "GRANDEE_CLAUDE_ESCALATE_CONFIDENCE", 0.55)))
+    except (TypeError, ValueError):
+        escalate = 0.55
+    escalate = min(0.99, max(0.0, escalate))
     return ClaudeConfig(
         api_key=str(
-            opts.get("api_key")
-            or getattr(settings, "GRANDEE_ANTHROPIC_API_KEY", "")
+            getattr(settings, "GRANDEE_ANTHROPIC_API_KEY", "")
             or os.environ.get("GRANDEE_ANTHROPIC_API_KEY")
             or os.environ.get("ANTHROPIC_API_KEY")
             or ""
         ),
-        base_url=str(opts.get("base_url") or "https://api.anthropic.com/v1/messages"),
-        fast_model=str(opts.get("fast_model") or getattr(settings, "GRANDEE_CLAUDE_FAST_MODEL", "claude-haiku-5-5")),
-        reasoning_model=str(
-            opts.get("reasoning_model")
-            or getattr(settings, "GRANDEE_CLAUDE_REASONING_MODEL", "claude-opus-5-5")
+        base_url=str(
+            getattr(settings, "GRANDEE_CLAUDE_BASE_URL", "")
+            or "https://api.anthropic.com/v1/messages"
         ),
-        max_workers=int(opts.get("max_workers", 2)),
-        max_calls=int(opts.get("max_calls", 12)),
-        max_cost_usd=float(opts.get("max_cost_usd", 0.25)),
-        max_tokens=int(opts.get("max_tokens", 600)),
-        timeout_s=float(opts.get("timeout_s", 45.0)),
+        fast_model=str(getattr(settings, "GRANDEE_CLAUDE_FAST_MODEL", "claude-haiku-5-5")),
+        reasoning_model=str(getattr(settings, "GRANDEE_CLAUDE_REASONING_MODEL", "claude-opus-5-5")),
+        max_workers=max(1, int(getattr(settings, "GRANDEE_CLAUDE_MAX_WORKERS", 2))),
+        max_calls=max(0, int(getattr(settings, "GRANDEE_CLAUDE_MAX_CALLS", 12))),
+        max_cost_usd=max(0.0, float(getattr(settings, "GRANDEE_CLAUDE_MAX_COST_USD", 0.25))),
+        max_tokens=max(1, int(getattr(settings, "GRANDEE_CLAUDE_MAX_TOKENS", 600))),
+        timeout_s=max(0.1, float(getattr(settings, "GRANDEE_CLAUDE_TIMEOUT_S", 45.0))),
         cache_dir=str(cache_dir),
-        escalate_confidence=float(opts.get("escalate_confidence", 0.55)),
+        escalate_confidence=escalate,
         pricing=pricing,
+        consent_granted=False,
     )
 
+
+def project_consent(region, options: dict | None = None) -> tuple[bool, str]:
+    """Every invocation must belong to a project that explicitly enabled AI."""
+    metadata = dict(getattr(region, "metadata", None) or {})
+    project_id = metadata.get("project_id")
+    try:
+        from core.models import Project
+
+        if not project_id:
+            drawing_id = str(getattr(region, "drawing_id", "") or "")
+            if drawing_id:
+                project_id = (
+                    Project.objects.filter(drawings__id=drawing_id)
+                    .values_list("id", flat=True)
+                    .first()
+                )
+        if not project_id:
+            return False, "No project is associated with this detection context."
+        enabled = (
+            Project.objects.filter(id=project_id)
+            .values_list("ai_enabled", flat=True)
+            .first()
+        )
+        if not enabled:
+            return False, "AI detection needs explicit project consent (Project.ai_enabled is off)."
+        return True, ""
+    except Exception as exc:  # fail closed if consent cannot be verified
+        return False, f"Project consent could not be verified ({type(exc).__name__})."
 
 def _default_transport(url: str, headers: dict, payload: dict, timeout: float):
     data = json.dumps(payload).encode("utf-8")
@@ -176,24 +238,54 @@ class ClaudeClient:
         if config.cache_dir:
             Path(config.cache_dir).mkdir(parents=True, exist_ok=True)
 
-    def _price(self, model: str) -> dict:
-        return self.config.pricing.get(model, {"input": 0.0, "output": 0.0})
+    def _price(self, model: str) -> dict | None:
+        price = self.config.pricing.get(model)
+        if not isinstance(price, dict):
+            return None
+        try:
+            input_price = float(price.get("input"))
+            output_price = float(price.get("output"))
+        except (TypeError, ValueError):
+            return None
+        if not (math.isfinite(input_price) and math.isfinite(output_price)):
+            return None
+        if input_price < 0 or output_price < 0:
+            return None
+        return {"input": input_price, "output": output_price}
 
     def _cache_path(self, key: str) -> Path | None:
         if not self.config.cache_dir:
             return None
         return Path(self.config.cache_dir) / f"{key}.json"
 
-    def _estimate_cost(self, model: str, prompt: str, image_bytes: bytes) -> float:
+    def _estimate_cost(self, model: str, prompt: str, image_bytes: bytes) -> float | None:
         price = self._price(model)
-        # Rough preflight estimate only: text ~4 chars/token, image ~1 token per
-        # 750 pixels (plus fixed overhead). Actual usage from the API is billed.
+        if price is None:
+            return None
+        # Preflight estimate only: text ~4 chars/token; image tokens scale with
+        # pixel area (~1 token per 750 px) parsed from the PNG header when
+        # available. Actual usage from the API is billed.
         prompt_tokens = len(prompt) / 4.0
-        image_tokens = 85.0 + (len(image_bytes) / 1800.0)
+        pixels = 0
+        if len(image_bytes) >= 24 and image_bytes[:8] == b"\x89PNG\r\n\x1a\n":
+            try:
+                width = int.from_bytes(image_bytes[16:20], "big")
+                height = int.from_bytes(image_bytes[20:24], "big")
+                pixels = max(0, width * height)
+            except Exception:
+                pixels = 0
+        image_tokens = 85.0 + (pixels / 750.0 if pixels else len(image_bytes) / 1800.0)
         input_est = prompt_tokens + image_tokens
         return (input_est * price["input"] + self.config.max_tokens * price["output"]) / 1_000_000.0
 
     def call(self, model: str, prompt: str, image_png: bytes, max_tokens: int | None = None):
+        if not self.config.consent_granted:
+            return {"ok": False, "error": "project_consent_required", "model": model}
+        price = self._price(model)
+        if price is None:
+            with self.lock:
+                self.stopped_reason = self.stopped_reason or "unknown_pricing"
+            return {"ok": False, "error": "unknown_pricing", "model": model}
         max_tokens = max_tokens or self.config.max_tokens
         digest = hashlib.sha256()
         digest.update(model.encode())
@@ -217,6 +309,10 @@ class ClaudeClient:
             except (OSError, json.JSONDecodeError):
                 pass
         estimate = self._estimate_cost(model, prompt, image_png)
+        if estimate is None:
+            with self.lock:
+                self.stopped_reason = self.stopped_reason or "unknown_pricing"
+            return {"ok": False, "error": "unknown_pricing", "model": model}
         with self.lock:
             if self.calls >= self.config.max_calls:
                 self.stopped_reason = self.stopped_reason or "max_calls"
@@ -251,9 +347,34 @@ class ClaudeClient:
             "anthropic-version": "2023-06-01",
         }
         started = time.perf_counter()
-        status, body = self.transport(
-            self.config.base_url, headers, payload, self.config.timeout_s
-        )
+        try:
+            status, body = self.transport(
+                self.config.base_url, headers, payload, self.config.timeout_s
+            )
+        except (TimeoutError, OSError) as exc:
+            duration = time.perf_counter() - started
+            with self.lock:
+                self.errors += 1
+                self.stopped_reason = self.stopped_reason or "timeout"
+            return {
+                "ok": False,
+                "error": f"timeout: {type(exc).__name__}",
+                "status": 0,
+                "model": model,
+                "duration_s": round(duration, 3),
+            }
+        except Exception as exc:
+            duration = time.perf_counter() - started
+            with self.lock:
+                self.errors += 1
+                self.stopped_reason = self.stopped_reason or "request_error"
+            return {
+                "ok": False,
+                "error": f"{type(exc).__name__}: {exc}",
+                "status": 0,
+                "model": model,
+                "duration_s": round(duration, 3),
+            }
         duration = time.perf_counter() - started
         if status != 200 or not isinstance(body, dict) or "content" not in body:
             with self.lock:
@@ -274,7 +395,7 @@ class ClaudeClient:
         usage = body.get("usage", {}) or {}
         input_tokens = int(usage.get("input_tokens", 0) or 0)
         output_tokens = int(usage.get("output_tokens", 0) or 0)
-        price = self._price(model)
+        price = self._price(model) or {"input": 0.0, "output": 0.0}
         cost = (input_tokens * price["input"] + output_tokens * price["output"]) / 1_000_000.0
         with self.lock:
             self.input_tokens += input_tokens
@@ -370,7 +491,26 @@ class ClaudeAssistedDetector(BaseDetector):
                     "stopped_reason": "unavailable",
                 },
             )
-        client = opts.get("client") or ClaudeClient(claude_config(opts), opts.get("transport"))
+        consented, consent_reason = project_consent(region, opts)
+        if not consented:
+            return DetectorOutput(
+                detector_key=self.key,
+                algorithm_version=self.version,
+                candidates=[],
+                diagnostics={"experiment": experiment, "unavailable_reason": consent_reason},
+                metadata={
+                    "available": False,
+                    "unavailable_reason": consent_reason,
+                    "ai_calls": 0,
+                    "cache_hits": 0,
+                    "ai_cost_usd": 0.0,
+                    "escalated": 0,
+                    "stopped_reason": "project_consent_required",
+                },
+            )
+        config = claude_config(opts)
+        config.consent_granted = True
+        client = opts.get("client") or ClaudeClient(config, opts.get("transport"))
         min_confidence = float(opts.get("min_confidence", 0.5))
         max_source = int(opts.get("max_source_candidates", 8))
         max_tiles = int(opts.get("max_visual_tiles", 4))

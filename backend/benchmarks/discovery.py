@@ -713,7 +713,7 @@ def _drawing_types(
     if "roof plan" in lower:
         types.append("roof_plan")
     if not types:
-        if page_count_doc > 5 and mode == "raster":
+        if is_scan_document and mode == "raster":
             if "introduction" in lower or "contents" in lower or "designs" in lower:
                 types.append("document_text")
             elif "working drawings" in lower:
@@ -1013,6 +1013,58 @@ def _scan_visual_features(pdf_bytes: bytes, page_number: int) -> dict:
     }
 
 
+def _scan_page_evidence(
+    pdf_bytes: bytes,
+    page_number: int,
+    vector,
+    mode: str,
+    path_stats: dict,
+) -> dict:
+    """Per-page scan evidence; never depends on how many pages the book has."""
+    visual_features = None
+    blue = 0.0
+    ink = 0.0
+    ratio = 0.0
+    vector_segments = len(vector.segments)
+    text_items = len(vector.texts)
+    image_coverage = float(getattr(vector, "image_coverage", 0.0) or 0.0)
+    if mode in ("raster", "hybrid"):
+        try:
+            visual_features = _scan_visual_features(pdf_bytes, page_number)
+            blue = float(visual_features.get("blue_background_fraction", 0.0))
+            ink = float(visual_features.get("ink_fraction", 0.0))
+            ratio = float(visual_features.get("long_line_ratio", 0.0))
+        except Exception:
+            visual_features = None
+    if mode == "vector":
+        is_scan = False
+        reason = "This page has vector line work and text; not a scan."
+    elif blue >= 0.35 and ink < 0.5:
+        is_scan = True
+        reason = "Blue-paper scan background detected on this page."
+    elif vector_segments < 5 and text_items < 5 and image_coverage >= 0.5:
+        is_scan = True
+        reason = "Raster image page with no vector line or text layer."
+    elif blue >= 0.35 and ink >= 0.5:
+        is_scan = True
+        reason = "Blue-paper cover scan detected on this page."
+    else:
+        is_scan = False
+        reason = "Digital raster/hybrid page with its own vector evidence."
+    return {
+        "is_scan_page": is_scan,
+        "reason": reason,
+        "mode": mode,
+        "vector_segments": vector_segments,
+        "text_items": text_items,
+        "image_coverage": round(image_coverage, 4),
+        "blue_background_fraction": round(blue, 4),
+        "ink_fraction": round(ink, 4),
+        "long_line_ratio": round(ratio, 4),
+        "visual_features": visual_features,
+    }
+
+
 def _eligible_regions(regions: list[dict]) -> list[list[float]]:
     cores = [region["bbox"] for region in regions if region["kind"] == "floor_plan_core"]
     if cores:
@@ -1037,11 +1089,16 @@ def inspect_page(
     page_number: int,
     *,
     config,
-    is_scan_document: bool = False,
+    is_scan_document: bool | None = None,
     page_count_doc: int = 1,
     include_grid: bool = True,
 ) -> dict:
-    """Inspect one page; returns a JSON-serialisable dictionary."""
+    """Inspect one page; returns a JSON-serialisable dictionary.
+
+    Scan classification uses evidence from this page alone. The legacy
+    ``is_scan_document`` argument is accepted for callers that explicitly
+    override it; no caller passes a book-level page count any more.
+    """
     from grids.detection.raster import extract_raster, render_page
     from grids.detection.vector import extract_vector
 
@@ -1057,9 +1114,12 @@ def inspect_page(
     geometry_for_regions = vector
     raster_info = None
     raster = None
-    visual_features = None
-    if is_scan_document:
-        visual_features = _scan_visual_features(pdf_bytes, page_number)
+    scan_evidence = _scan_page_evidence(pdf_bytes, page_number, vector, mode, path_stats)
+    if is_scan_document is not None:
+        scan_evidence["is_scan_page"] = bool(is_scan_document)
+        scan_evidence["reason"] = "Explicitly supplied by caller."
+    is_scan_page = bool(scan_evidence["is_scan_page"])
+    visual_features = scan_evidence.get("visual_features")
     if mode in ("raster", "hybrid"):
         raster = render_page(pdf_bytes, page_number, config)
         raster_geometry = extract_raster(raster, config)
@@ -1070,11 +1130,11 @@ def inspect_page(
                 sum(seg.length for seg in raster_geometry.segments), 1
             ),
         }
-        if mode == "raster" or is_scan_document:
+        if mode == "raster" or is_scan_page:
             geometry_for_regions = raster_geometry
             geometry_for_regions.frame = vector.frame
             geometry_for_regions.image_coverage = 1.0
-            if not is_scan_document:
+            if not is_scan_page:
                 # A text layer on a single-page raster export helps schedule detection.
                 geometry_for_regions.texts = vector.texts
                 geometry_for_regions.chars = vector.chars
@@ -1090,7 +1150,7 @@ def inspect_page(
         tags,
         mode,
         page_count_doc,
-        is_scan_document=is_scan_document,
+        is_scan_document=is_scan_page,
         visual_features=visual_features,
     )
     grid_info = (
@@ -1113,7 +1173,7 @@ def inspect_page(
         geometry=geometry_for_regions,
         grid_info=grid_info,
         schedules=schedules,
-        is_scan_document=is_scan_document,
+        is_scan_document=is_scan_page,
         page_count_doc=page_count_doc,
         path_stats=path_stats,
     )
@@ -1197,6 +1257,9 @@ def inspect_page(
         "door_window_tags": tags,
         "grid_information": grid_info,
         "suitability": suitability,
+        "scan_evidence": {
+            key: value for key, value in scan_evidence.items() if key != "visual_features"
+        },
         "processing_s": round(time.perf_counter() - started, 2),
     }
     if visual_features is not None:
@@ -1269,7 +1332,6 @@ def inspect_document(
         metadata = {}
     family = family_for(path.name)
     split, split_reason = split_for(family)
-    is_scan_document = page_count > 5
     pages = []
     for page_number in range(1, page_count + 1):
         cached = None
@@ -1282,7 +1344,6 @@ def inspect_document(
                 data,
                 page_number,
                 config=config,
-                is_scan_document=is_scan_document,
                 page_count_doc=page_count,
                 include_grid=include_grid,
             )

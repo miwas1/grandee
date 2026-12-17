@@ -61,6 +61,18 @@ def _frame(sheet: Sheet) -> tuple[float, float]:
     return max(sheet.width_pt, 1.0), max(sheet.height_pt, 1.0)
 
 
+def _circular_mean_deg(angles: list[float], weights: list[float] | None = None) -> float:
+    """Mean of undirected angles in [0, 180) using doubled-angle vectors."""
+    if not angles:
+        return 0.0
+    use_weights = weights if weights is not None and len(weights) == len(angles) else [1.0] * len(angles)
+    x = sum(w * math.cos(math.radians(2.0 * a)) for a, w in zip(angles, use_weights))
+    y = sum(w * math.sin(math.radians(2.0 * a)) for a, w in zip(angles, use_weights))
+    if abs(x) < 1e-12 and abs(y) < 1e-12:
+        return angles[0] % 180.0
+    return (math.degrees(math.atan2(y, x)) / 2.0) % 180.0
+
+
 def system_geometry(system: GridSystem, axes: list[GridAxis], sheet: Sheet) -> SystemGeometry | None:
     width, height = _frame(sheet)
     live = [a for a in axes if a.verification != GridAxis.Verification.REJECTED]
@@ -74,7 +86,18 @@ def system_geometry(system: GridSystem, axes: list[GridAxis], sheet: Sheet) -> S
             AxisLine(str(a.id), a.display_label, a.x0 * width, a.y0 * height, a.x1 * width, a.y1 * height, a.is_generated)
             for a in rows
         ]
-        families.append((index, Family(lines, angle=sum(l.angle for l in lines) / len(lines))))
+        families.append(
+            (
+                index,
+                Family(
+                    lines,
+                    angle=_circular_mean_deg(
+                        [line.angle for line in lines],
+                        [max(line.length, 1e-9) for line in lines],
+                    ),
+                ),
+            )
+        )
     families.sort(key=lambda pair: pair[0])  # keep the layout's order (letters first)
     if not families or sum(len(f.axes) for _, f in families) < 2:
         return None

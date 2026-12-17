@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
+from collections import OrderedDict
 from pathlib import Path
 
 from django.conf import settings
@@ -17,7 +19,74 @@ from .detectors.registry import ENSEMBLE_COMBINATIONS, detector_catalog, get_det
 from .detectors.runner import contexts_for_detector, duplicate_proxy, run_detector_on_contexts
 from .models import AnnotationSet, DetectionRun
 
-_CONTEXT_CACHE: dict[tuple, list[RegionContext]] = {}
+class _ContextCache:
+    """Bounded LRU of sheet contexts, evicted by estimated memory.
+
+    Evicted contexts release their PDF bytes, parsed page vectors and raster
+    arrays immediately so a long session does not retain whole books.
+    """
+
+    def __init__(self):
+        self._items: "OrderedDict[tuple, tuple[list[RegionContext], int]]" = OrderedDict()
+        self._lock = threading.RLock()
+        self.evictions = 0
+
+    @staticmethod
+    def _limits():
+        max_bytes = int(getattr(settings, "GRANDEE_CONTEXT_CACHE_MAX_BYTES", 64 * 1024 * 1024))
+        max_entries = int(getattr(settings, "GRANDEE_CONTEXT_CACHE_MAX_ENTRIES", 32))
+        return max(1, max_bytes), max(1, max_entries)
+
+    def get(self, key):
+        with self._lock:
+            entry = self._items.get(key)
+            if entry is None:
+                return None
+            self._items.move_to_end(key)
+            return entry[0]
+
+    def put(self, key, contexts):
+        size = sum(context.estimated_bytes() for context in contexts)
+        max_bytes, max_entries = self._limits()
+        evicted = []
+        with self._lock:
+            if key in self._items:
+                old_contexts, old_size = self._items.pop(key)
+                for context in old_contexts:
+                    context.release()
+            self._items[key] = (contexts, size)
+            while self._items and (
+                sum(entry[1] for entry in self._items.values()) > max_bytes
+                or len(self._items) > max_entries
+            ):
+                old_key, (old_contexts, _old_size) = self._items.popitem(last=False)
+                for context in old_contexts:
+                    context.release()
+                evicted.append(old_key)
+                self.evictions += 1
+        return evicted
+
+    def clear(self):
+        with self._lock:
+            for contexts, _size in self._items.values():
+                for context in contexts:
+                    context.release()
+            self._items.clear()
+
+    def info(self) -> dict:
+        with self._lock:
+            return {
+                "entries": len(self._items),
+                "bytes": sum(size for _contexts, size in self._items.values()),
+                "evictions": self.evictions,
+            }
+
+
+_CONTEXT_CACHE = _ContextCache()
+
+
+def clear_context_cache() -> None:
+    _CONTEXT_CACHE.clear()
 
 
 class DetectorServiceError(Exception):
@@ -51,8 +120,9 @@ def contexts_for_sheet(sheet: Sheet) -> list[RegionContext]:
     if not path.exists():
         raise DetectorServiceError("The stored drawing file is missing.")
     cache_key = (drawing.sha256, sheet.page_number, str(path))
-    if cache_key in _CONTEXT_CACHE:
-        return _CONTEXT_CACHE[cache_key]
+    cached = _CONTEXT_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
     manifest_info = _manifest_document(drawing.sha256)
     contexts: list[RegionContext] = []
     if manifest_info is not None:
@@ -85,7 +155,7 @@ def contexts_for_sheet(sheet: Sheet) -> list[RegionContext]:
                         split=document.get("split", ""),
                         pdf_path=str(path),
                         excluded_regions=list(page.get("excluded_regions") or []),
-                        metadata={"project": drawing.project.name},
+                        metadata={"project": drawing.project.name, "project_id": str(drawing.project_id)},
                     )
                 )
     if not contexts:
@@ -101,7 +171,6 @@ def contexts_for_sheet(sheet: Sheet) -> list[RegionContext]:
                 data,
                 sheet.page_number,
                 config=GridDetectionConfig(raster_dpi=120, ocr_enabled=False),
-                is_scan_document=drawing.page_count > 5,
                 page_count_doc=drawing.page_count,
                 include_grid=False,
             )
@@ -132,10 +201,10 @@ def contexts_for_sheet(sheet: Sheet) -> list[RegionContext]:
                     split="",
                     pdf_path=str(path),
                     excluded_regions=[],
-                    metadata={"project": drawing.project.name},
+                    metadata={"project": drawing.project.name, "project_id": str(drawing.project_id)},
                 )
             )
-    _CONTEXT_CACHE[cache_key] = contexts
+    _CONTEXT_CACHE.put(cache_key, contexts)
     return contexts
 
 
@@ -247,6 +316,30 @@ def run_sheet_detectors(
             continue
         if key == "G":
             continue
+        if key == "F" and not sheet.drawing.project.ai_enabled:
+            reason = "AI detection needs explicit project consent (Project.ai_enabled is off)."
+            run = _store_run(
+                sheet,
+                key,
+                detector.name,
+                detector.version,
+                status=DetectionRun.Status.UNAVAILABLE,
+                config=options,
+                region_inputs=region_inputs,
+                candidates=[],
+                diagnostics={"unavailable_reason": reason},
+                metadata={
+                    "available": False,
+                    "unavailable_reason": reason,
+                    "ai_calls": 0,
+                    "ai_cost_usd": 0.0,
+                    "stopped_reason": "project_consent_required",
+                },
+                duration_s=0.0,
+                error=reason,
+            )
+            created.append(run)
+            continue
         detector_contexts = contexts_for_detector(key, contexts, options)
         if not detector_contexts:
             run = _store_run(
@@ -334,7 +427,7 @@ def run_sheet_detectors(
                     }
                 )
             context = next((ctx for ctx in contexts if ctx.region_id == region_id), None)
-            output = ensemble.merge(source_outputs, region=context, options={})
+            output = ensemble.merge(source_outputs, region=context, options=options)
             merged_candidates.extend(candidate.to_dict() for candidate in output.candidates)
             diagnostics["clusters"] += output.diagnostics.get("clusters", 0)
             diagnostics["merged_clusters"] += output.diagnostics.get("merged_clusters", 0)

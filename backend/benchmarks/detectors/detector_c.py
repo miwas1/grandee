@@ -201,7 +201,7 @@ class VectorSymbolMatcher(BaseDetector):
                         signature_distance = 0.35 * d_leaf + 0.25 * d_hinge + 0.25 * d_arc + 0.15 * d_arc_closed
                         # Weight endpoint/leaf deviations as soft template score.
                         score = (
-                            0.30 * max(0.0, 1.0 - leaf_length / 1.35)
+                            0.30 * max(0.0, 1.0 - abs(leaf_length - 1.0) / 0.45)
                             + 0.25 * max(0.0, 1.0 - hinge_distance / 0.22)
                             + 0.25 * max(0.0, 1.0 - endpoint_error / 0.25)
                             + 0.20 * max(0.0, 1.0 - signature_distance / 1.5)

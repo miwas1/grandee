@@ -99,20 +99,23 @@ def has_vector_content(sheet: Sheet) -> bool:
     import pypdfium2 as pdfium
     import pypdfium2.raw as pdfium_c
 
+    from grids.detection.pdfium_guard import PDFIUM_LOCK
+
     present = False
     try:
-        document = pdfium.PdfDocument(str(pdf_path(sheet)))
-        try:
-            page = document[sheet.page_number - 1]
-            count = 0
-            for obj in page.get_objects(max_depth=3):
-                if obj.type == pdfium_c.FPDF_PAGEOBJ_PATH:
-                    count += 1
-                    if count >= 40:
-                        present = True
-                        break
-        finally:
-            document.close()
+        with PDFIUM_LOCK:
+            document = pdfium.PdfDocument(str(pdf_path(sheet)))
+            try:
+                page = document[sheet.page_number - 1]
+                count = 0
+                for obj in page.get_objects(max_depth=3):
+                    if obj.type == pdfium_c.FPDF_PAGEOBJ_PATH:
+                        count += 1
+                        if count >= 40:
+                            present = True
+                            break
+            finally:
+                document.close()
     except Exception:
         present = False
     _VECTOR_PRESENCE[key] = present

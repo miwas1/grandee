@@ -55,13 +55,22 @@ class EnsembleDetector(BaseDetector):
         opts = options or {}
         candidates: list[dict] = []
         input_counts: dict[str, int] = {}
+        disabled = {
+            str(key).strip().upper()
+            for key in (opts.get("exclude_detector_keys") or opts.get("disable_detector_keys") or [])
+            if str(key).strip()
+        }
+        disabled_seen: list[str] = []
         for output in source_outputs:
             if hasattr(output, "to_dict"):
                 payload = output.to_dict()
             else:
                 payload = dict(output)
-            detector_key = payload.get("detector_key") or payload.get("detector_key", "")
+            detector_key = payload.get("detector_key") or ""
             raw = payload.get("candidates") or []
+            if str(detector_key).strip().upper() in disabled:
+                disabled_seen.append(str(detector_key))
+                continue
             input_counts[detector_key] = input_counts.get(detector_key, 0) + len(raw)
             for item in raw:
                 record = dict(item)
@@ -83,8 +92,11 @@ class EnsembleDetector(BaseDetector):
             "conflicts": [],
             "suppressed_conflicts": 0,
             "adjacent_kept_separate": 0,
+            "disabled_detectors": [],
         }
 
+        if disabled_seen:
+            diagnostics["disabled_detectors"] = disabled_seen
         # Resolve cross-category conflicts first: strongly overlapping door and
         # window candidates cannot both describe the same physical opening.
         suppressed: set[int] = set()
@@ -246,7 +258,14 @@ class EnsembleDetector(BaseDetector):
             "opening_width_pt",
             "template",
         ):
-            if key in ev_a and key in ev_b:
+            if key not in ev_a or key not in ev_b:
+                continue
+            value_a, value_b = ev_a[key], ev_b[key]
+            if isinstance(value_a, (int, float)) and isinstance(value_b, (int, float)):
+                tolerance = max(0.15, 0.25 * max(abs(float(value_a)), abs(float(value_b))))
+                if abs(float(value_a) - float(value_b)) <= tolerance:
+                    shared_keys.add(key)
+            elif value_a == value_b:
                 shared_keys.add(key)
         evidence_key_score = min(1.0, len(shared_keys) / 3.0)
         return max(primitive_overlap, 0.75 * evidence_key_score)
@@ -329,9 +348,30 @@ class EnsembleDetector(BaseDetector):
             members,
             key=lambda item: (-float(item.get("raw_score", 0.0)), str(item.get("detector_key", ""))),
         )
-        bbox = members[0]["bbox"]
-        for member in members[1:]:
-            bbox = bbox_union(bbox, member["bbox"])
+        best_score = max(float(member.get("raw_score", 0.0)) for member in members)
+        strong = [
+            member
+            for member in members
+            if float(member.get("raw_score", 0.0)) >= best_score - 0.20
+        ]
+        base = min(strong or members, key=lambda item: bbox_area(item["bbox"]))
+        base_area = max(bbox_area(base["bbox"]), 1e-9)
+        bbox = base["bbox"]
+        ignored_for_bbox = []
+        for member in members:
+            if member is base:
+                continue
+            area = bbox_area(member["bbox"])
+            if area <= 2.5 * base_area and bbox_iou(base["bbox"], member["bbox"]) >= 0.15:
+                bbox = bbox_union(bbox, member["bbox"])
+            else:
+                ignored_for_bbox.append(
+                    {
+                        "candidate_id": member.get("candidate_id"),
+                        "detector_key": member.get("detector_key"),
+                        "area_ratio": round(area / base_area, 3),
+                    }
+                )
         # Subtype vote weighted by score and evidence strength.
         subtype_weights: dict[str, float] = {}
         for member in members:
@@ -397,10 +437,11 @@ class EnsembleDetector(BaseDetector):
                     "algorithm_version": member.get("algorithm_version"),
                 }
             )
-        best_score = max(float(member.get("raw_score", 0.0)) for member in members)
         method_count = len(methods)
-        agreement_bonus = 0.10 * min(2, method_count - 1)
-        diversity_bonus = 0.04 * min(2, max(0, len(evidence_types) - 1))
+        agreement_bonus = 0.10 * min(2, max(0, method_count - 1))
+        # Diversity is measured from distinct detection methods, never from
+        # dictionary key names, so a single-detector cluster earns no bonus.
+        diversity_bonus = 0.04 * min(2, max(0, method_count - 1))
         fused_score = min(1.0, best_score + agreement_bonus + diversity_bonus)
         # Pairwise agreement summary for the cluster.
         agreement = []
@@ -423,6 +464,8 @@ class EnsembleDetector(BaseDetector):
             "supporting_methods": methods,
             "method_count": method_count,
             "constituents": constituent_evidence,
+            "bbox_source_candidate_id": base.get("candidate_id"),
+            "bbox_outliers_ignored": ignored_for_bbox,
             "subtype_votes": {key: round(value, 4) for key, value in subtype_weights.items()},
             "agreement": agreement,
             "fusion": {

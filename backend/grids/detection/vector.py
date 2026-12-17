@@ -284,8 +284,14 @@ def group_words(chars: list[TextItem]) -> list[TextItem]:
     return words
 
 
-def extract_vector(pdf_bytes: bytes, page_number: int, min_bubble_pt: float, max_bubble_pt: float) -> PageGeometry:
-    """Extract native geometry and text from one (1-based) page."""
+def extract_vector_with_paths(
+    pdf_bytes: bytes, page_number: int, min_bubble_pt: float, max_bubble_pt: float
+):
+    """Extract native geometry and return the raw paths from the same parse.
+
+    Returning the collected paths lets the benchmark curve extractor reuse the
+    single pdfminer page interpretation instead of parsing the page twice.
+    """
     parser = PDFParser(io.BytesIO(pdf_bytes))
     document = PDFDocument(parser)
     page = None
@@ -385,6 +391,14 @@ def extract_vector(pdf_bytes: bytes, page_number: int, min_bubble_pt: float, max
     page_area = max(frame.width * frame.height, 1.0)
     geometry.image_coverage = min(1.0, image_area / page_area)
     _mark_divided_circles(geometry)
+    return geometry, device.paths, layout, frame, offset
+
+
+def extract_vector(pdf_bytes: bytes, page_number: int, min_bubble_pt: float, max_bubble_pt: float) -> PageGeometry:
+    """Extract native geometry and text from one (1-based) page."""
+    geometry, _paths, _layout, _frame, _offset = extract_vector_with_paths(
+        pdf_bytes, page_number, min_bubble_pt, max_bubble_pt
+    )
     return geometry
 
 

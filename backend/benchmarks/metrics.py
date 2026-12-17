@@ -40,6 +40,157 @@ from typing import Any
 from .annotations import AnnotationError, validate_bbox, validate_segment
 
 DEFAULT_IOU = 0.50
+
+
+class IdentityError(AnnotationError):
+    """A prediction or reference drawing cannot be reconciled by identity."""
+
+
+def _alias_tokens(document: dict) -> list[tuple[str, str]]:
+    tokens: list[tuple[str, str]] = []
+    drawing_id = str(document.get("drawing_id") or "").strip()
+    sha256 = str(document.get("sha256") or "").strip()
+    if drawing_id:
+        tokens.append(("id", drawing_id))
+    if sha256:
+        tokens.append(("sha", sha256))
+    return tokens
+
+
+def _document_revision(document: dict) -> str:
+    value = document.get("file_revision") or document.get("revision")
+    if value:
+        return str(value).strip()
+    # The file content hash is the revision of the file itself when no explicit
+    # revision label is supplied.
+    return str(document.get("sha256") or "").strip()
+
+
+class IdentityResolver:
+    """Reconcile DB UUIDs and CLI SHA-256 identities through explicit aliases.
+
+    Each document contributes its ``drawing_id`` and ``sha256`` aliases. Both
+    aliases of one document are the same physical file, and ``identity_map``
+    entries (document, page or region scoped) can link further aliases. The
+    resolved scope key is ``(document_root, file_revision, page, region)`` so
+    two drawings or two revisions of the same drawing never cross-match.
+    """
+
+    def __init__(self, reference_payload: dict, prediction_payload: dict):
+        self._parent: dict[tuple[str, str], tuple[str, str]] = {}
+        self._revision_by_token: dict[tuple[str, str], str] = {}
+
+        def add(token):
+            if token not in self._parent:
+                self._parent[token] = token
+
+        def find(token):
+            add(token)
+            while self._parent[token] != token:
+                self._parent[token] = self._parent[self._parent[token]]
+                token = self._parent[token]
+            return token
+
+        def union(a, b):
+            add(a)
+            add(b)
+            ra, rb = find(a), find(b)
+            if ra != rb:
+                self._parent[rb] = ra
+
+        def register_entry(entry: dict):
+            if not isinstance(entry, dict):
+                return
+            tokens = _alias_tokens(entry)
+            canonical = str(entry.get("canonical") or "").strip()
+            if canonical:
+                canonical_token = ("canonical", canonical)
+                tokens.append(canonical_token)
+            for token in tokens[1:]:
+                union(tokens[0], token)
+            revision = str(entry.get("file_revision") or "").strip()
+            if revision:
+                for token in tokens:
+                    self._revision_by_token.setdefault(token, revision)
+
+        for payload in (reference_payload, prediction_payload):
+            if not isinstance(payload, dict):
+                continue
+            for entry in payload.get("identity_map") or []:
+                register_entry(entry)
+            for document in payload.get("documents") or []:
+                if not isinstance(document, dict):
+                    continue
+                tokens = _alias_tokens(document)
+                if tokens:
+                    for token in tokens[1:]:
+                        union(tokens[0], token)
+                revision = _document_revision(document)
+                if revision:
+                    for token in tokens:
+                        self._revision_by_token.setdefault(token, revision)
+        self._reference_roots: set[tuple[str, str]] = set()
+        for document in reference_payload.get("documents") or []:
+            if not isinstance(document, dict):
+                continue
+            for token in _alias_tokens(document):
+                self._reference_roots.add(find(token))
+        self._find = find
+        self._reference_document_tokens = [
+            set(_alias_tokens(document))
+            for document in (reference_payload.get("documents") or [])
+            if isinstance(document, dict)
+        ]
+        # A mapping entry that only supplies a reference alias is considered
+        # reference-side when it shares a root with a reference document.
+        ref_roots = set()
+        for document in reference_payload.get("documents") or []:
+            if not isinstance(document, dict):
+                continue
+            for token in _alias_tokens(document):
+                ref_roots.add(find(token))
+        self._reference_roots = ref_roots
+
+    def resolve_document(self, document: dict, *, role: str) -> tuple[tuple[str, str], str]:
+        tokens = _alias_tokens(document)
+        if not tokens:
+            raise IdentityError(
+                f"A {role} document has no drawing_id or sha256; identity is unknown."
+            )
+        roots = {self._find(token) for token in tokens}
+        matching = [root for root in roots if root in self._reference_roots]
+        if not matching:
+            identifiers = ", ".join(f"{kind}={value}" for kind, value in tokens)
+            raise IdentityError(
+                f"Unknown {role} drawing identity ({identifiers}); add an explicit identity_map entry."
+            )
+        if len(matching) > 1:
+            raise IdentityError(
+                f"Ambiguous {role} drawing identity: aliases resolve to different reference drawings."
+            )
+        root = matching[0]
+        revision = _document_revision(document)
+        if not revision:
+            for token in tokens:
+                revision = self._revision_by_token.get(token, "")
+                if revision:
+                    break
+        return root, revision
+
+    def scope(self, document: dict, page: dict, obj: dict, *, role: str) -> tuple:
+        root, revision = self.resolve_document(document, role=role)
+        page_number = int(page.get("page_number") or 0)
+        region = (
+            obj.get("region")
+            or obj.get("region_id")
+            or page.get("region")
+            or page.get("region_id")
+            or document.get("region")
+            or document.get("region_id")
+            or ""
+        )
+        return (root, revision, page_number, str(region).strip())
+
 DEFAULT_SEGMENT_TOLERANCE = 0.02
 ANGLE_TOLERANCE_DEG = 15.0
 
@@ -216,12 +367,22 @@ def _resolve(payload: dict, document: dict, page: dict, obj: dict, key: str, def
     return default
 
 
-def _collect(payload: dict, role: str, *, include_unconfirmed: bool, include_ambiguous: bool):
+def _collect(
+    payload: dict,
+    role: str,
+    *,
+    include_unconfirmed: bool,
+    include_ambiguous: bool,
+    resolver: IdentityResolver | None = None,
+):
     """Flatten objects with resolved grouping and metadata."""
     records = []
     for document in payload.get("documents") or []:
         if not isinstance(document, dict):
             continue
+        if resolver is not None:
+            # Validate identity even for documents with no scored objects.
+            resolver.resolve_document(document, role=role)
         for page in document.get("pages") or []:
             if not isinstance(page, dict):
                 continue
@@ -247,12 +408,27 @@ def _collect(payload: dict, role: str, *, include_unconfirmed: bool, include_amb
                     _resolve(payload, document, page, obj, "algorithm", "unspecified")
                     or "unspecified"
                 )
+                if resolver is not None:
+                    scope_key = resolver.scope(document, page, obj, role=role)
+                    drawing_display = scope_key[0][1]
+                    file_revision = scope_key[1]
+                    region = scope_key[3]
+                    page_number = scope_key[2]
+                else:
+                    scope_key = (key[0], "", key[1], "")
+                    drawing_display = key[0]
+                    file_revision = ""
+                    region = ""
+                    page_number = key[1]
                 records.append(
                     {
                         "id": str(obj.get("id") or ""),
                         "role": role,
-                        "drawing_id": key[0],
-                        "page_number": key[1],
+                        "drawing_id": drawing_display,
+                        "scope_key": scope_key,
+                        "file_revision": file_revision,
+                        "region": region,
+                        "page_number": page_number,
                         "filename": str(document.get("filename") or ""),
                         "sha256": str(document.get("sha256") or ""),
                         "project": str(document.get("project") or "unknown"),
@@ -369,7 +545,9 @@ def _match_group(
         for pred in predictions:
             if ref["category"] != pred["category"]:
                 continue
-            if (ref["drawing_id"], ref["page_number"]) != (pred["drawing_id"], pred["page_number"]):
+            if ref.get("scope_key", (ref["drawing_id"], "", ref["page_number"], "")) != pred.get(
+                "scope_key", (pred["drawing_id"], "", pred["page_number"], "")
+            ):
                 continue
             score, match_type = geometry_match_score(
                 ref["object"],
@@ -421,7 +599,8 @@ def _match_group(
             (ref["id"], pred["id"]) in scores
             for ref in references
             if ref["category"] == pred["category"]
-            and (ref["drawing_id"], ref["page_number"]) == (pred["drawing_id"], pred["page_number"])
+            and ref.get("scope_key", (ref["drawing_id"], "", ref["page_number"], ""))
+            == pred.get("scope_key", (pred["drawing_id"], "", pred["page_number"], ""))
         ):
             duplicates.append(pred)
 
@@ -469,22 +648,25 @@ def evaluate_documents(
     are the sum of those independent evaluations. Use ``by_algorithm`` for the
     per-algorithm comparison.
     """
+    resolver = IdentityResolver(reference_payload, prediction_payload)
     references = _collect(
         reference_payload,
         "reference",
         include_unconfirmed=include_unconfirmed,
         include_ambiguous=include_ambiguous,
+        resolver=resolver,
     )
     predictions = _collect(
         prediction_payload,
         "prediction",
         include_unconfirmed=True,
         include_ambiguous=True,
+        resolver=resolver,
     )
 
     ref_groups: dict[tuple, list[dict]] = defaultdict(list)
     for ref in references:
-        ref_groups[(ref["drawing_id"], ref["page_number"])].append(ref)
+        ref_groups[ref["scope_key"]].append(ref)
 
     algorithms = sorted({pred["algorithm"] for pred in predictions}) or ["unspecified"]
     buckets: dict[str, dict[Any, dict]] = {
@@ -538,7 +720,7 @@ def evaluate_documents(
         algo_preds = [pred for pred in predictions if pred["algorithm"] == algorithm]
         pred_groups: dict[tuple, list[dict]] = defaultdict(list)
         for pred in algo_preds:
-            pred_groups[(pred["drawing_id"], pred["page_number"])].append(pred)
+            pred_groups[pred["scope_key"]].append(pred)
         for key in sorted(set(ref_groups) | set(pred_groups)):
             refs = ref_groups.get(key, [])
             preds = pred_groups.get(key, [])

@@ -202,8 +202,13 @@ def _segment_cells(system: SystemGeometry, a: tuple[float, float], b: tuple[floa
     steps = max(2, min(4000, int(length / 1.0) + 1))
     cells: set[tuple[int, int]] = set()
     na, nb = len(system.families[0].axes), len(system.families[1].axes)
-    for i in range(steps + 1):
-        t = i / steps
+    # Interior sample points only, kept clear of the endpoint on-axis
+    # tolerance: sampling the endpoints (or their tolerance halo) makes a wall
+    # that terminates on an axis touch the bays on both sides of that axis.
+    margin = min(0.45 * length, tol * 1.05)
+    span = max(length - 2.0 * margin, 1e-9)
+    for i in range(steps):
+        t = (margin + ((i + 0.5) / steps) * span) / max(length, 1e-9)
         x, y = a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])
         pa = locate(system.families[0], x, y, tol)
         pb = locate(system.families[1], x, y, tol)

@@ -99,6 +99,28 @@ class RegionContext:
                 self.frame = self._page_vector.frame
         return self._page_vector
 
+    def estimated_bytes(self) -> int:
+        """Approximate retained memory so caches can evict by memory."""
+        total = len(self._pdf_bytes or b"") + len(self.pdf_bytes_data or b"")
+        for vector in (self._page_vector, self._region_vector):
+            if vector is not None:
+                total += 256 + len(vector.lines) * 160 + len(vector.circles) * 96
+                total += sum(len(curve.points) * 32 + 96 for curve in vector.curves)
+                total += len(vector.texts) * 128 + len(vector.chars) * 96
+        for raster in self._raster_cache.values():
+            total += getattr(raster.grey, "nbytes", 0) + getattr(raster.binary, "nbytes", 0)
+        for image in self._color_cache.values():
+            total += getattr(image, "nbytes", 0)
+        return int(total)
+
+    def release(self) -> None:
+        """Drop cached bytes/rasters/vectors when evicted from a bounded cache."""
+        self._pdf_bytes = None
+        self._page_vector = None
+        self._region_vector = None
+        self._raster_cache.clear()
+        self._color_cache.clear()
+
     def region_vector(self, margin_fraction: float = 0.08, min_margin_pt: float = 6.0) -> PageVectorData:
         if self._region_vector is None:
             full = self.vector()

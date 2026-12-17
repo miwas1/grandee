@@ -406,3 +406,148 @@ class GeneratedGridTests(ReferenceAPIBase):
         self.json_patch(f"/api/grid-axes/{axis.id}", {"label": "REF-9"})
         self.client.delete(f"/api/entities/{door['id']}")
         self.assertTrue(GridReferenceHistory.objects.filter(entity_id=door["id"]).exists())
+
+
+class GridDirectionAndManualFallbackTests(SimpleTestCase):
+    diag = 1000.0
+
+    def test_circular_mean_handles_direction_wraparound(self):
+        from grids.references import _circular_mean_deg
+
+        mean = _circular_mean_deg([0.15, 179.85])
+        self.assertLess(mean, 1.0)
+        self.assertAlmostEqual(min(mean, 180 - mean), 0.0, delta=0.05)
+
+    def test_near_horizontal_axes_do_not_mark_horizontal_walls_diagonal(self):
+        from types import SimpleNamespace
+
+        from grids.references import system_geometry
+
+        sheet = SimpleNamespace(width_pt=400.0, height_pt=400.0)
+        system = SimpleNamespace(id="s1", is_generated=False)
+        # Letters nearly horizontal, one drawn in the opposite direction
+        # (0.15 deg and 179.85 deg) around y = 0, 100, 200.
+        letters = [
+            SimpleNamespace(
+                id=f"L{i}",
+                display_label="ABC"[i],
+                verification="unverified",
+                family=0,
+                sort_order=i,
+                is_generated=False,
+                x0=0.0,
+                y0=(100 * i) / 400.0,
+                x1=1.0,
+                y1=(100 * i + (0.0026 if i % 2 == 0 else -0.0026) * 400.0) / 400.0,
+            )
+            for i in range(3)
+        ]
+        numbers = [
+            SimpleNamespace(
+                id=f"N{i}",
+                display_label=str(i + 1),
+                verification="unverified",
+                family=1,
+                sort_order=i,
+                is_generated=False,
+                x0=(100 * i) / 400.0,
+                y0=0.0,
+                x1=(100 * i) / 400.0,
+                y1=1.0,
+            )
+            for i in range(3)
+        ]
+        geometry = system_geometry(system, letters + numbers, sheet)
+        self.assertIsNotNone(geometry)
+        angle = geometry.families[0].angle
+        self.assertTrue(min(angle, 180 - angle) < 1.0, angle)
+        wall = assign_polyline(geometry, [(110, 150), (190, 150)], self.diag)
+        self.assertFalse(wall.diagonal)
+        self.assertIn("Grid B-C/2-3", text(wall, geometry))
+
+    def test_segment_cells_samples_interior_only_for_exact_bay(self):
+        g = square_grid()
+        # Wall from axis 2 (x=100) to axis 3 (x=200), inside row B-C (y=150).
+        wall = assign_polyline(g, [(100, 150), (200, 150)], self.diag)
+        self.assertEqual(wall.bays, [(1, 1)])
+        self.assertEqual(text(wall, g), "Grid B-C/2-3")
+
+    def test_rotated_plan_local_frame_assignment_with_reversed_axis_directions(self):
+        import math
+
+        c, s = math.cos(math.radians(30)), math.sin(math.radians(30))
+
+        def rot(x, y):
+            return (c * x - s * y, s * x + c * y)
+
+        letters = []
+        for i in range(3):
+            a, b = rot(-20, 100 * i), rot(320, 100 * i)
+            if i % 2:
+                a, b = b, a  # reversed direction must not flip the local frame
+            letters.append(AxisLine(f"L{i}", "ABC"[i], *a, *b))
+        numbers = [AxisLine(f"N{i}", str(i + 1), *rot(100 * i, -20), *rot(100 * i, 220)) for i in range(3)]
+        g = SystemGeometry("r", [Family(letters, 30.0), Family(numbers, 120.0)])
+        point = assign_point(g, *rot(150, 50), self.diag)
+        self.assertEqual(text(point, g), "Grid A-B/2-3")
+        self.assertFalse(point.outside)
+        wall = assign_polyline(g, [rot(110, 50), rot(190, 50)], self.diag)
+        self.assertEqual(text(wall, g), "Grid A-B/2-3")
+
+    def test_border_check_respects_non_zero_cropbox_origin(self):
+        from grids.detection.primitives import PageFrame, Segment
+        from grids.detection.reference import _is_border
+
+        frame = PageFrame(50.0, 40.0, 400.0, 300.0)
+        edge = Segment(50.0, 80.0, 50.0, 320.0, source="vector")
+        self.assertTrue(_is_border(edge, frame))
+        outside = Segment(0.0, 80.0, 0.0, 320.0, source="vector")
+        self.assertFalse(_is_border(outside, frame))
+        top = Segment(100.0, 340.0, 300.0, 340.0, source="vector")
+        self.assertTrue(_is_border(top, frame))
+
+
+class ManualGridFallbackTests(ReferenceAPIBase):
+    W, H = 792.0, 600.0
+
+    def test_manual_axes_provide_references_when_detection_finds_no_grid(self):
+        self.project = self.create_project("Manual reference")
+        drawing = self.upload_sample(self.project["id"])
+        sheet = drawing["sheets"][0]
+        detected = self.json_post(f"/api/sheets/{sheet['id']}/grids/detect", {})
+        self.assertEqual(detected.status_code, 200)
+        self.assertEqual(detected.json()["systems"], [])
+
+        system_id = None
+        for start, end, label in (
+            ([60 / self.W, 150 / self.H], [420 / self.W, 150 / self.H], "A"),
+            ([60 / self.W, 400 / self.H], [420 / self.W, 400 / self.H], "B"),
+            ([100 / self.W, 100 / self.H], [100 / self.W, 470 / self.H], "1"),
+            ([300 / self.W, 100 / self.H], [300 / self.W, 470 / self.H], "2"),
+        ):
+            body = {"start": start, "end": end, "label": label, "system_id": system_id}
+            response = self.json_post(f"/api/sheets/{sheet['id']}/grid-axes", body)
+            self.assertEqual(response.status_code, 200, response.content)
+            system_id = response.json()["system_id"]
+        door = self.mark_pt(sheet, "D01", 200, 300, self.W, self.H)
+        refs = self.refs(door["id"])
+        self.assertEqual(refs["grid_text"], "Grid A-B/1-2")
+        self.assertEqual(refs["primary"]["source"], "original")
+
+    def test_delete_axis_undo_restores_derived_axis_link(self):
+        self.project = self.create_project("Derived undo")
+        data, _truth = synthetic.build("complete")
+        sheet = self.upload_pdf(data)
+        response = self.json_post(f"/api/sheets/{sheet['id']}/grids/detect", {})
+        system = response.json()["systems"][0]
+        self.assertEqual(self.client.post(f"/api/grid-systems/{system['id']}/confirm").status_code, 200)
+        generated = self.json_post(f"/api/sheets/{sheet['id']}/reference-grids", {})
+        self.assertEqual(generated.status_code, 200, generated.content)
+        derived = GridAxis.objects.filter(sheet_id=sheet["id"], derived_from__isnull=False).first()
+        self.assertIsNotNone(derived)
+        original = derived.derived_from
+        self.json_patch(f"/api/grid-axes/{original.id}", {"locked": False})
+        self.assertEqual(self.client.delete(f"/api/grid-axes/{original.id}").status_code, 200)
+        self.client.post(f"/api/sheets/{sheet['id']}/grids/undo")
+        restored = GridAxis.objects.get(id=derived.id)
+        self.assertEqual(restored.derived_from_id, original.id)

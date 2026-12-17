@@ -205,8 +205,16 @@ def undo(sheet: Sheet) -> GridRevision:
     revision = sheet.grid_revisions.filter(undone=False).order_by("-id").first()
     if revision is None:
         raise GridConflict("Nothing to undo.")
-    # Systems first on the way back in (axes need them), last on the way out.
-    for change in reversed(revision.changes):
+    # Systems first on the way back in (axes need them), then original axes
+    # before any reference axes that mirror them. Derived axes must never lose
+    # their derived_from link because the original was restored afterwards.
+    def undo_order(change: dict) -> tuple[int, int]:
+        if change["kind"] == "system":
+            return (0, 0)
+        before = change.get("before") or {}
+        return (1, 1 if before.get("derived_from_id") else 0)
+
+    for change in sorted(revision.changes, key=undo_order):
         _restore(change["kind"], change["id"], change["before"])
     revision.undone = True
     revision.save(update_fields=["undone"])

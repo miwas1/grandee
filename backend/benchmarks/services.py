@@ -215,6 +215,27 @@ def export_payload(annotation_set: AnnotationSet) -> dict:
                 "regions": regions_by_sheet.get(sheet.id, []),
             }
         )
+    identity_map = []
+    for sheet in drawing.sheets.all().order_by("page_number"):
+        identity_map.append(
+            {
+                "drawing_id": str(drawing.id),
+                "sha256": drawing.sha256,
+                "file_revision": drawing.sha256,
+                "page_number": sheet.page_number,
+                "region": "",
+                "sheet_revision": sheet.revision,
+            }
+        )
+    if not identity_map:
+        identity_map.append(
+            {
+                "drawing_id": str(drawing.id),
+                "sha256": drawing.sha256,
+                "file_revision": drawing.sha256,
+                "region": "",
+            }
+        )
     return {
         "schema_version": annotation_schema.SCHEMA_VERSION,
         "kind": annotation_schema.KIND,
@@ -227,6 +248,7 @@ def export_payload(annotation_set: AnnotationSet) -> dict:
             "status": annotation_set.status,
             "notes": annotation_set.notes,
         },
+        "identity_map": identity_map,
         "drawing": {
             "id": str(drawing.id),
             "filename": drawing.original_filename,
@@ -238,6 +260,7 @@ def export_payload(annotation_set: AnnotationSet) -> dict:
                 "drawing_id": str(drawing.id),
                 "filename": drawing.original_filename,
                 "sha256": drawing.sha256,
+                "file_revision": drawing.sha256,
                 "project": drawing.project.name,
                 "format": document_format,
                 "pages": document_pages,

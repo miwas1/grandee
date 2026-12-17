@@ -104,6 +104,41 @@ def simulate_acceptance(runs: list[list[Match]], threshold: float, protect: bool
     return occurrences
 
 
+def exclude_seed_from_page(
+    truth: list[dict],
+    matches: list[Match],
+    seed_specs: list[dict],
+    document: str,
+    page_number: int,
+    *,
+    iou: float = MATCH_IOU,
+) -> tuple[list[dict], list[Match], int, int]:
+    """Remove the Find Similar seed example from both truth and predictions.
+
+    The seed is the example the reviewer selected to start the search; scoring
+    it as a found match would inflate recall and precision. Returns
+    ``(truth, matches, truth_removed, matches_removed)``.
+    """
+    seeds = [
+        spec
+        for spec in seed_specs
+        if spec.get("document") == document and int(spec.get("page") or 0) == int(page_number)
+    ]
+    if not seeds:
+        return truth, matches, 0, 0
+    kept_truth = [
+        obj
+        for obj in truth
+        if not any(same_symbol(obj["bbox"], seed["bbox"], iou) for seed in seeds)
+    ]
+    kept_matches = [
+        match
+        for match in matches
+        if not any(same_symbol(match.bbox, seed["bbox"], iou) for seed in seeds)
+    ]
+    return kept_truth, kept_matches, len(truth) - len(kept_truth), len(matches) - len(kept_matches)
+
+
 def run_case(runtime: Runtime, case: dict, dump_dir: Path | None = None) -> dict:
     example_spec = case["example"]
     width, height = runtime.size(example_spec["document"], example_spec["page"])
@@ -156,6 +191,10 @@ def run_case(runtime: Runtime, case: dict, dump_dir: Path | None = None) -> dict
         timing["verify"] += t4 - t3
         timing["warm_verify"] += t5 - t4
         truth = [{**obj, "document": document, "page": page_number} for obj in target.get("objects", [])]
+        seed_specs = [example_spec, *case.get("extra_examples", [])]
+        truth, matches, seed_truth_removed, seed_matches_removed = exclude_seed_from_page(
+            truth, matches, seed_specs, document, page_number
+        )
         all_truth.extend(truth)
         tagged = [_tag(m, document, page_number) for m in matches]
         first_run.extend(tagged)
@@ -173,6 +212,8 @@ def run_case(runtime: Runtime, case: dict, dump_dir: Path | None = None) -> dict
                 "correct": len(report["tp"]),
                 "incorrect": len(report["fp"]),
                 "missed": len(report["fn"]),
+                "seed_excluded_from_ground_truth": seed_truth_removed,
+                "seed_excluded_from_predictions": seed_matches_removed,
                 "seconds": round(t4 - t0, 2),
                 "warm_seconds": round(t5 - t4, 2),
                 "missed_notes": [t.get("note", "") for t in report["fn"]],

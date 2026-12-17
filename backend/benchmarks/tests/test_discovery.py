@@ -80,3 +80,166 @@ class DiscoveryTests(SimpleTestCase):
             sheet = Path(tmp) / "contact.png"
             rendering.contact_sheet_for_pdf(SAMPLE_PDF, sheet, page_numbers=[1, 2], dpi=40)
             self.assertTrue(sheet.exists())
+
+
+def _build_multipage_pdf(pages, width=600, height=400):
+    """Build a tiny multipage PDF: ('vector', content) or ('image', rgb, w, h)."""
+    objects = [b"<< /Type /Catalog /Pages 2 0 R >>", b""]
+    page_refs = []
+    for spec in pages:
+        if spec[0] == "vector":
+            content = spec[1].encode("latin-1")
+            page_no = len(objects) + 1
+            content_no = len(objects) + 2
+            objects.append(
+                (
+                    f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {width} {height}] "
+                    f"/Resources << /Font << /F1 {len(objects) + 3} 0 R >> >> /Contents {content_no} 0 R >>"
+                ).encode()
+            )
+            objects.append(
+                b"<< /Length " + str(len(content)).encode() + b" >>\nstream\n" + content + b"\nendstream"
+            )
+            objects.append(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+            page_refs.append(page_no)
+        else:
+            _, rgb, w, h = spec
+            page_no = len(objects) + 1
+            content_no = len(objects) + 2
+            img_no = len(objects) + 3
+            stream = f"q {width} 0 0 {height} 0 0 cm /Im0 Do Q".encode()
+            objects.append(
+                (
+                    f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {width} {height}] "
+                    f"/Resources << /XObject << /Im0 {img_no} 0 R >> >> /Contents {content_no} 0 R >>"
+                ).encode()
+            )
+            objects.append(
+                b"<< /Length " + str(len(stream)).encode() + b" >>\nstream\n" + stream + b"\nendstream"
+            )
+            objects.append(
+                (
+                    f"<< /Type /XObject /Subtype /Image /Width {w} /Height {h} "
+                    f"/ColorSpace /DeviceRGB /BitsPerComponent 8 /Length {len(rgb)} >>\nstream\n"
+                ).encode()
+                + rgb
+                + b"\nendstream"
+            )
+            page_refs.append(page_no)
+    objects[1] = (
+        f"<< /Type /Pages /Kids [{' '.join(f'{n} 0 R' for n in page_refs)}] /Count {len(page_refs)} >>"
+    ).encode()
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = [0]
+    for index, obj in enumerate(objects, start=1):
+        offsets.append(len(out))
+        out.extend(f"{index} 0 obj\n".encode())
+        out.extend(obj)
+        out.extend(b"\nendobj\n")
+    xref = len(out)
+    out.extend(f"xref\n0 {len(objects) + 1}\n".encode())
+    out.extend(b"0000000000 65535 f \n")
+    for offset in offsets[1:]:
+        out.extend(f"{offset:010d} 00000 n \n".encode())
+    out.extend(
+        f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode()
+    )
+    return bytes(out)
+
+
+def _scan_rgb(w=300, h=200):
+    buf = bytearray()
+    for y in range(h):
+        for x in range(w):
+            if y in (40, 41, 120, 121) or x in (50, 51, 200, 201):
+                buf.extend((40, 40, 40))
+            else:
+                buf.extend((150, 175, 205))
+    return bytes(buf)
+
+
+VECTOR_PLAN = (
+    "q 1 w 80 80 m 300 80 l S 80 250 m 80 80 l S 300 250 m 300 80 l S "
+    "80 250 m 300 250 l S Q\nBT /F1 10 Tf 100 300 Td (Floor plan) Tj ET"
+)
+
+
+class RenderingChannelTests(SimpleTestCase):
+    def test_red_and_blue_patch_render_as_bgr_and_png(self):
+        import cv2
+        import tempfile
+        from pathlib import Path
+
+        from benchmarks.tests.detector_helpers import build_pdf
+
+        pdf = build_pdf(
+            "1 0 0 rg 20 20 100 100 re f\n0 0 1 rg 150 20 100 100 re f\n",
+            width=300,
+            height=150,
+        )
+        image = rendering.render_page_bgr(pdf, 1, 72)
+        # OpenCV/BGR convention: red has B=0,G=0,R=255; blue has B=255,G=0,R=0.
+        self.assertEqual(tuple(int(v) for v in image[75, 30]), (0, 0, 255))
+        self.assertEqual(tuple(int(v) for v in image[75, 170]), (255, 0, 0))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "patch.png"
+            rendering.save_png(path, image)
+            decoded = cv2.imread(str(path))
+            # The PNG stores RGB for browser/PDF.js display: red is still red.
+            self.assertEqual(tuple(int(v) for v in decoded[75, 30]), (0, 0, 255))
+            self.assertEqual(tuple(int(v) for v in decoded[75, 170]), (255, 0, 0))
+            crop = rendering.crop_region_from_pdf(pdf, 1, [0.0, 0.4, 0.4, 0.9], dpi=72)
+            self.assertEqual(tuple(int(v) for v in crop[crop.shape[0] // 2, crop.shape[1] // 2]), (0, 0, 255))
+
+
+class PerPageScanEvidenceTests(SimpleTestCase):
+    def _config(self):
+        from grids.detection.config import GridDetectionConfig
+
+        return GridDetectionConfig(raster_dpi=120, ocr_enabled=False)
+
+    def _discover(self, pages):
+        with tempfile.TemporaryDirectory() as tmp:
+            private = Path(tmp) / "private"
+            private.mkdir()
+            (private / "book.pdf").write_bytes(_build_multipage_pdf(pages))
+            return discovery.discover_dataset(private, include_grid=False)
+
+    def test_six_page_vector_cad_set_is_not_a_scan(self):
+        manifest = self._discover([("vector", VECTOR_PLAN)] * 6)
+        pages = manifest["documents"][0]["pages"]
+        self.assertEqual(len(pages), 6)
+        for page in pages:
+            self.assertFalse(page["scan_evidence"]["is_scan_page"])
+            self.assertEqual(page["classification"], "vector")
+            self.assertIn("floor_plan", page["drawing_types"])
+            self.assertTrue(page["eligible_detection_regions"])
+
+    def test_long_scan_uses_per_page_evidence(self):
+        manifest = self._discover([("image", _scan_rgb(), 300, 200)] * 7)
+        pages = manifest["documents"][0]["pages"]
+        self.assertEqual(len(pages), 7)
+        for page in pages:
+            self.assertTrue(page["scan_evidence"]["is_scan_page"])
+            self.assertGreaterEqual(page["scan_evidence"]["blue_background_fraction"], 0.35)
+            self.assertIn("floor_plan", page["drawing_types"])
+
+    def test_mixed_file_classifies_each_page_on_its_own_evidence(self):
+        pages = [("vector", VECTOR_PLAN)] * 5 + [("image", _scan_rgb(), 300, 200)]
+        manifest = self._discover(pages)
+        rows = manifest["documents"][0]["pages"]
+        self.assertEqual([row["scan_evidence"]["is_scan_page"] for row in rows], [False] * 5 + [True])
+        self.assertEqual(rows[0]["classification"], "vector")
+        self.assertEqual(rows[5]["classification"], "raster")
+
+    def test_one_vector_page_in_long_book_does_not_render_other_pages(self):
+        from unittest import mock
+
+        pdf = _build_multipage_pdf([("vector", VECTOR_PLAN)] * 6)
+        with mock.patch(
+            "benchmarks.discovery._scan_visual_features",
+            side_effect=AssertionError("vector page must not need scan rendering"),
+        ):
+            info = discovery.inspect_page(pdf, 1, config=self._config(), include_grid=False)
+        self.assertFalse(info["scan_evidence"]["is_scan_page"])
+        self.assertEqual(info["classification"], "vector")
