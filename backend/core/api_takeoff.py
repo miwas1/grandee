@@ -65,6 +65,8 @@ def _run(fn):
         raise HttpError(400, str(exc))
     except takeoff.TakeoffConflict as exc:
         raise HttpError(409, str(exc))
+    except boq_service.BillIntegrityConflict as exc:
+        raise HttpError(409, str(exc))
     except takeoff.TakeoffNotFound as exc:
         raise HttpError(404, str(exc))
     except entity_service.InvalidEntity as exc:

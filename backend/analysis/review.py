@@ -14,9 +14,10 @@ from collections import defaultdict
 from django.utils import timezone
 
 from analysis.matching import bbox_iou, boxes_match, clean_bbox, entity_box
-from analysis.models import AnalysisRegion
-from core.models import BOQItem, Entity, Sheet
+from analysis.models import AnalysisRegion, AnalysisRun
+from core.models import BOQItem, Entity, Sheet, counted_entities_q
 from core.services.boq import annotated_items
+from core.services.conflicts import active_conflict_reasons
 
 # A door type or tag is never an occurrence ID; review covers opening-like
 # occurrences, the same scope as classification and bill generation.
@@ -37,6 +38,8 @@ def _scope_entities(project):
         Entity.objects.filter(
             sheet__drawing__project=project,
             entity_type__category__in=REVIEW_CATEGORIES,
+            sheet__counts_toward_quantities=True,
+            duplicate_of__isnull=True,
         )
         .select_related("sheet__drawing", "entity_type", "boq_item")
         .order_by("sheet__drawing__created_at", "sheet__page_number", "created_at", "id")
@@ -259,22 +262,15 @@ def _missing_reference_queue(
 
 
 def _entity_conflicts(entity: Entity) -> list[str]:
-    reasons: list[str] = []
-    evidence = entity.evidence if isinstance(entity.evidence, dict) else {}
-    if evidence.get("class_conflict") or evidence.get("class_conflicts"):
-        reasons.append("Detection class conflict")
-    tag = (entity.tag or "").strip().upper()
-    category = entity.entity_type.category
-    if tag:
-        if category == "door" and tag.startswith("W"):
-            reasons.append(f"Tag {entity.tag.strip()} contradicts door category")
-        elif category == "window" and tag.startswith("D"):
-            reasons.append(f"Tag {entity.tag.strip()} contradicts window category")
-    return reasons
+    return active_conflict_reasons(entity)
 
 
 def _item_has_conflicting_spec(item: BOQItem) -> bool:
     return "conflicting_specification" in (item.flags or [])
+
+
+def _item_has_scope_flag(item: BOQItem) -> bool:
+    return "override_scope_changed" in (item.flags or [])
 
 
 def _conflict_queue(entities: list[Entity], items: list[BOQItem]) -> list[dict]:
@@ -294,23 +290,35 @@ def _conflict_queue(entities: list[Entity], items: list[BOQItem]) -> list[dict]:
                 )
             )
     for item in items:
-        if not _item_has_conflicting_spec(item):
-            continue
-        linked = sorted(
-            (entity for entity in item.entities.all() if entity.verification != _REJECTED),
-            key=lambda entity: (entity.sheet.page_number, str(entity.id)),
-        )
-        sheet_id = linked[0].sheet_id if linked else None
-        out.append(
-            _item(
-                item=item,
-                sheet_id=sheet_id,
-                reason="Bill row flagged conflicting specification",
-                label=f"{item.code} {item.description}".strip() or "Bill row",
-                item_code=item.code,
-                flags=list(item.flags or []),
+        if _item_has_conflicting_spec(item):
+            linked = sorted(
+                (entity for entity in item.entities.all() if entity.verification != _REJECTED),
+                key=lambda entity: (entity.sheet.page_number, str(entity.id)),
             )
-        )
+            sheet_id = linked[0].sheet_id if linked else None
+            out.append(
+                _item(
+                    item=item,
+                    sheet_id=sheet_id,
+                    reason="Bill row flagged conflicting specification",
+                    label=f"{item.code} {item.description}".strip() or "Bill row",
+                    item_code=item.code,
+                    flags=list(item.flags or []),
+                )
+            )
+        elif _item_has_scope_flag(item):
+            out.append(
+                _item(
+                    item=item,
+                    reason=(
+                        "Manual quantity override is affected by a sheet scope change; "
+                        "review and re-confirm the row."
+                    ),
+                    label=f"{item.code} {item.description}".strip() or "Bill row",
+                    item_code=item.code,
+                    flags=list(item.flags or []),
+                )
+            )
     return out
 
 
@@ -320,12 +328,34 @@ def _boxes_intersect(first: list[float], second: list[float]) -> bool:
     return (ix1 - ix0) > 1e-12 and (iy1 - iy0) > 1e-12
 
 
-def _region_queues(project) -> tuple[list[dict], list[dict]]:
+def _active_regions(project) -> list[AnalysisRegion]:
+    """Regions from the latest non-cancelled/non-failed run per sheet."""
+    excluded_statuses = [AnalysisRun.Status.CANCELLED, AnalysisRun.Status.FAILED]
     regions = list(
         AnalysisRegion.objects.filter(run__project=project)
-        .select_related("sheet")
-        .order_by("sheet__drawing__created_at", "sheet__page_number", "created_at", "id")
+        .exclude(run__status__in=excluded_statuses)
+        .select_related("sheet", "run")
+        .order_by("-run__created_at", "-run__id", "created_at", "id")
     )
+    latest_run_by_sheet: dict = {}
+    for region in regions:
+        latest_run_by_sheet.setdefault(region.sheet_id, region.run_id)
+    active = [
+        region for region in regions if region.run_id == latest_run_by_sheet[region.sheet_id]
+    ]
+    active.sort(
+        key=lambda region: (
+            region.sheet.drawing.created_at,
+            region.sheet.page_number,
+            region.created_at,
+            str(region.id),
+        )
+    )
+    return active
+
+
+def _region_queues(project) -> tuple[list[dict], list[dict]]:
+    regions = _active_regions(project)
     region_items: list[dict] = []
     empty_cells: list[dict] = []
     unreviewed = [region for region in regions if region.status == AnalysisRegion.Status.UNREVIEWED]
@@ -333,7 +363,11 @@ def _region_queues(project) -> tuple[list[dict], list[dict]]:
     boxes_by_sheet: dict = defaultdict(list)
     if sheet_ids:
         for entity in (
-            Entity.objects.filter(sheet_id__in=sheet_ids)
+            Entity.objects.filter(
+                sheet_id__in=sheet_ids,
+                entity_type__category__in=REVIEW_CATEGORIES,
+                duplicate_of__isnull=True,
+            )
             .exclude(verification=_REJECTED)
             .select_related("sheet")
         ):
@@ -581,11 +615,14 @@ def _completion(project, entities: list[Entity]) -> dict:
         if entity.verification in counts:
             counts[entity.verification] += 1
     total = sum(counts.values())
-    regions = AnalysisRegion.objects.filter(run__project=project)
-    regions_total = regions.count()
-    regions_reviewed = regions.filter(
-        status__in=[AnalysisRegion.Status.REVIEWED, AnalysisRegion.Status.NO_ENTITIES]
-    ).count()
+    active_regions = _active_regions(project)
+    regions_total = len(active_regions)
+    regions_reviewed = sum(
+        1
+        for region in active_regions
+        if region.status
+        in (AnalysisRegion.Status.REVIEWED, AnalysisRegion.Status.NO_ENTITIES)
+    )
     percent = (
         round((counts["verified"] + counts["rejected"]) / total * 100, 2) if total else 0.0
     )
@@ -638,22 +675,28 @@ def reviewed_export_blockers(project) -> list[str]:
     counting = list(
         Entity.objects.filter(
             sheet__drawing__project=project,
-            sheet__counts_toward_quantities=True,
             entity_type__category__in=REVIEW_CATEGORIES,
         )
-        .exclude(verification=_REJECTED)
+        .filter(counted_entities_q(""))
         .select_related("sheet", "entity_type")
     )
     unverified = [entity for entity in counting if entity.verification == _UNVERIFIED]
     if unverified:
+        labels = ", ".join(
+            f"{entity.entity_type.code} {entity.reference} on {entity.sheet.display_name}"
+            for entity in unverified[:5]
+        )
+        more = f" and {len(unverified) - 5} more" if len(unverified) > 5 else ""
         reasons.append(
             f"{len(unverified)} unverified counting occurrence(s) remain on sheets that "
-            "count toward quantities."
+            f"count toward quantities ({labels}{more})."
         )
     items = _project_items(project)
     bad_rows = [item for item in items if item.verification_state in ("unverified", "stale")]
     if bad_rows:
-        labels = ", ".join((item.code or str(item.id)[:8]) for item in bad_rows[:10])
+        labels = ", ".join(
+            f"{item.code or str(item.id)[:8]} ({item.verification_state})" for item in bad_rows[:10]
+        )
         more = f" and {len(bad_rows) - 10} more" if len(bad_rows) > 10 else ""
         reasons.append(
             f"{len(bad_rows)} bill row(s) are unverified or stale ({labels}{more})."
@@ -661,8 +704,20 @@ def reviewed_export_blockers(project) -> list[str]:
     conflict_entities = [entity for entity in counting if _entity_conflicts(entity)]
     conflict_rows = [item for item in items if _item_has_conflicting_spec(item)]
     if conflict_entities or conflict_rows:
+        parts: list[str] = []
+        for entity in conflict_entities[:5]:
+            parts.append(
+                f"{entity.entity_type.code} {entity.reference} on "
+                f"{entity.sheet.display_name}: {'; '.join(_entity_conflicts(entity))}"
+            )
+        if len(conflict_entities) > 5:
+            parts.append(f"and {len(conflict_entities) - 5} more occurrence(s)")
+        for item in conflict_rows[:5]:
+            parts.append(f"bill row {item.code or str(item.id)[:8]} flagged conflicting specification")
+        if len(conflict_rows) > 5:
+            parts.append(f"and {len(conflict_rows) - 5} more bill row(s)")
         reasons.append(
             f"{len(conflict_entities)} occurrence(s) and {len(conflict_rows)} bill row(s) "
-            "have open classification conflicts."
+            "have open classification conflicts: " + "; ".join(parts) + "."
         )
     return reasons

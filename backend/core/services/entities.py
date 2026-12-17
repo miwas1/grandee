@@ -73,6 +73,8 @@ def entity_payload(entity: Entity) -> dict:
         "subtype": entity.subtype,
         "attributes": entity.attributes or {},
         "evidence": entity.evidence or {},
+        "latest_evidence": entity.latest_evidence or {},
+        "conflict_resolution": entity.conflict_resolution or {},
         "detection_key": entity.detection_key,
         "analysis_run_id": str(entity.analysis_run_id) if entity.analysis_run_id else None,
         "duplicate_of_id": str(entity.duplicate_of_id) if entity.duplicate_of_id else None,
@@ -313,6 +315,7 @@ def update_entity(
     project = entity.sheet.drawing.project
     before = history.entity_snapshot(entity)
     previous_item_id = entity.boq_item_id
+    old_x, old_y = entity.x, entity.y
     changed = False
 
     if entity_type is not None and entity_type.id != entity.entity_type_id:
@@ -371,6 +374,31 @@ def update_entity(
     if bbox is not ...:
         entity.bbox = check_bbox(bbox)
         changed = True
+    elif (
+        point_marker
+        and entity.bbox
+        and len(entity.bbox) == 4
+        and old_x is not None
+        and old_y is not None
+        and entity.x is not None
+        and entity.y is not None
+        and (entity.x != old_x or entity.y != old_y)
+    ):
+        # Moving a marker translates its stored symbol boundary by the same
+        # delta so marker and bounding geometry stay synchronised.
+        dx = entity.x - old_x
+        dy = entity.y - old_y
+        moved = [
+            min(1.0, max(0.0, round(value + delta, 6)))
+            for value, delta in (
+                (entity.bbox[0], dx),
+                (entity.bbox[1], dy),
+                (entity.bbox[2], dx),
+                (entity.bbox[3], dy),
+            )
+        ]
+        if moved[2] > moved[0] and moved[3] > moved[1]:
+            entity.bbox = moved
     if verification is not None:
         if verification not in Entity.Verification.values:
             raise InvalidEntity("Unknown verification state.")
@@ -398,6 +426,18 @@ def update_entity(
         entity.boq_assignment = _check_assignment(
             boq_assignment if entity.boq_item_id else Entity.BoqAssignment.NONE
         )
+        changed = True
+
+    # An explicit reclassification or confirmation resolves a detection/tag
+    # conflict for the current evidence version only.
+    from core.services import conflicts as conflict_service
+
+    if entity_type is not None and str(entity_type.id) != before.get("entity_type_id"):
+        if conflict_service.record_resolution(entity, "reclassify"):
+            changed = True
+    if verification == Entity.Verification.VERIFIED and conflict_service.record_resolution(
+        entity, "confirm"
+    ):
         changed = True
 
     after = history.entity_snapshot(entity)
@@ -457,6 +497,12 @@ def update_entity(
             current_text = str(entity.boq_item_id)
             if current_text not in affected:
                 affected.append(current_text)
+        if previous_item_id or entity.boq_item_id:
+            from core.services import boq as boq_service
+
+            boq_service.assert_items_non_negative(
+                affected + [previous_item_id], boq_service.BillIntegrityConflict
+            )
         entity._takeoff_affected_item_ids = affected
     return entity
 
@@ -467,6 +513,10 @@ def delete_entity(entity: Entity) -> dict:
     before = history.entity_snapshot(entity)
     item_id = entity.boq_item_id
     entity.delete()
+    if item_id:
+        from core.services import boq as boq_service
+
+        boq_service.assert_items_non_negative([item_id], boq_service.BillIntegrityConflict)
     history.record(
         project,
         "entity.delete",

@@ -30,10 +30,43 @@ QUANTITY = Decimal("0.001")
 def counted_entities_q(prefix: str = "entities__") -> models.Q:
     """Filter for linked occurrences that count toward a bill row quantity.
 
+    Count eligibility is one rule shared by BOQ totals, breakdowns, review
+    approval state and the Excel workbook:
+
+    * the occurrence is not rejected (rejected links stay as evidence);
+    * the occurrence is not a duplicate absorbed by another occurrence;
+    * its sheet is marked ``counts_toward_quantities`` (a superseded revision
+      or enlarged detail stays linked as evidence but never inflates a count).
+
     Use as ``Count("entities", filter=counted_entities_q())`` (or with
-    ``prefix=""`` on an Entity queryset). Rejected occurrences never count.
+    ``prefix=""`` on an Entity queryset). Reviewed-export checks add the
+    separate requirement that the occurrence is verified.
     """
-    return ~models.Q(**{f"{prefix}verification": "rejected"})
+    return (
+        models.Q(**{f"{prefix}sheet__counts_toward_quantities": True})
+        & ~models.Q(**{f"{prefix}verification": "rejected"})
+        & models.Q(**{f"{prefix}duplicate_of__isnull": True})
+    )
+
+
+def verified_counted_entities_q(prefix: str = "entities__") -> models.Q:
+    """Counted occurrences that are also verified (reviewed-export eligibility)."""
+    return counted_entities_q(prefix) & models.Q(**{f"{prefix}verification": "verified"})
+
+
+def is_counted_entity(entity: "Entity") -> bool:
+    """Python-side twin of :func:`counted_entities_q` for loaded entities."""
+    if entity.verification == Entity.Verification.REJECTED:
+        return False
+    if entity.duplicate_of_id is not None:
+        return False
+    sheet = getattr(entity, "sheet", None)
+    return bool(sheet is not None and sheet.counts_toward_quantities)
+
+
+def is_reviewed_eligible_entity(entity: "Entity") -> bool:
+    """A counted occurrence is ready for a reviewed issue only when verified."""
+    return is_counted_entity(entity) and entity.verification == Entity.Verification.VERIFIED
 
 
 def drawing_upload_path(instance: "Drawing", filename: str) -> str:
@@ -56,6 +89,8 @@ class Project(TimeStampedModel):
     client_name = models.CharField(max_length=200, blank=True, default="")
     location = models.CharField(max_length=200, blank=True, default="")
     currency = models.CharField(max_length=3, default="NGN")
+    # Explicit consent for any live AI call on this project. Off by default.
+    ai_enabled = models.BooleanField(default=False)
 
     class Meta:
         ordering = ["-updated_at"]
@@ -210,8 +245,15 @@ class Entity(TimeStampedModel):
     # {name: {"value": str, "confirmed": bool, "source": str, ...}}; unknown
     # names and keys are preserved verbatim.
     attributes = models.JSONField(default=dict, blank=True)
-    # Detection evidence summary (detector, method, raw_score, ...).
+    # Original detection evidence summary (detector, method, raw_score, ...).
+    # Kept immutable after creation so later re-analysis cannot rewrite what
+    # the detector originally saw. Later re-analysis evidence is stored in
+    # ``latest_evidence`` with its own candidate/run version.
     evidence = models.JSONField(default=dict, blank=True)
+    latest_evidence = models.JSONField(default=dict, blank=True)
+    # Explicit persisted reviewer decision resolving a class/tag conflict,
+    # linked to the evidence version it resolved.
+    conflict_resolution = models.JSONField(default=dict, blank=True)
     detection_key = models.CharField(max_length=64, blank=True, default="", db_index=True)
     # String reference: core never imports the analysis app.
     analysis_run = models.ForeignKey(
@@ -263,6 +305,13 @@ class BOQSection(models.Model):
 
     class Meta:
         ordering = ["sort_order", "created_at"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["project", "generated_category"],
+                condition=~models.Q(generated_category=""),
+                name="unique_generated_section_per_category",
+            )
+        ]
 
     def __str__(self) -> str:
         return self.title
@@ -312,21 +361,37 @@ class BOQItem(TimeStampedModel):
     class Meta:
         ordering = ["sort_order", "created_at"]
         indexes = [models.Index(fields=["section"])]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["section", "group_key"],
+                condition=models.Q(origin="generated") & ~models.Q(group_key=""),
+                name="unique_generated_group_per_section",
+            )
+        ]
 
     @property
     def linked_count(self) -> int:
-        """Linked occurrences that count: every link except rejected ones."""
+        """Linked occurrences that count under :func:`counted_entities_q`."""
         # ``linked_total`` is set by BOQ queries that annotate the count, so a
         # full bill can be priced without loading every occurrence. Annotations
-        # must use :func:`counted_entities_q` so rejected links never count.
+        # must use :func:`counted_entities_q` so excluded/rejected links never
+        # count.
         annotated = self.__dict__.get("linked_total")
         if annotated is not None:
             return annotated
-        return self.entities.exclude(verification=Entity.Verification.REJECTED).count()
+        return self.entities.filter(counted_entities_q("")).count()
+
+    @property
+    def raw_derived_quantity(self) -> Decimal:
+        """Unique counted occurrences plus the explicit adjustment (may be < 0)."""
+        return (Decimal(self.linked_count) + self.quantity_adjustment).quantize(QUANTITY)
 
     @property
     def derived_quantity(self) -> Decimal:
-        return (Decimal(self.linked_count) + self.quantity_adjustment).quantize(QUANTITY)
+        # A bill quantity is never negative. Mutations that would drive it
+        # below zero are refused; this clamp is the defensive last line for
+        # legacy rows or direct database edits.
+        return max(Decimal("0.000"), self.raw_derived_quantity)
 
     @property
     def effective_quantity(self) -> Decimal:
@@ -411,3 +476,150 @@ class HistoryEntry(models.Model):
     class Meta:
         ordering = ["-id"]
         indexes = [models.Index(fields=["project", "undone"])]
+
+
+# ---------------------------------------------------------------------------
+# Day 4 (feature-flagged): walls, host openings and typed BOQ links
+# ---------------------------------------------------------------------------
+class WallRun(TimeStampedModel):
+    """A manually confirmed wall path with stable sheet-revision evidence.
+
+    The wall is a derived measurement object, not a bill row. Its points are
+    copied from the traced wall occurrence (whose UUID stays the occurrence
+    identity) so later edits to the occurrence cannot silently move a
+    confirmed measurement. ``length_m`` and ``height_m`` are typed confirmed
+    dimensions; a missing dimension stays ``None`` (pending), never zero.
+    """
+
+    class Status(models.TextChoices):
+        DRAFT = "draft", "Draft"
+        CONFIRMED = "confirmed", "Confirmed"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    sheet = models.ForeignKey(Sheet, on_delete=models.CASCADE, related_name="wall_runs")
+    source_entity = models.ForeignKey(
+        Entity,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="wall_runs",
+    )
+    label = models.CharField(max_length=100, blank=True, default="")
+    points = models.JSONField(default=list, blank=True)
+    sheet_revision = models.CharField(max_length=50, blank=True, default="")
+    drawing_sha256 = models.CharField(max_length=64, blank=True, default="")
+    location_evidence = models.JSONField(default=dict, blank=True)
+    length_m = models.DecimalField(max_digits=12, decimal_places=3, null=True, blank=True)
+    height_m = models.DecimalField(max_digits=12, decimal_places=3, null=True, blank=True)
+    thickness_m = models.DecimalField(max_digits=12, decimal_places=3, default=Decimal("0.100"))
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.DRAFT)
+    confirmed_at = models.DateTimeField(null=True, blank=True)
+    confirmed_by = models.CharField(max_length=120, blank=True, default="")
+    split_from = models.ForeignKey(
+        "self", null=True, blank=True, on_delete=models.SET_NULL, related_name="splits"
+    )
+    metadata = models.JSONField(default=dict, blank=True)
+
+    class Meta:
+        ordering = ["created_at", "id"]
+        indexes = [
+            models.Index(fields=["sheet", "status"]),
+            models.Index(fields=["source_entity"]),
+        ]
+
+    @property
+    def reference(self) -> str:
+        return self.label.strip() or str(self.id)[:8]
+
+
+class OpeningHost(TimeStampedModel):
+    """A physical opening occurrence hosted by a wall run.
+
+    Hosting is a relationship only: it never creates another occurrence and
+    never increases the door/window count. The occurrence UUID is kept both as
+    a live FK and as an immutable ``occurrence_id`` snapshot.
+    """
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    wall_run = models.ForeignKey(WallRun, on_delete=models.CASCADE, related_name="opening_hosts")
+    opening_entity = models.ForeignKey(
+        Entity,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="opening_hosts",
+    )
+    occurrence_id = models.UUIDField(db_index=True)
+    opening_category = models.CharField(max_length=20, blank=True, default="")
+    opening_tag = models.CharField(max_length=40, blank=True, default="")
+    sheet_revision = models.CharField(max_length=50, blank=True, default="")
+    location_evidence = models.JSONField(default=dict, blank=True)
+    affects_faces = models.JSONField(default=list, blank=True)
+
+    class Meta:
+        ordering = ["created_at", "id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["wall_run", "occurrence_id"],
+                name="unique_opening_host_per_wall",
+            )
+        ]
+
+
+class BOQEntityLink(TimeStampedModel):
+    """Typed link between a bill row and an occurrence (additive to Entity.boq_item).
+
+    ``role`` separates integer count contributions from wall/room measurements
+    and finish deductions; ``face`` identifies the wall face and ``scope`` the
+    context. Uniqueness is enforced per contribution role, so one door can
+    affect several finishes (different items/roles/faces) without becoming
+    several doors. The legacy ``Entity.boq_item`` FK stays authoritative until
+    migration parity is proven.
+    """
+
+    class Role(models.TextChoices):
+        COUNT = "count", "Physical occurrence count"
+        MEASUREMENT = "measurement", "Measured quantity"
+        DEDUCTION = "deduction", "Opening deduction"
+
+    class Face(models.TextChoices):
+        NONE = "", "Not face-specific"
+        A = "a", "Face A"
+        B = "b", "Face B"
+        BOTH = "both", "Both faces"
+
+    class Scope(models.TextChoices):
+        SHEET = "sheet", "Sheet"
+        WALL = "wall", "Wall run"
+        ROOM = "room", "Room"
+        PROJECT = "project", "Project"
+
+    class Origin(models.TextChoices):
+        MANUAL = "manual", "Manual"
+        BACKFILL = "backfill", "Backfilled from legacy FK"
+        DERIVED = "derived", "Derived from confirmed measurement"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    item = models.ForeignKey(BOQItem, on_delete=models.CASCADE, related_name="entity_links")
+    occurrence = models.ForeignKey(Entity, on_delete=models.CASCADE, related_name="boq_links")
+    role = models.CharField(max_length=20, choices=Role.choices, default=Role.COUNT)
+    face = models.CharField(max_length=10, choices=Face.choices, blank=True, default=Face.NONE)
+    scope = models.CharField(max_length=20, choices=Scope.choices, default=Scope.SHEET)
+    wall_run = models.ForeignKey(
+        WallRun, null=True, blank=True, on_delete=models.SET_NULL, related_name="boq_links"
+    )
+    origin = models.CharField(max_length=20, choices=Origin.choices, default=Origin.MANUAL)
+    metadata = models.JSONField(default=dict, blank=True)
+
+    class Meta:
+        ordering = ["created_at", "id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["item", "occurrence", "role", "face", "scope"],
+                name="unique_boq_entity_link_role",
+            )
+        ]
+        indexes = [
+            models.Index(fields=["item", "role"]),
+            models.Index(fields=["occurrence", "role"]),
+        ]

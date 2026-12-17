@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import uuid
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
 from django.db import transaction
 from django.db.models import Count, Prefetch, Q
@@ -12,7 +12,9 @@ from core.models import (
     BOQItem,
     BOQSection,
     Entity,
+    MONEY,
     Project,
+    QUANTITY,
     QuantityAdjustment,
     counted_entities_q,
 )
@@ -25,6 +27,10 @@ class LinkConflict(Exception):
 
 class InvalidBillValue(Exception):
     """A caller supplied an unusable quantity, rate or reason."""
+
+
+class BillIntegrityConflict(Exception):
+    """An operation would leave the bill in an invalid state (409)."""
 
 
 def money_str(value: Decimal | None) -> str | None:
@@ -92,6 +98,50 @@ def parse_override(raw) -> Decimal | None:
     return parse_decimal(raw, "Override quantity", allow_negative=False)
 
 
+def negative_quantity_conflicts(item_ids) -> list[str]:
+    """Explain bill rows whose derived quantity would be negative.
+
+    Uses :attr:`BOQItem.raw_derived_quantity` so the defensive clamp in
+    ``derived_quantity`` cannot hide an inconsistent adjustment.
+    """
+    ids = [value for value in item_ids if value]
+    if not ids:
+        return []
+    reasons: list[str] = []
+    for item in annotated_items(BOQItem.objects.filter(id__in=ids)).order_by(
+        "section__sort_order", "sort_order", "code", "id"
+    ):
+        raw = item.raw_derived_quantity
+        if raw < 0:
+            label = item.code or str(item.id)[:8]
+            reasons.append(
+                f"Bill row {label} would have a negative quantity ({raw.normalize()}: "
+                f"{item.linked_count} counted occurrence(s) with an adjustment of "
+                f"{item.quantity_adjustment}). Reduce the negative adjustment first."
+            )
+    return reasons
+
+
+def assert_items_non_negative(item_ids, exc_factory=InvalidBillValue) -> None:
+    reasons = negative_quantity_conflicts(item_ids)
+    if reasons:
+        raise exc_factory(" ".join(reasons))
+
+
+def invalidate_items(item_ids, *, force: bool = False) -> list[str]:
+    """Invalidate verification on affected rows; returns rows actually cleared."""
+    cleared: list[str] = []
+    for item in annotated_items(BOQItem.objects.filter(id__in=[v for v in item_ids if v])):
+        if force and item.verified_at is not None:
+            item.verified_at = None
+            item.verified_quantity = None
+            item.save(update_fields=["verified_at", "verified_quantity", "updated_at"])
+            cleared.append(str(item.id))
+        elif item.invalidate_verification():
+            cleared.append(str(item.id))
+    return cleared
+
+
 def adjustment_payload(adj: QuantityAdjustment) -> dict:
     return {
         "id": str(adj.id),
@@ -111,14 +161,22 @@ _REJECTED = Entity.Verification.REJECTED
 def count_annotations(prefix: str = "entities") -> dict:
     """Filtered counts for annotating a BOQItem queryset in one query.
 
-    ``linked_total`` counts every link except rejected ones (the quantity
-    rule); confirmed/pending/rejected split it by verification.
+    ``linked_total`` counts eligible occurrences under
+    :func:`counted_entities_q`; confirmed/pending split that same eligible set
+    by verification. Rejected links are listed separately as evidence.
     """
+    counted = counted_entities_q(f"{prefix}__")
+    excluded = ~Q(**{f"{prefix}__verification": _REJECTED}) & ~counted
     return {
-        "linked_total": Count(prefix, filter=counted_entities_q(f"{prefix}__")),
-        "confirmed_total": Count(prefix, filter=Q(**{f"{prefix}__verification": _VERIFIED})),
-        "pending_total": Count(prefix, filter=Q(**{f"{prefix}__verification": _UNVERIFIED})),
+        "linked_total": Count(prefix, filter=counted),
+        "confirmed_total": Count(
+            prefix, filter=counted & Q(**{f"{prefix}__verification": _VERIFIED})
+        ),
+        "pending_total": Count(
+            prefix, filter=counted & Q(**{f"{prefix}__verification": _UNVERIFIED})
+        ),
         "rejected_total": Count(prefix, filter=Q(**{f"{prefix}__verification": _REJECTED})),
+        "excluded_total": Count(prefix, filter=excluded),
     }
 
 
@@ -137,9 +195,10 @@ def verification_counts(item: BOQItem) -> dict[str, int]:
             "pending": data["pending_total"],
             "rejected": data["rejected_total"],
         }
+    counted = counted_entities_q("")
     totals = item.entities.aggregate(
-        confirmed=Count("id", filter=Q(verification=_VERIFIED)),
-        pending=Count("id", filter=Q(verification=_UNVERIFIED)),
+        confirmed=Count("id", filter=counted & Q(verification=_VERIFIED)),
+        pending=Count("id", filter=counted & Q(verification=_UNVERIFIED)),
         rejected=Count("id", filter=Q(verification=_REJECTED)),
     )
     return {key: totals[key] or 0 for key in ("confirmed", "pending", "rejected")}
@@ -147,6 +206,11 @@ def verification_counts(item: BOQItem) -> dict[str, int]:
 
 def item_payload(item: BOQItem) -> dict:
     counts = verification_counts(item)
+    excluded_count = item.__dict__.get("excluded_total")
+    if excluded_count is None:
+        excluded_count = item.entities.filter(
+            ~Q(verification=_REJECTED) & ~counted_entities_q("")
+        ).count()
     return {
         "id": str(item.id),
         "section_id": str(item.section_id),
@@ -175,6 +239,7 @@ def item_payload(item: BOQItem) -> dict:
         "confirmed_count": counts["confirmed"],
         "pending_count": counts["pending"],
         "rejected_count": counts["rejected"],
+        "excluded_count": excluded_count,
     }
 
 
@@ -331,6 +396,10 @@ def update_item(
     elif override_reason is not None and item.override_quantity is not None and override_reason.strip():
         item.override_reason = override_reason.strip()
 
+    if override_changes and "override_scope_changed" in (item.flags or []):
+        # An explicit override edit is the reviewer's fresh decision.
+        item.flags = [flag for flag in item.flags if flag != "override_scope_changed"]
+
     after = history.item_snapshot(item)
     if after == before:
         return item
@@ -409,23 +478,24 @@ def link_entities(item: BOQItem, entity_ids: list[str]) -> tuple[list[Entity], l
     return linked, entities
 
 
+@transaction.atomic
 def unlink_entities(item: BOQItem, entity_ids: list[str]) -> list[Entity]:
     project = item.section.project
     entities = list(Entity.objects.filter(id__in=parse_entity_ids(entity_ids), boq_item=item))
-    with transaction.atomic():
-        for entity in entities:
-            before = history.entity_snapshot(entity)
-            entity.boq_item = None
-            entity.boq_assignment = Entity.BoqAssignment.NONE
-            entity.save(update_fields=["boq_item", "boq_assignment", "updated_at"])
-            history.record(
-                project,
-                "bill.unlink",
-                entity_before=before,
-                entity_after=history.entity_snapshot(entity),
-            )
-        if entities:
-            item.invalidate_verification()
+    for entity in entities:
+        before = history.entity_snapshot(entity)
+        entity.boq_item = None
+        entity.boq_assignment = Entity.BoqAssignment.NONE
+        entity.save(update_fields=["boq_item", "boq_assignment", "updated_at"])
+        history.record(
+            project,
+            "bill.unlink",
+            entity_before=before,
+            entity_after=history.entity_snapshot(entity),
+        )
+    if entities:
+        assert_items_non_negative([item.id], BillIntegrityConflict)
+        item.invalidate_verification()
     return entities
 
 
@@ -434,21 +504,123 @@ def verify_item(item: BOQItem) -> BOQItem:
     return item
 
 
+def _projected_effective(item: BOQItem, entities: list, sheet_id, new_value: bool) -> Decimal:
+    """Effective quantity if ``sheet_id`` had counts_toward_quantities=new_value."""
+    linked = 0
+    for entity in entities:
+        if entity.verification == _REJECTED or entity.duplicate_of_id is not None:
+            continue
+        counts = new_value if entity.sheet_id == sheet_id else entity.sheet.counts_toward_quantities
+        if counts:
+            linked += 1
+    if item.override_quantity is not None:
+        return item.override_quantity.quantize(QUANTITY)
+    raw = (Decimal(linked) + item.quantity_adjustment).quantize(QUANTITY)
+    return max(Decimal("0.000"), raw)
+
+
+def sheet_scope_preview(sheet, new_value: bool) -> dict:
+    """Affected bill rows and their before/after quantities for a scope toggle."""
+    from core.models import is_counted_entity
+
+    sheet_entity_items = list(
+        Entity.objects.filter(sheet=sheet, boq_item__isnull=False)
+        .values_list("boq_item_id", flat=True)
+        .distinct()
+    )
+    item_ids = sorted({value for value in sheet_entity_items if value})
+    # All linked occurrences of the affected rows (not only those on this
+    # sheet) are needed to project the quantity after the scope change.
+    entities = list(
+        Entity.objects.filter(boq_item_id__in=item_ids)
+        .select_related("sheet", "boq_item__section")
+        .order_by("id")
+    )
+    items = {
+        item.id: item
+        for item in annotated_items(BOQItem.objects.filter(id__in=item_ids)).select_related(
+            "section"
+        )
+    }
+    entities_by_item: dict = {}
+    for entity in entities:
+        entities_by_item.setdefault(entity.boq_item_id, []).append(entity)
+    rows: list[dict] = []
+    for item_id in sorted(item_ids, key=lambda value: (items[value].section.sort_order, items[value].sort_order, str(value))):
+        item = items[item_id]
+        before_effective = item.effective_quantity
+        after_effective = _projected_effective(item, entities_by_item[item_id], sheet.id, new_value)
+        before_amount = (
+            (item.rate * before_effective).quantize(MONEY, rounding=ROUND_HALF_UP)
+            if item.rate is not None
+            else None
+        )
+        after_amount = (
+            (item.rate * after_effective).quantize(MONEY, rounding=ROUND_HALF_UP)
+            if item.rate is not None
+            else None
+        )
+        counted_before = sum(
+            1 for entity in entities_by_item[item_id] if is_counted_entity(entity)
+        )
+        counted_after = sum(
+            1
+            for entity in entities_by_item[item_id]
+            if entity.verification != _REJECTED
+            and entity.duplicate_of_id is None
+            and (new_value if entity.sheet_id == sheet.id else entity.sheet.counts_toward_quantities)
+        )
+        rows.append(
+            {
+                "item_id": str(item.id),
+                "code": item.code,
+                "description": item.description,
+                "unit": item.unit,
+                "linked_before": counted_before,
+                "linked_after": counted_after,
+                "effective_before": quantity_str(before_effective),
+                "effective_after": quantity_str(after_effective),
+                "amount_before": money_str(before_amount),
+                "amount_after": money_str(after_amount),
+                "amount_delta": money_str(after_amount - before_amount)
+                if before_amount is not None and after_amount is not None
+                else None,
+                "overridden": item.override_quantity is not None,
+                "will_invalidate_verification": item.verified_at is not None,
+                "negative": after_effective < 0,
+            }
+        )
+    return {
+        "sheet_id": str(sheet.id),
+        "sheet_label": sheet.display_name,
+        "current": sheet.counts_toward_quantities,
+        "proposed": bool(new_value),
+        "affected_item_ids": [row["item_id"] for row in rows],
+        "items": rows,
+    }
+
+
 def item_summary(item: BOQItem) -> dict:
     """Sheet-by-sheet breakdown used by the bill selection panel.
 
-    Only counting (non-rejected) occurrences appear in the per-sheet counts;
-    rejected ones stay linked as evidence and are listed separately.
+    Only counted occurrences appear in the per-sheet counts; rejected and
+    excluded-sheet links stay visible as evidence and are listed separately.
     """
+    from core.models import is_counted_entity
+
     entities = (
         item.entities.select_related("sheet__drawing", "entity_type")
         .order_by("sheet__drawing__created_at", "sheet__page_number", "created_at")
     )
     counts: dict[str, dict] = {}
     rejected_ids: list[str] = []
+    excluded_ids: list[str] = []
     for entity in entities:
         if entity.verification == _REJECTED:
             rejected_ids.append(str(entity.id))
+            continue
+        if not is_counted_entity(entity):
+            excluded_ids.append(str(entity.id))
             continue
         sheet = entity.sheet
         key = str(sheet.id)
@@ -478,5 +650,7 @@ def item_summary(item: BOQItem) -> dict:
         "sheets": list(counts.values()),
         "rejected_count": len(rejected_ids),
         "rejected_entity_ids": rejected_ids,
+        "excluded_count": len(excluded_ids),
+        "excluded_entity_ids": excluded_ids,
         "last_updated": timezone.now().isoformat(),
     }

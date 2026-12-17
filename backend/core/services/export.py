@@ -21,10 +21,11 @@ from decimal import Decimal
 
 from django.utils import timezone
 from openpyxl import Workbook
+from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
-from core.models import Project
+from core.models import Project, is_counted_entity
 from core.services.boq import project_boq
 
 HEADER_FILL = PatternFill("solid", fgColor="1F2937")
@@ -39,8 +40,12 @@ QTY_FORMAT = "#,##0.###"
 REF_VERIFICATION_COL = get_column_letter(14)  # N: Entity verification
 REF_SHEET_ID_COL = get_column_letter(29)  # AC: Sheet ID
 REF_ITEM_ID_COL = get_column_letter(31)  # AE: Bill row ID
+REF_SHEET_COUNTS_COL = get_column_letter(32)  # AF: Sheet counts toward quantities
+REF_COUNTS_IN_QTY_COL = get_column_letter(33)  # AG: Counts in quantity
+REF_LAST_COL = get_column_letter(33)  # AG: every evidence column
 # BOQ column holding the stable bill row UUID.
 BOQ_ITEM_ID_COL = get_column_letter(19)  # S: Item ID
+_RISKY_TEXT_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 
 MODES = ("draft", "reviewed")
 
@@ -51,11 +56,36 @@ def _natural(label: str) -> tuple:
     return (head, int(tail)) if tail.isdigit() else (label or "", 0)
 
 
-def _literal(cell) -> None:
-    """Force user-supplied text to stay literal, never a formula."""
-    if cell.value is None:
-        cell.value = ""
+def _apply_literal(cell, raw) -> None:
+    """Write user text as a safe literal cell (see :func:`_literal_cell`)."""
+    value = raw
+    if value is None:
+        value = ""
+    elif not isinstance(value, str):
+        value = str(value)
+    value = ILLEGAL_CHARACTERS_RE.sub("", value)
+    cell.value = value
     cell.data_type = "s"
+    if value.startswith(_RISKY_TEXT_PREFIXES):
+        cell.quotePrefix = True
+
+
+def _literal(cell) -> None:
+    """Force user-supplied text to stay literal, never a formula.
+
+    XML-illegal control characters are stripped (they otherwise make openpyxl
+    raise and return HTTP 500) and cells whose text starts with a formula-like
+    character are marked with Excel's ``quotePrefix`` so re-editing cannot
+    activate them as formulas.
+    """
+    _apply_literal(cell, cell.value)
+
+
+def _literal_cell(sheet, *, row: int, column: int, value):
+    """Create a cell from untrusted text without openpyxl validating raw XML first."""
+    cell = sheet.cell(row=row, column=column)
+    _apply_literal(cell, value)
+    return cell
 
 
 def _style_header(row, width: int) -> None:
@@ -83,8 +113,13 @@ def _reference_countifs(
     item_cell: str,
     sheet_cell: str | None = None,
     verification: str,
+    require_counting_sheet: bool = True,
 ) -> str:
-    """Build a COUNTIFS over the References (evidence) sheet."""
+    """Build a COUNTIFS over the References (evidence) sheet.
+
+    Count eligibility always requires the occurrence's sheet to count toward
+    quantities; rejected occurrences never match ``<>rejected``.
+    """
     parts = [
         f"References!${REF_ITEM_ID_COL}${range_start}:${REF_ITEM_ID_COL}${range_end}",
         item_cell,
@@ -94,6 +129,11 @@ def _reference_countifs(
             f"References!${REF_SHEET_ID_COL}${range_start}:${REF_SHEET_ID_COL}${range_end}"
         )
         parts.append(sheet_cell)
+    if require_counting_sheet:
+        parts.append(
+            f"References!${REF_SHEET_COUNTS_COL}${range_start}:${REF_SHEET_COUNTS_COL}${range_end}"
+        )
+        parts.append('"Yes"')
     parts.append(
         f"References!${REF_VERIFICATION_COL}${range_start}:${REF_VERIFICATION_COL}${range_end}"
     )
@@ -135,6 +175,18 @@ def build_workbook(project: Project, mode: str = "draft") -> tuple[bytes, str]:
 
     linked = [entity for section in sections for item in section.items.all() for entity in item.entities.all()]
     ref_rows = {row["entity_id"]: row for row in references_for_entities(linked, include_history=False)}
+    # Identically named sheets across drawings must stay distinct in BOQ!K.
+    label_drawings: dict[str, set] = {}
+    for entity in linked:
+        if is_counted_entity(entity):
+            label_drawings.setdefault(entity.sheet.full_label, set()).add(entity.sheet.drawing_id)
+
+    def sheet_count_key(entity) -> str:
+        label = entity.sheet.full_label
+        if len(label_drawings.get(label, ())) > 1:
+            drawing = entity.sheet.drawing
+            return f"{drawing.title or drawing.original_filename} · {label}"
+        return label
     # Last data row of the References sheet (header is row 1). When there are no
     # references the ranges point at the header row, so COUNTIFS returns 0.
     ref_total = len(linked)
@@ -144,8 +196,7 @@ def build_workbook(project: Project, mode: str = "draft") -> tuple[bytes, str]:
     # ---- BOQ tab -------------------------------------------------------
     boq_sheet["A1"] = f"BILL OF QUANTITIES — {mode_label}"
     boq_sheet["A1"].font = Font(bold=True, size=16)
-    boq_sheet["A2"] = project.name
-    _literal(boq_sheet["A2"])
+    _literal_cell(boq_sheet, row=2, column=1, value=project.name)
     boq_sheet["A2"].font = Font(bold=True, size=12)
     status_text = (
         "REVIEWED — verified bill of quantities traceable to drawing evidence"
@@ -167,7 +218,7 @@ def build_workbook(project: Project, mode: str = "draft") -> tuple[bytes, str]:
     row = 3
     for label, value in meta:
         boq_sheet.cell(row=row, column=1, value=label).font = Font(bold=True, size=9)
-        _literal(boq_sheet.cell(row=row, column=2, value=value))
+        _literal_cell(boq_sheet, row=row, column=2, value=value)
         row += 1
 
     header_row = row + 1
@@ -176,8 +227,8 @@ def build_workbook(project: Project, mode: str = "draft") -> tuple[bytes, str]:
         "Description",
         "Unit",
         "Quantity",
-        "Rate (NGN)",
-        "Amount (NGN)",
+        f"Rate ({project.currency})",
+        f"Amount ({project.currency})",
         "Linked",
         "Adjustment",
         "Override",
@@ -268,8 +319,8 @@ def build_workbook(project: Project, mode: str = "draft") -> tuple[bytes, str]:
     current = header_row + 1
     subtotal_cells: list[str] = []
     for section in sections:
-        _literal(boq_sheet.cell(row=current, column=1, value=section.code))
-        _literal(boq_sheet.cell(row=current, column=2, value=section.title))
+        _literal_cell(boq_sheet, row=current, column=1, value=section.code)
+        _literal_cell(boq_sheet, row=current, column=2, value=section.title)
         boq_sheet.cell(row=current, column=2).font = Font(bold=True, size=11)
         for col in range(1, len(headers) + 1):
             boq_sheet.cell(row=current, column=col).fill = SECTION_FILL
@@ -288,9 +339,9 @@ def build_workbook(project: Project, mode: str = "draft") -> tuple[bytes, str]:
                     entity.created_at,
                 ),
             )
-            _literal(boq_sheet.cell(row=current, column=1, value=item.code))
-            _literal(boq_sheet.cell(row=current, column=2, value=item.description))
-            _literal(boq_sheet.cell(row=current, column=3, value=item.unit))
+            _literal_cell(boq_sheet, row=current, column=1, value=item.code)
+            _literal_cell(boq_sheet, row=current, column=2, value=item.description)
+            _literal_cell(boq_sheet, row=current, column=3, value=item.unit)
             # Quantity derives from counting links on the References sheet plus
             # the adjustment, unless overridden. Rejected occurrences never count.
             counting_formula = _reference_countifs(
@@ -307,115 +358,84 @@ def build_workbook(project: Project, mode: str = "draft") -> tuple[bytes, str]:
             if item.rate is None:
                 boq_sheet.cell(row=current, column=5, value=None)
             else:
-                boq_sheet.cell(row=current, column=5, value=float(item.rate))
+                boq_sheet.cell(row=current, column=5, value=item.rate)
                 boq_sheet.cell(row=current, column=5).number_format = MONEY_FORMAT
             boq_sheet.cell(
                 row=current,
                 column=6,
                 value=f'=IF(OR(D{current}="",E{current}=""),"",ROUND(D{current}*E{current},2))',
             )
-            # Rejected occurrences stay listed as evidence but never count.
-            counting = [entity for entity in entities if entity.verification != "rejected"]
+            # Rejected and excluded occurrences stay listed as evidence but
+            # never count toward the linked total or quantity.
+            counting = [entity for entity in entities if is_counted_entity(entity)]
             rejected = [entity for entity in entities if entity.verification == "rejected"]
-            boq_sheet.cell(row=current, column=7, value=len(counting))
-            boq_sheet.cell(row=current, column=8, value=float(item.quantity_adjustment))
+            boq_sheet.cell(
+                row=current,
+                column=7,
+                value="="
+                + _reference_countifs(
+                    ref_start,
+                    ref_last,
+                    item_cell=f"${BOQ_ITEM_ID_COL}{current}",
+                    verification="<>rejected",
+                ),
+            )
+            boq_sheet.cell(row=current, column=8, value=item.quantity_adjustment)
             if item.override_quantity is not None:
-                boq_sheet.cell(row=current, column=9, value=float(item.override_quantity))
-            _literal(boq_sheet.cell(row=current, column=10, value=item.override_reason))
+                boq_sheet.cell(row=current, column=9, value=item.override_quantity)
+            _literal_cell(boq_sheet, row=current, column=10, value=item.override_reason)
             sheet_counts: dict[str, int] = {}
             for entity in counting:
-                key = entity.sheet.full_label
+                key = sheet_count_key(entity)
                 sheet_counts[key] = sheet_counts.get(key, 0) + 1
-            _literal(
-                boq_sheet.cell(
-                    row=current,
-                    column=11,
-                    value="; ".join(f"{k}: {v}" for k, v in sheet_counts.items()),
-                )
-            )
+            _literal_cell(boq_sheet, row=current, column=11, value="; ".join(f"{k}: {v}" for k, v in sheet_counts.items()))
             ref_start_row = ref_row
             for entity in entities:
-                _literal(refs_sheet.cell(row=ref_row, column=1, value=item.code))
-                _literal(refs_sheet.cell(row=ref_row, column=2, value=item.description))
-                _literal(refs_sheet.cell(row=ref_row, column=3, value=str(entity.id)))
-                _literal(refs_sheet.cell(row=ref_row, column=4, value=entity.label))
-                _literal(refs_sheet.cell(row=ref_row, column=5, value=entity.entity_type.code))
-                _literal(refs_sheet.cell(row=ref_row, column=6, value=entity.entity_type.category))
-                _literal(
-                    refs_sheet.cell(
-                        row=ref_row,
-                        column=7,
-                        value=entity.sheet.drawing.title or entity.sheet.drawing.original_filename,
-                    )
-                )
-                _literal(refs_sheet.cell(row=ref_row, column=8, value=entity.sheet.sheet_number))
-                _literal(refs_sheet.cell(row=ref_row, column=9, value=entity.sheet.revision))
+                _literal_cell(refs_sheet, row=ref_row, column=1, value=item.code)
+                _literal_cell(refs_sheet, row=ref_row, column=2, value=item.description)
+                _literal_cell(refs_sheet, row=ref_row, column=3, value=str(entity.id))
+                _literal_cell(refs_sheet, row=ref_row, column=4, value=entity.label)
+                _literal_cell(refs_sheet, row=ref_row, column=5, value=entity.entity_type.code)
+                _literal_cell(refs_sheet, row=ref_row, column=6, value=entity.entity_type.category)
+                _literal_cell(refs_sheet, row=ref_row, column=7, value=entity.sheet.drawing.title or entity.sheet.drawing.original_filename)
+                _literal_cell(refs_sheet, row=ref_row, column=8, value=entity.sheet.sheet_number)
+                _literal_cell(refs_sheet, row=ref_row, column=9, value=entity.sheet.revision)
                 refs_sheet.cell(row=ref_row, column=10, value=entity.sheet.page_number)
                 refs_sheet.cell(row=ref_row, column=11, value=entity.x)
                 refs_sheet.cell(row=ref_row, column=12, value=entity.y)
-                _literal(refs_sheet.cell(row=ref_row, column=13, value=entity.source))
-                _literal(refs_sheet.cell(row=ref_row, column=14, value=entity.verification))
+                _literal_cell(refs_sheet, row=ref_row, column=13, value=entity.source)
+                _literal_cell(refs_sheet, row=ref_row, column=14, value=entity.verification)
                 ref = ref_rows.get(str(entity.id)) or {}
                 primary = ref.get("primary") or {}
-                _literal(refs_sheet.cell(row=ref_row, column=15, value=entity.sheet.floor))
-                _literal(refs_sheet.cell(row=ref_row, column=16, value=ref.get("grid_text", "")))
-                _literal(refs_sheet.cell(row=ref_row, column=17, value=ref.get("full_text", "")))
-                _literal(
-                    refs_sheet.cell(
-                        row=ref_row,
-                        column=18,
-                        value={"original": "Original grid", "generated": "Generated reference grid (REF)"}.get(
+                _literal_cell(refs_sheet, row=ref_row, column=15, value=entity.sheet.floor)
+                _literal_cell(refs_sheet, row=ref_row, column=16, value=ref.get("grid_text", ""))
+                _literal_cell(refs_sheet, row=ref_row, column=17, value=ref.get("full_text", ""))
+                _literal_cell(refs_sheet, row=ref_row, column=18, value={"original": "Original grid", "generated": "Generated reference grid (REF)"}.get(
                             ref.get("reference_source"), "No grid reference"
-                        ),
-                    )
-                )
-                _literal(refs_sheet.cell(row=ref_row, column=19, value=primary.get("system_name", "")))
-                _literal(
-                    refs_sheet.cell(
-                        row=ref_row,
-                        column=20,
-                        value={"current": "Current", "review": "Needs review"}.get(ref.get("status"), "No reference"),
-                    )
-                )
-                _literal(refs_sheet.cell(row=ref_row, column=21, value=primary.get("review_reason", "")))
-                _literal(
-                    refs_sheet.cell(
-                        row=ref_row,
-                        column=22,
-                        value="; ".join(f"{alt['system_name']}: {alt['grid_text']}" for alt in ref.get("alternatives", [])),
-                    )
-                )
+                        ))
+                _literal_cell(refs_sheet, row=ref_row, column=19, value=primary.get("system_name", ""))
+                _literal_cell(refs_sheet, row=ref_row, column=20, value={"current": "Current", "review": "Needs review"}.get(ref.get("status"), "No reference"))
+                _literal_cell(refs_sheet, row=ref_row, column=21, value=primary.get("review_reason", ""))
+                _literal_cell(refs_sheet, row=ref_row, column=22, value="; ".join(f"{alt['system_name']}: {alt['grid_text']}" for alt in ref.get("alternatives", [])))
                 # Appended evidence columns (Day 3).
-                _literal(refs_sheet.cell(row=ref_row, column=23, value=entity.tag))
-                _literal(refs_sheet.cell(row=ref_row, column=24, value=entity.subtype))
+                _literal_cell(refs_sheet, row=ref_row, column=23, value=entity.tag)
+                _literal_cell(refs_sheet, row=ref_row, column=24, value=entity.subtype)
                 for offset, value in enumerate(_bbox_values(entity.bbox)):
                     refs_sheet.cell(row=ref_row, column=25 + offset, value=value)
-                _literal(refs_sheet.cell(row=ref_row, column=29, value=str(entity.sheet_id)))
-                _literal(refs_sheet.cell(row=ref_row, column=30, value=str(entity.sheet.drawing_id)))
-                _literal(refs_sheet.cell(row=ref_row, column=31, value=str(item.id)))
-                _literal(
-                    refs_sheet.cell(
-                        row=ref_row,
-                        column=32,
-                        value="Yes" if entity.sheet.counts_toward_quantities else "No",
-                    )
-                )
-                _literal(
-                    refs_sheet.cell(
-                        row=ref_row,
-                        column=33,
-                        value="No" if entity.verification == "rejected" else "Yes",
-                    )
-                )
+                _literal_cell(refs_sheet, row=ref_row, column=29, value=str(entity.sheet_id))
+                _literal_cell(refs_sheet, row=ref_row, column=30, value=str(entity.sheet.drawing_id))
+                _literal_cell(refs_sheet, row=ref_row, column=31, value=str(item.id))
+                _literal_cell(refs_sheet, row=ref_row, column=32, value="Yes" if entity.sheet.counts_toward_quantities else "No")
+                _literal_cell(refs_sheet, row=ref_row, column=33, value="Yes" if is_counted_entity(entity) else "No")
                 ref_row += 1
             if entities:
-                evidence = f"References!A{ref_start_row}:V{ref_row - 1}"
+                evidence = f"References!A{ref_start_row}:{REF_LAST_COL}{ref_row - 1}"
                 cell = boq_sheet.cell(row=current, column=12, value=evidence)
                 cell.hyperlink = f"#'References'!A{ref_start_row}"
                 cell.font = Font(color="1D4ED8", underline="single")
             else:
-                _literal(boq_sheet.cell(row=current, column=12, value="No linked evidence"))
-            _literal(boq_sheet.cell(row=current, column=13, value=item.verification_state))
+                _literal_cell(boq_sheet, row=current, column=12, value="No linked evidence")
+            _literal_cell(boq_sheet, row=current, column=13, value=item.verification_state)
             texts: list[str] = []
             review = 0
             drawing_refs: list[str] = []
@@ -431,23 +451,17 @@ def build_workbook(project: Project, mode: str = "draft") -> tuple[bytes, str]:
                 )
                 if drawing_text not in drawing_refs:
                     drawing_refs.append(drawing_text)
-            _literal(boq_sheet.cell(row=current, column=14, value="; ".join(texts)))
+            _literal_cell(boq_sheet, row=current, column=14, value="; ".join(texts))
             boq_sheet.cell(row=current, column=15, value=review)
-            _literal(boq_sheet.cell(row=current, column=16, value="; ".join(drawing_refs)))
+            _literal_cell(boq_sheet, row=current, column=16, value="; ".join(drawing_refs))
             confirmed = sum(1 for entity in entities if entity.verification == "verified")
             pending = sum(1 for entity in entities if entity.verification == "unverified")
-            _literal(
-                boq_sheet.cell(
-                    row=current,
-                    column=17,
-                    value=(
+            _literal_cell(boq_sheet, row=current, column=17, value=(
                         f"{item.verification_state}; {confirmed} verified, "
                         f"{pending} unverified, {len(rejected)} rejected"
-                    ),
-                )
-            )
-            _literal(boq_sheet.cell(row=current, column=18, value="; ".join(str(flag) for flag in (item.flags or []))))
-            _literal(boq_sheet.cell(row=current, column=19, value=str(item.id)))
+                    ))
+            _literal_cell(boq_sheet, row=current, column=18, value="; ".join(str(flag) for flag in (item.flags or [])))
+            _literal_cell(boq_sheet, row=current, column=19, value=str(item.id))
 
             for col in range(1, len(headers) + 1):
                 boq_sheet.cell(row=current, column=col).border = BORDER
@@ -465,12 +479,12 @@ def build_workbook(project: Project, mode: str = "draft") -> tuple[bytes, str]:
                     sheet_groups[entity.sheet_id] = entry
                 entry[1].append(entity)
             for sheet, sheet_entities in sheet_groups.values():
-                _literal(breakdown_sheet.cell(row=bd_row, column=1, value=item.code))
-                _literal(breakdown_sheet.cell(row=bd_row, column=2, value=item.description))
-                _literal(breakdown_sheet.cell(row=bd_row, column=3, value=str(item.id)))
-                _literal(breakdown_sheet.cell(row=bd_row, column=4, value=sheet.full_label))
-                _literal(breakdown_sheet.cell(row=bd_row, column=5, value=str(sheet.id)))
-                _literal(breakdown_sheet.cell(row=bd_row, column=6, value=sheet.floor))
+                _literal_cell(breakdown_sheet, row=bd_row, column=1, value=item.code)
+                _literal_cell(breakdown_sheet, row=bd_row, column=2, value=item.description)
+                _literal_cell(breakdown_sheet, row=bd_row, column=3, value=str(item.id))
+                _literal_cell(breakdown_sheet, row=bd_row, column=4, value=sheet.full_label)
+                _literal_cell(breakdown_sheet, row=bd_row, column=5, value=str(sheet.id))
+                _literal_cell(breakdown_sheet, row=bd_row, column=6, value=sheet.floor)
                 breakdown_sheet.cell(
                     row=bd_row,
                     column=7,
@@ -519,33 +533,21 @@ def build_workbook(project: Project, mode: str = "draft") -> tuple[bytes, str]:
                         verification="rejected",
                     ),
                 )
-                _literal(
-                    breakdown_sheet.cell(
-                        row=bd_row,
-                        column=11,
-                        value="Yes" if sheet.counts_toward_quantities else "No",
-                    )
-                )
+                _literal_cell(breakdown_sheet, row=bd_row, column=11, value="Yes" if sheet.counts_toward_quantities else "No")
                 drawing = sheet.drawing
-                _literal(
-                    breakdown_sheet.cell(
-                        row=bd_row,
-                        column=12,
-                        value=drawing.title or drawing.original_filename,
-                    )
-                )
+                _literal_cell(breakdown_sheet, row=bd_row, column=12, value=drawing.title or drawing.original_filename)
                 for col in range(1, len(bd_headers) + 1):
                     breakdown_sheet.cell(row=bd_row, column=col).border = BORDER
                 bd_row += 1
 
             for adjustment in sorted(item.adjustments.all(), key=lambda row: row.created_at):
-                _literal(adj_sheet.cell(row=adj_row, column=1, value=item.code))
-                _literal(adj_sheet.cell(row=adj_row, column=2, value=adjustment.kind))
+                _literal_cell(adj_sheet, row=adj_row, column=1, value=item.code)
+                _literal_cell(adj_sheet, row=adj_row, column=2, value=adjustment.kind)
                 if adjustment.previous_value is not None:
-                    adj_sheet.cell(row=adj_row, column=3, value=float(adjustment.previous_value))
+                    adj_sheet.cell(row=adj_row, column=3, value=adjustment.previous_value)
                 if adjustment.new_value is not None:
-                    adj_sheet.cell(row=adj_row, column=4, value=float(adjustment.new_value))
-                _literal(adj_sheet.cell(row=adj_row, column=5, value=adjustment.reason))
+                    adj_sheet.cell(row=adj_row, column=4, value=adjustment.new_value)
+                _literal_cell(adj_sheet, row=adj_row, column=5, value=adjustment.reason)
                 adj_sheet.cell(
                     row=adj_row,
                     column=6,
@@ -555,7 +557,7 @@ def build_workbook(project: Project, mode: str = "draft") -> tuple[bytes, str]:
             current += 1
 
         section_last = current - 1
-        _literal(boq_sheet.cell(row=current, column=2, value=f"Subtotal — {section.title}"))
+        _literal_cell(boq_sheet, row=current, column=2, value=f"Subtotal — {section.title}")
         boq_sheet.cell(row=current, column=2).font = Font(bold=True)
         if section_last >= section_first:
             boq_sheet.cell(
@@ -603,48 +605,18 @@ def build_workbook(project: Project, mode: str = "draft") -> tuple[bytes, str]:
     history_row = 2
     for entry in project.history.order_by("id"):
         history_sheet.cell(row=history_row, column=1, value=entry.id)
-        _literal(
-            history_sheet.cell(
-                row=history_row,
-                column=2,
-                value=timezone.localtime(entry.created_at).strftime("%d %b %Y %H:%M:%S"),
-            )
-        )
-        _literal(history_sheet.cell(row=history_row, column=3, value=entry.action))
-        _literal(
-            history_sheet.cell(
-                row=history_row, column=4, value=str(entry.group_id) if entry.group_id else ""
-            )
-        )
-        _literal(
-            history_sheet.cell(
-                row=history_row, column=5, value=str(entry.entity_id) if entry.entity_id else ""
-            )
-        )
-        _literal(
-            history_sheet.cell(
-                row=history_row, column=6, value=str(entry.item_id) if entry.item_id else ""
-            )
-        )
-        _literal(
-            history_sheet.cell(
-                row=history_row,
-                column=7,
-                value=_snapshot_id(entry.section_after, entry.section_before),
-            )
-        )
-        _literal(history_sheet.cell(row=history_row, column=8, value="Yes" if entry.undone else "No"))
-        _literal(
-            history_sheet.cell(
-                row=history_row,
-                column=9,
-                value=(
+        _literal_cell(history_sheet, row=history_row, column=2, value=timezone.localtime(entry.created_at).strftime("%d %b %Y %H:%M:%S"))
+        _literal_cell(history_sheet, row=history_row, column=3, value=entry.action)
+        _literal_cell(history_sheet, row=history_row, column=4, value=str(entry.group_id) if entry.group_id else "")
+        _literal_cell(history_sheet, row=history_row, column=5, value=str(entry.entity_id) if entry.entity_id else "")
+        _literal_cell(history_sheet, row=history_row, column=6, value=str(entry.item_id) if entry.item_id else "")
+        _literal_cell(history_sheet, row=history_row, column=7, value=_snapshot_id(entry.section_after, entry.section_before))
+        _literal_cell(history_sheet, row=history_row, column=8, value="Yes" if entry.undone else "No")
+        _literal_cell(history_sheet, row=history_row, column=9, value=(
                     timezone.localtime(entry.undone_at).strftime("%d %b %Y %H:%M:%S")
                     if entry.undone_at
                     else ""
-                ),
-            )
-        )
+                ))
         history_row += 1
 
     widths = [12, 44, 9, 12, 14, 16, 9, 12, 10, 28, 32, 28, 14, 40, 10, 40, 34, 28, 38]
@@ -668,7 +640,9 @@ def build_workbook(project: Project, mode: str = "draft") -> tuple[bytes, str]:
 
     wb.calculation.fullCalcOnLoad = True
     wb.properties.creator = "Grandee"
-    wb.properties.title = f"Bill of quantities — {project.name}"
+    wb.properties.title = ILLEGAL_CHARACTERS_RE.sub(
+        "", f"Bill of quantities — {project.name}"
+    )
 
     stream = io.BytesIO()
     wb.save(stream)
@@ -725,7 +699,7 @@ def _issued(sheet, project: Project) -> None:
                 ref.status,
             ]
             for col, value in enumerate(values, start=1):
-                _literal(sheet.cell(row=row, column=col, value=value))
+                _literal_cell(sheet, row=row, column=col, value=value)
             sheet.cell(row=row, column=16, value=ref.grid_version)
             row += 1
     for col, width in enumerate([20, 16, 10, 36, 38, 12, 8, 24, 14, 10, 16, 30, 48, 22, 14, 10], start=1):

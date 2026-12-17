@@ -18,6 +18,7 @@ class ProjectPatch(Schema):
     client_name: str | None = None
     location: str | None = None
     currency: str | None = None
+    ai_enabled: bool | None = None
 
 
 class SheetOut(Schema):
@@ -36,7 +37,9 @@ class SheetOut(Schema):
     entity_count: int = 0
     linked_count: int = 0
     counts_toward_quantities: bool = True
+    updated_at: str = ""
     affected_item_ids: list[str] = []
+    affected_items: list[dict] = []
 
 
 class SheetPatch(Schema):
@@ -46,6 +49,8 @@ class SheetPatch(Schema):
     floor: str | None = None
     rotation: int | None = None
     counts_toward_quantities: bool | None = None
+    # Optimistic concurrency: when supplied it must match the stored value.
+    updated_at: str | None = None
 
 
 class DrawingOut(Schema):
@@ -66,6 +71,7 @@ class ProjectOut(Schema):
     client_name: str
     location: str
     currency: str
+    ai_enabled: bool = False
     created_at: str
     updated_at: str
     drawings: list[DrawingOut] = []
@@ -126,6 +132,7 @@ class EntityPatch(Schema):
     # {name: {"value": str, "confirmed": bool, "source": str, ...}}.
     attributes: Any = None
     bbox: list[float] | None = None
+    updated_at: str | None = None
 
 
 class EntityOut(Schema):
@@ -153,6 +160,8 @@ class EntityOut(Schema):
     subtype: str = ""
     attributes: dict = {}
     evidence: dict = {}
+    latest_evidence: dict = {}
+    conflict_resolution: dict = {}
     detection_key: str = ""
     analysis_run_id: str | None = None
     duplicate_of_id: str | None = None
@@ -204,6 +213,7 @@ class ItemPatch(Schema):
     override_reason: str | None = None
     sort_order: int | None = None
     reason: str | None = None
+    updated_at: str | None = None
 
 
 class LinkIn(Schema):

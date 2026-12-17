@@ -17,7 +17,7 @@ from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 
-from core.models import BOQItem, Drawing, Entity, EntityType, Project, Sheet
+from core.models import BOQItem, Drawing, Entity, EntityType, Project, Sheet, is_counted_entity
 from core.services import entities as entity_service
 from core.services import history as history_service
 
@@ -927,13 +927,20 @@ def plan_decisions(
                     new_item = item
                 else:
                     new_item = existing.boq_item
+                can_count = bool(
+                    existing.sheet.counts_toward_quantities
+                    and existing.duplicate_of_id is None
+                )
                 if existing.verification == Entity.Verification.REJECTED:
                     # Accepting confirms a rejected occurrence: it starts counting
                     # again on its (new) row and never counted on the old one.
-                    bump(new_item.id if new_item else None, +1)
+                    if can_count:
+                        bump(new_item.id if new_item else None, +1)
                 elif (new_item.id if new_item else None) != existing.boq_item_id:
-                    bump(existing.boq_item_id, -1)
-                    bump(new_item.id if new_item else None, +1)
+                    if is_counted_entity(existing):
+                        bump(existing.boq_item_id, -1)
+                    if can_count:
+                        bump(new_item.id if new_item else None, +1)
                 operations.append(
                     {
                         **op,
@@ -950,7 +957,8 @@ def plan_decisions(
                 continue
             ref = f"new:{match_id}"
             planned_new.setdefault(str(match.sheet_id), []).append((match.bbox, ref))
-            bump(item.id if item else None, +1)
+            if match.sheet.counts_toward_quantities:
+                bump(item.id if item else None, +1)
             operations.append(
                 {
                     **op,
@@ -977,22 +985,37 @@ def plan_decisions(
             if removal and removal.get("counted"):
                 bump(removal.get("boq_item_id"), -1)
             operations.append({**op, "op": "reset", "remove_entity": removal})
-    return {"action": action, "operations": operations, "summary": _summary(operations), "items": _item_impacts(project, item_deltas)}
+    items = _item_impacts(project, item_deltas)
+    # Server-side Decimal total; None when any affected row has no rate (a
+    # partial total would be misleading, and null must never be treated as 0).
+    if any(row["amount_delta"] is None for row in items):
+        net_amount_delta = None
+    else:
+        net_amount_delta = str(
+            sum((Decimal(row["amount_delta"]) for row in items), Decimal("0")).quantize(MONEY)
+        )
+    return {
+        "action": action,
+        "operations": operations,
+        "summary": _summary(operations),
+        "items": items,
+        "net_amount_delta": net_amount_delta,
+    }
 
 
 def _removal(match: SimilarityMatch) -> dict | None:
     """The occurrence an accepted match created, which undoing the accept removes."""
     if match.status != SimilarityMatch.Status.ACCEPTED or not match.created_entity or not match.entity_id:
         return None
-    entity = Entity.objects.select_related("boq_item").filter(id=match.entity_id).first()
+    entity = Entity.objects.select_related("boq_item", "sheet").filter(id=match.entity_id).first()
     if entity is None:
         return None
     return {
         "entity_id": str(entity.id),
         "label": entity.reference,
         "boq_item_id": str(entity.boq_item_id) if entity.boq_item_id else None,
-        # Rejected occurrences do not count, so removing one moves no quantity.
-        "counted": entity.verification != Entity.Verification.REJECTED,
+        # Only count-eligible occurrences move a quantity when removed.
+        "counted": is_counted_entity(entity),
     }
 
 

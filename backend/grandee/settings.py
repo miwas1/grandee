@@ -100,8 +100,29 @@ GRANDEE_CLAUDE_REASONING_MODEL = os.environ.get("GRANDEE_CLAUDE_REASONING_MODEL"
 GRANDEE_CLAUDE_CACHE_DIR = os.environ.get(
     "GRANDEE_CLAUDE_CACHE_DIR", str(BASE_DIR.parent / "private" / "benchmarks" / "claude_cache")
 )
+# Server-owned AI policy: the endpoint, pricing, budget, model and cache path
+# never come from client request options.
+GRANDEE_CLAUDE_BASE_URL = os.environ.get(
+    "GRANDEE_CLAUDE_BASE_URL", "https://api.anthropic.com/v1/messages"
+)
+GRANDEE_CLAUDE_PRICING_JSON = os.environ.get("GRANDEE_CLAUDE_PRICING_JSON", "")
+GRANDEE_CLAUDE_MAX_CALLS = int(os.environ.get("GRANDEE_CLAUDE_MAX_CALLS", "12"))
+GRANDEE_CLAUDE_MAX_COST_USD = float(os.environ.get("GRANDEE_CLAUDE_MAX_COST_USD", "0.25"))
+GRANDEE_CLAUDE_MAX_WORKERS = int(os.environ.get("GRANDEE_CLAUDE_MAX_WORKERS", "2"))
+GRANDEE_CLAUDE_MAX_TOKENS = int(os.environ.get("GRANDEE_CLAUDE_MAX_TOKENS", "600"))
+GRANDEE_CLAUDE_TIMEOUT_S = float(os.environ.get("GRANDEE_CLAUDE_TIMEOUT_S", "45"))
 
 # Find Similar: private cache for page renders and vector primitives
 # (defaults to MEDIA_ROOT/similarity-cache; never under static files).
 if os.environ.get("GRANDEE_SIMILARITY_CACHE_DIR"):
     GRANDEE_SIMILARITY_CACHE_DIR = os.environ["GRANDEE_SIMILARITY_CACHE_DIR"]
+
+
+# Day 4 feature flags (off by default; additive paths only).
+GRANDEE_ENABLE_WALL_MEASUREMENTS = os.environ.get("GRANDEE_ENABLE_WALL_MEASUREMENTS", "0") == "1"
+GRANDEE_ENABLE_TYPED_BOQ_LINKS = os.environ.get("GRANDEE_ENABLE_TYPED_BOQ_LINKS", "0") == "1"
+# Performance trial: opt-in pypdfium2 vector extractor path. The old pdfminer
+# path stays the default unless parity is proven and the flag is enabled.
+GRANDEE_PDFIUM_VECTOR_EXTRACTOR = os.environ.get("GRANDEE_PDFIUM_VECTOR_EXTRACTOR", "0") == "1"
+GRANDEE_CONTEXT_CACHE_MAX_BYTES = int(os.environ.get("GRANDEE_CONTEXT_CACHE_MAX_BYTES", str(64 * 1024 * 1024)))
+GRANDEE_VECTOR_CACHE_MAX_BYTES = int(os.environ.get("GRANDEE_VECTOR_CACHE_MAX_BYTES", str(64 * 1024 * 1024)))

@@ -598,19 +598,25 @@ def _change_candidate_fields(change: AnalysisChange) -> dict:
 
 
 def _refresh_entity_evidence(entity: Entity, change: AnalysisChange, run: AnalysisRun) -> bool:
-    """Refresh evidence and detection_key only; keep merged evidence."""
+    """Record re-analysis evidence without mutating the original detection evidence.
+
+    ``entity.evidence`` stays as the immutable original record. The latest
+    re-analysis evidence (with its own candidate/run version) goes to
+    ``entity.latest_evidence``; a conflict resolution tied to an older
+    evidence version therefore no longer applies and the conflict reopens.
+    """
     candidate = change.candidate or {}
     evidence = build_evidence(candidate, run)
     old_evidence = entity.evidence or {}
     if isinstance(old_evidence, dict) and old_evidence.get("merged"):
         evidence["merged"] = old_evidence["merged"]
     detection_key = str(candidate.get("candidate_id") or "").strip()[:64]
-    if entity.evidence == evidence and entity.detection_key == detection_key:
+    if entity.latest_evidence == evidence and entity.detection_key == detection_key:
         return False
     before = history.entity_snapshot(entity)
-    entity.evidence = evidence
+    entity.latest_evidence = evidence
     entity.detection_key = detection_key
-    entity.save(update_fields=["evidence", "detection_key", "updated_at"])
+    entity.save(update_fields=["latest_evidence", "detection_key", "updated_at"])
     history.record(
         run.project,
         "entity.update",
@@ -774,8 +780,27 @@ def _process_sheet(run: AnalysisRun, sheet: Sheet, detector_keys: list[str]) -> 
             touched_entity_ids.append(str(created.id))
             auto_applied += 1
 
-    # Missing: unverified detected occurrences this run did not find.
+    # Missing: unverified detected occurrences this run did not find. Scope is
+    # strictly the analysed regions and requested categories, so a sub-region
+    # or single-category run never rejects unrelated work elsewhere.
     run_categories = set(config.get("categories") or CATEGORIES)
+    region_boxes = [
+        [float(value) for value in (context.bbox_norm or [])]
+        for context in contexts
+        if context.bbox_norm and len(context.bbox_norm) == 4
+    ]
+
+    def intersects_analysed_region(box) -> bool:
+        if not box or len(box) != 4 or not region_boxes:
+            return False
+        for region in region_boxes:
+            if (
+                min(box[2], region[2]) - max(box[0], region[0]) > 1e-12
+                and min(box[3], region[3]) - max(box[1], region[1]) > 1e-12
+            ):
+                return True
+        return False
+
     claimed = result["claimed_entity_ids"]
     for entity in existing:
         if entity.id in claimed:
@@ -785,9 +810,11 @@ def _process_sheet(run: AnalysisRun, sheet: Sheet, detector_keys: list[str]) -> 
         if entity.verification != Entity.Verification.UNVERIFIED:
             continue
         category = entity.entity_type.category
-        if category not in run_categories and category != EntityType.Category.OPENING:
+        if category not in run_categories:
             continue
         box = matching.entity_box(entity) or []
+        if not intersects_analysed_region(box):
+            continue
         AnalysisChange.objects.create(
             run=run,
             sheet=sheet,
@@ -985,7 +1012,9 @@ def _budgeted_advance(run: AnalysisRun, budget_s: float) -> list[str]:
         sheet_started = time.perf_counter()
         try:
             with transaction.atomic():
-                result = _process_sheet(run, sheet, detector_keys)
+                # One undo action reverts everything a sheet's advance changed.
+                with history.group():
+                    result = _process_sheet(run, sheet, detector_keys)
             duration = time.perf_counter() - sheet_started
             sheets_progress[sheet_id] = {
                 "status": "done",
@@ -1071,10 +1100,26 @@ def advance_run(run: AnalysisRun, budget_s: float = DEFAULT_BUDGET_S) -> tuple[A
     if run.status in AnalysisRun.TERMINAL:
         raise AnalysisError("The run has already finished.", 409)
     budget = max(0.0, min(float(budget_s), MAX_BUDGET_S))
-    touched = _budgeted_advance(run, budget)
-    bill_result = (run.summary or {}).get("bill")
-    affected = _affected_item_ids(run.project, touched, bill_result if isinstance(bill_result, dict) else None)
-    return run, affected
+    with transaction.atomic():
+        # Re-read the row inside the transaction so a stale caller (for example
+        # a second browser tab holding an old queued/running snapshot) cannot
+        # advance a run that has already finished or been cancelled.
+        current = (
+            AnalysisRun.objects.select_for_update()
+            .select_related("project")
+            .filter(pk=run.pk)
+            .first()
+        )
+        if current is None:
+            raise AnalysisError("The analysis run no longer exists.", 404)
+        if current.status in AnalysisRun.TERMINAL:
+            raise AnalysisError("The run has already finished.", 409)
+        touched = _budgeted_advance(current, budget)
+        bill_result = (current.summary or {}).get("bill")
+        affected = _affected_item_ids(
+            current.project, touched, bill_result if isinstance(bill_result, dict) else None
+        )
+    return current, affected
 
 
 def cancel_run(run: AnalysisRun) -> tuple[AnalysisRun, list[str]]:
@@ -1121,8 +1166,12 @@ def cancel_run(run: AnalysisRun) -> tuple[AnalysisRun, list[str]]:
 # ---------------------------------------------------------------------------
 def _select_changes(run: AnalysisRun, change_ids, kinds) -> list[AnalysisChange]:
     query = run.changes.select_related("sheet__drawing__project", "entity__entity_type")
-    if change_ids:
+    if change_ids is not None:
         parsed = _parse_int_list(change_ids, "change_ids")
+        if not parsed:
+            # An explicit empty selection applies zero changes; it must never
+            # fall through to the default recommended set.
+            return []
         found = list(query.filter(id__in=parsed).order_by("created_at", "id"))
         known = {str(change.id) for change in found}
         missing = [value for value in parsed if value not in known]
@@ -1316,17 +1365,38 @@ def apply_changes(
     config = run.config or {}
     if generate_boq is None:
         generate_boq = bool(config.get("generate_boq", DEFAULT_GENERATE_BOQ))
+    explicit_empty = isinstance(change_ids, list) and len(change_ids) == 0
+    if explicit_empty:
+        # Applying an explicit empty selection changes nothing, including no
+        # incidental bill generation.
+        generate_boq = False
 
-    targets = _select_changes(run, change_ids, kinds)
     applied_ids: list[str] = []
     skipped: list[dict] = []
     touched_entity_ids: list[str] = []
     extra_item_ids: list[str] = []
     bill_result: dict | None = None
     run_id = run.id
-    project = run.project
 
     with transaction.atomic():
+        # Re-read the run inside the transaction: a stale caller cannot apply
+        # changes to a run that has since been cancelled or moved on.
+        current = (
+            AnalysisRun.objects.select_for_update()
+            .select_related("project")
+            .filter(id=run_id)
+            .first()
+        )
+        if current is None:
+            raise AnalysisError("The analysis run no longer exists.", 404)
+        if current.status in (AnalysisRun.Status.QUEUED, AnalysisRun.Status.RUNNING):
+            raise AnalysisError(
+                "The run is still running. Wait for it to finish before applying changes.", 409
+            )
+        if current.status in (AnalysisRun.Status.FAILED, AnalysisRun.Status.CANCELLED):
+            raise AnalysisError("The run did not produce reviewable changes.", 409)
+        project = current.project
+        targets = _select_changes(current, change_ids, kinds)
         with history.group():
             for change in targets:
                 if change.status != AnalysisChange.Status.PROPOSED:
@@ -1337,7 +1407,7 @@ def apply_changes(
                         }
                     )
                     continue
-                outcome = _apply_one(change, run)
+                outcome = _apply_one(change, current)
                 if outcome["status"] == "applied":
                     applied_ids.append(str(change.id))
                     if outcome.get("entity") is not None:
@@ -1347,42 +1417,33 @@ def apply_changes(
                     skipped.append({"change_id": str(change.id), "reason": outcome["reason"]})
             if generate_boq:
                 bill_result = _generate_bill(project, config.get("sheet_ids"))
-                timings = dict((run.summary or {}).get("timings") or {})
+                timings = dict((current.summary or {}).get("timings") or {})
                 timings["bill_s"] = round(
-                    float(timings.get("bill_s", 0.0)) + float(bill_result.get("duration_s", 0.0) or 0.0), 4
+                    float(timings.get("bill_s", 0.0))
+                    + float(bill_result.get("duration_s", 0.0) or 0.0),
+                    4,
                 )
-                summary = dict(run.summary or {})
+                summary = dict(current.summary or {})
                 summary["timings"] = timings
                 summary["bill"] = {k: v for k, v in bill_result.items() if k != "duration_s"}
-                run.summary = summary
-
-    run = AnalysisRun.objects.select_related("project").get(id=run_id)
-    if bill_result is not None:
-        # Reapply the bill impact onto the freshly loaded row so reopening the
-        # run shows the same summary that the apply response returned.
+                current.summary = summary
+        _refresh_run_status(current)
+        _refresh_summary(current)
+        current.save()
+        run = current
+        affected = set(_affected_item_ids(project, touched_entity_ids, bill_result))
+        affected.update(str(value) for value in extra_item_ids if value)
         summary = dict(run.summary or {})
-        timings = dict(summary.get("timings") or {})
-        timings["bill_s"] = round(
-            float(timings.get("bill_s", 0.0)) + float(bill_result.get("duration_s", 0.0) or 0.0), 4
-        )
-        summary["timings"] = timings
-        summary["bill"] = {k: v for k, v in bill_result.items() if k != "duration_s"}
-        run.summary = summary
-    _refresh_run_status(run)
-    _refresh_summary(run)
-    run.save()
-    affected = set(_affected_item_ids(project, touched_entity_ids, bill_result))
-    affected.update(str(value) for value in extra_item_ids if value)
-    summary = dict(run.summary or {})
-    return {
-        "run": run_payload(run, include_changes=False),
-        "summary": summary,
-        "applied_change_ids": applied_ids,
-        "skipped": skipped,
-        "skipped_change_ids": [row["change_id"] for row in skipped],
-        "bill_impact": bill_result if bill_result is not None else {"generated": False, "reason": "Bill generation is turned off for this run."},
-        "affected_item_ids": sorted(affected),
-    }
+        payload = {
+            "run": run_payload(run, include_changes=False),
+            "summary": summary,
+            "applied_change_ids": applied_ids,
+            "skipped": skipped,
+            "skipped_change_ids": [row["change_id"] for row in skipped],
+            "bill_impact": bill_result if bill_result is not None else {"generated": False, "reason": "Bill generation is turned off for this run."},
+            "affected_item_ids": sorted(affected),
+        }
+    return payload
 
 
 def dismiss_changes(run: AnalysisRun, change_ids) -> dict:

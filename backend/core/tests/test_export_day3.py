@@ -210,7 +210,11 @@ class ExportStructureTests(ExportDay3Base):
             if code in self.items:
                 rows[code] = row
         door_row = rows["1.1"]
-        self.assertEqual(boq.cell(row=door_row, column=7).value, 2)  # rejected excluded
+        # Linked is a live COUNTIFS over References (rejected excluded).
+        linked_formula = boq.cell(row=door_row, column=7).value
+        self.assertIsInstance(linked_formula, str)
+        self.assertTrue(linked_formula.startswith("=COUNTIFS("), linked_formula)
+        self.assertIn('"<>rejected"', linked_formula)
         self.assertIn("IF(I", boq.cell(row=door_row, column=4).value)
         self.assertIn("COUNTIFS", boq.cell(row=door_row, column=4).value)
         self.assertIn("A101 · Ground floor · Rev 01", boq.cell(row=door_row, column=16).value)

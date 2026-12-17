@@ -99,6 +99,8 @@ def entity_snapshot(entity: Entity) -> dict:
         "subtype": entity.subtype,
         "attributes": entity.attributes or {},
         "evidence": entity.evidence or {},
+        "latest_evidence": entity.latest_evidence or {},
+        "conflict_resolution": entity.conflict_resolution or {},
         "detection_key": entity.detection_key,
         "analysis_run_id": str(entity.analysis_run_id) if entity.analysis_run_id else None,
         "duplicate_of_id": str(entity.duplicate_of_id) if entity.duplicate_of_id else None,
@@ -214,6 +216,8 @@ def _apply_entity(snapshot: dict) -> None:
             "subtype": snapshot.get("subtype", ""),
             "attributes": snapshot.get("attributes") or {},
             "evidence": snapshot.get("evidence") or {},
+            "latest_evidence": snapshot.get("latest_evidence") or {},
+            "conflict_resolution": snapshot.get("conflict_resolution") or {},
             "detection_key": snapshot.get("detection_key", ""),
             "analysis_run_id": _related_id_or_none(run_model, snapshot.get("analysis_run_id")),
             "duplicate_of_id": _related_id_or_none(Entity, snapshot.get("duplicate_of_id")),
@@ -302,10 +306,22 @@ def _apply_entry(entry: HistoryEntry, *, forward: bool) -> set[str]:
         BOQSection.objects.filter(id=section_other["id"]).delete()
 
     ids: set[str] = set()
+    if entry.item_id:
+        ids.add(str(entry.item_id))
     for snapshot in (entry.entity_before, entry.entity_after):
         if snapshot and snapshot.get("boq_item_id"):
             ids.add(str(snapshot["boq_item_id"]))
     return ids
+
+
+def _assert_affected_non_negative(item_ids) -> None:
+    from core.services import boq as boq_service
+
+    reasons = boq_service.negative_quantity_conflicts(item_ids)
+    if reasons:
+        raise UndoUnavailable(
+            "Undo/redo refused because it would leave a negative bill quantity. " + " ".join(reasons)
+        )
 
 
 def invalidate_items(item_ids) -> None:
@@ -337,6 +353,7 @@ def undo(project: Project) -> HistoryEntry | None:
     affected: set[str] = set()
     for item in entries:
         affected |= _apply_entry(item, forward=False)
+    _assert_affected_non_negative(affected)
     invalidate_items(affected)
     now = timezone.now()
     project.history.filter(id__in=[e.id for e in entries]).update(undone=True, undone_at=now)
@@ -360,6 +377,7 @@ def redo(project: Project) -> HistoryEntry | None:
     affected: set[str] = set()
     for item in entries:
         affected |= _apply_entry(item, forward=True)
+    _assert_affected_non_negative(affected)
     invalidate_items(affected)
     project.history.filter(id__in=[e.id for e in entries]).update(undone=False, undone_at=None)
     entry.undone = False

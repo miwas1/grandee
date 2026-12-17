@@ -285,10 +285,12 @@ def classify_kind(record: dict, entity) -> tuple[str, str]:
     entity_category_value = entity_category(entity)
     if verification == "rejected":
         return "suppressed_rejected", "Matches a rejected occurrence; not re-proposed."
-    if entity_category_value and entity_category_value != record["category"]:
-        return "class_change", f"Matches an occurrence classified as {entity_category_value}."
+    # Manual and verified occurrences are never proposed as class changes: a
+    # proposal that cannot be applied would trap the run in awaiting_review.
     if source == "manual" or verification == "verified":
         return "kept_manual", "Matches a manual or verified occurrence."
+    if entity_category_value and entity_category_value != record["category"]:
+        return "class_change", f"Matches an occurrence classified as {entity_category_value}."
     return "unchanged", ""
 
 

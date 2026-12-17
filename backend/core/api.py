@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 from contextlib import nullcontext
+from datetime import datetime
 from decimal import Decimal
 from uuid import UUID
 
@@ -11,6 +12,7 @@ from django.db.models import F, Func, IntegerField, OuterRef, Subquery
 from django.db.models.functions import Coalesce
 from django.http import FileResponse, HttpResponse, JsonResponse
 from django.shortcuts import get_object_or_404
+from django.utils import timezone
 from ninja import File, Form, NinjaAPI
 from ninja.errors import HttpError
 from ninja.files import UploadedFile
@@ -96,6 +98,12 @@ def _mount_review() -> None:
     api.add_router("/", review_router)
 
 
+def _mount_day4() -> None:
+    from core.api_day4 import router as day4_router
+
+    api.add_router("/", day4_router)
+
+
 def _annotated_sheets(queryset):
     entity_count = (
         Entity.objects.filter(sheet=OuterRef("pk")).order_by().values("sheet")
@@ -103,7 +111,12 @@ def _annotated_sheets(queryset):
     )
     # Rejected occurrences keep their link as evidence but never count.
     linked_count = (
-        Entity.objects.filter(sheet=OuterRef("pk"), boq_item__isnull=False)
+        Entity.objects.filter(
+            sheet=OuterRef("pk"),
+            boq_item__isnull=False,
+            sheet__counts_toward_quantities=True,
+            duplicate_of__isnull=True,
+        )
         .exclude(verification=Entity.Verification.REJECTED)
         .order_by().values("sheet")
         .annotate(total=Func(F("pk"), function="COUNT", output_field=IntegerField())).values("total")[:1]
@@ -112,6 +125,42 @@ def _annotated_sheets(queryset):
         entity_count=Coalesce(Subquery(entity_count), 0),
         linked_count=Coalesce(Subquery(linked_count), 0),
     )
+
+
+def _parse_version(raw: str):
+    value = (raw or "").strip()
+    if value.startswith("W/"):
+        value = value[2:].strip()
+    value = value.strip('"')
+    if not value or value == "*":
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        raise HttpError(400, "updated_at must be an ISO-8601 timestamp.")
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def _ensure_current(obj, provided, request) -> None:
+    """Optimistic concurrency check for PATCH endpoints (409 on a stale copy)."""
+    candidates = []
+    if provided is not None:
+        candidates.append(provided)
+    header = request.headers.get("If-Match")
+    if header:
+        candidates.append(header)
+    for raw in candidates:
+        expected = _parse_version(raw)
+        if expected is None:
+            continue
+        if expected != obj.updated_at:
+            raise HttpError(
+                409,
+                "This record changed since it was loaded. Reload it and retry "
+                f"(current updated_at {obj.updated_at.isoformat()}).",
+            )
 
 
 def _annotated_projects(queryset):
@@ -152,6 +201,7 @@ def _sheet_payload(sheet: Sheet) -> dict:
         "entity_count": sheet.entity_count,
         "linked_count": sheet.linked_count,
         "counts_toward_quantities": sheet.counts_toward_quantities,
+        "updated_at": sheet.updated_at.isoformat(),
     }
 
 
@@ -180,6 +230,7 @@ def _project_payload(project: Project, include_drawings: bool = False) -> dict:
         "client_name": project.client_name,
         "location": project.location,
         "currency": project.currency,
+        "ai_enabled": bool(project.ai_enabled),
         "created_at": project.created_at.isoformat(),
         "updated_at": project.updated_at.isoformat(),
         "drawings": [],
@@ -245,6 +296,8 @@ def update_project(request, project_id: UUID, payload: ProjectPatch):
             setattr(project, field, (fields[field] or "").strip())
     if "currency" in fields:
         project.currency = ((fields["currency"] or "NGN").strip() or "NGN")[:3].upper()
+    if "ai_enabled" in fields and fields["ai_enabled"] is not None:
+        project.ai_enabled = bool(fields["ai_enabled"])
     project.save()
     return _project_payload(project, include_drawings=True)
 
@@ -323,7 +376,14 @@ def delete_drawing(request, drawing_id: UUID):
     affected_items = set(
         linked.exclude(boq_item__isnull=True).values_list("boq_item_id", flat=True)
     )
-    drawing.delete()
+    with transaction.atomic():
+        drawing.delete()
+        try:
+            boq_service.assert_items_non_negative(
+                affected_items, boq_service.BillIntegrityConflict
+            )
+        except boq_service.BillIntegrityConflict as exc:
+            raise HttpError(409, str(exc))
     # Removing evidence changes counts: bill rows must be re-verified.
     history_service.invalidate_items(affected_items)
     if file_name:
@@ -338,6 +398,7 @@ def delete_drawing(request, drawing_id: UUID):
 def update_sheet(request, sheet_id: UUID, payload: SheetPatch):
     sheet = get_object_or_404(Sheet, id=sheet_id)
     fields = payload.model_dump(exclude_unset=True)
+    _ensure_current(sheet, fields.pop("updated_at", None), request)
     if "sheet_number" in fields:
         sheet.sheet_number = (fields["sheet_number"] or "").strip()[:50]
     if "title" in fields:
@@ -352,24 +413,51 @@ def update_sheet(request, sheet_id: UUID, payload: SheetPatch):
             raise HttpError(400, "Rotation must be 0, 90, 180 or 270 degrees.")
         sheet.rotation = rotation
     affected_ids: list[str] = []
-    if "counts_toward_quantities" in fields:
-        if fields["counts_toward_quantities"] is None:
-            raise HttpError(400, "counts_toward_quantities must be true or false.")
-        new_value = bool(fields["counts_toward_quantities"])
-        if new_value != sheet.counts_toward_quantities:
-            affected_ids = [
-                str(value)
-                for value in Entity.objects.filter(
-                    sheet=sheet, boq_item__isnull=False
-                )
-                .values_list("boq_item_id", flat=True)
-                .distinct()
-            ]
-        sheet.counts_toward_quantities = new_value
-    sheet.save()
+    affected_items: list[dict] = []
+    with transaction.atomic():
+        if "counts_toward_quantities" in fields:
+            if fields["counts_toward_quantities"] is None:
+                raise HttpError(400, "counts_toward_quantities must be true or false.")
+            new_value = bool(fields["counts_toward_quantities"])
+            if new_value != sheet.counts_toward_quantities:
+                preview = boq_service.sheet_scope_preview(sheet, new_value)
+                affected_ids = list(preview["affected_item_ids"])
+                affected_items = preview["items"]
+                sheet.counts_toward_quantities = new_value
+                sheet.save()
+                # Manual overrides are flagged when the scope they relied on moved.
+                from core.services import takeoff as takeoff_service
+
+                for row in affected_items:
+                    if row["overridden"]:
+                        item = BOQItem.objects.filter(id=row["item_id"]).first()
+                        if item and "override_scope_changed" not in (item.flags or []):
+                            item.flags = [*(item.flags or []), "override_scope_changed"]
+                            item.save(update_fields=["flags", "updated_at"])
+                try:
+                    boq_service.assert_items_non_negative(
+                        affected_ids, boq_service.BillIntegrityConflict
+                    )
+                except boq_service.BillIntegrityConflict as exc:
+                    raise HttpError(409, str(exc))
+                # Scope changes always invalidate approval, including rows whose
+                # manual override keeps the same effective quantity.
+                boq_service.invalidate_items(affected_ids, force=True)
+                takeoff_service._finalize_items(affected_ids, remove_empty=False)
+            else:
+                sheet.save()
+        else:
+            sheet.save()
     payload = _sheet_payload(sheet)
     payload["affected_item_ids"] = affected_ids
+    payload["affected_items"] = affected_items
     return payload
+
+
+@api.get("/sheets/{sheet_id}/scope-preview")
+def sheet_scope_preview(request, sheet_id: UUID, counts_toward_quantities: bool):
+    sheet = get_object_or_404(Sheet, id=sheet_id)
+    return boq_service.sheet_scope_preview(sheet, counts_toward_quantities)
 
 
 # --------------------------------------------------------------------------
@@ -513,6 +601,7 @@ def update_entity(request, entity_id: UUID, payload: EntityPatch):
         Entity.objects.select_related("sheet__drawing__project", "entity_type"), id=entity_id
     )
     fields = payload.model_dump(exclude_unset=True)
+    _ensure_current(entity, fields.pop("updated_at", None), request)
     entity_type = None
     if fields.get("entity_type_id"):
         entity_type = EntityType.objects.filter(id=fields["entity_type_id"]).first()
@@ -536,6 +625,8 @@ def update_entity(request, entity_id: UUID, payload: EntityPatch):
         )
     except entity_service.InvalidEntity as exc:
         raise HttpError(400, str(exc))
+    except boq_service.BillIntegrityConflict as exc:
+        raise HttpError(409, str(exc))
     result = entity_service.entity_payload(updated)
     result["affected_item_ids"] = list(
         getattr(updated, "_takeoff_affected_item_ids", []) or []
@@ -546,7 +637,10 @@ def update_entity(request, entity_id: UUID, payload: EntityPatch):
 @api.delete("/entities/{entity_id}", response=MessageOut)
 def delete_entity(request, entity_id: UUID):
     entity = get_object_or_404(Entity, id=entity_id)
-    entity_service.delete_entity(entity)
+    try:
+        entity_service.delete_entity(entity)
+    except boq_service.BillIntegrityConflict as exc:
+        raise HttpError(409, str(exc))
     return {"detail": "Occurrence removed. Undo is available."}
 
 
@@ -672,6 +766,7 @@ def create_item(request, section_id: UUID, payload: ItemIn):
 def update_item(request, item_id: UUID, payload: ItemPatch):
     item = get_object_or_404(BOQItem.objects.select_related("section__project"), id=item_id)
     fields = payload.model_dump(exclude_unset=True)
+    _ensure_current(item, fields.pop("updated_at", None), request)
     kwargs = {}
     for field in (
         "code",
@@ -689,6 +784,8 @@ def update_item(request, item_id: UUID, payload: ItemPatch):
             kwargs[field] = fields[field]
     try:
         boq_service.update_item(item, **kwargs)
+    except boq_service.BillIntegrityConflict as exc:
+        raise HttpError(409, str(exc))
     except boq_service.InvalidBillValue as exc:
         raise HttpError(400, str(exc))
     return boq_service.item_payload(item)
@@ -710,6 +807,8 @@ def link_entities(request, item_id: UUID, payload: LinkIn):
     item = get_object_or_404(BOQItem.objects.select_related("section__project"), id=item_id)
     try:
         linked, _ = boq_service.link_entities(item, payload.entity_ids)
+    except boq_service.BillIntegrityConflict as exc:
+        raise HttpError(409, str(exc))
     except boq_service.InvalidBillValue as exc:
         raise HttpError(400, str(exc))
     except boq_service.LinkConflict as exc:
@@ -725,6 +824,8 @@ def unlink_entities(request, item_id: UUID, payload: LinkIn):
     item = get_object_or_404(BOQItem.objects.select_related("section__project"), id=item_id)
     try:
         removed = boq_service.unlink_entities(item, payload.entity_ids)
+    except boq_service.BillIntegrityConflict as exc:
+        raise HttpError(409, str(exc))
     except boq_service.InvalidBillValue as exc:
         raise HttpError(400, str(exc))
     return {
@@ -813,3 +914,4 @@ _mount_similarity()
 _mount_analysis()
 _mount_takeoff()
 _mount_review()
+_mount_day4()

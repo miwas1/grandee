@@ -784,8 +784,12 @@ class RerunPreservationTests(AnalysisTestBase):
         self.assertEqual(response.status_code, 200, response.content)
         self.assertEqual(response.json()["applied_change_ids"], [unchanged_change["id"]])
         e_d_refreshed = {str(e["id"]): e for e in self.sheet_entities(self.sheet["id"])}[e_d["id"]]
-        self.assertEqual(e_d_refreshed["evidence"]["candidate_id"], "c-d2")
-        self.assertAlmostEqual(e_d_refreshed["evidence"]["raw_score"], 0.77)
+        # Original detection evidence is immutable; re-analysis evidence is
+        # recorded separately with its own version.
+        self.assertEqual(e_d_refreshed["evidence"]["candidate_id"], "c-d")
+        self.assertEqual(e_d_refreshed["evidence"]["raw_score"], e_d["evidence"]["raw_score"])
+        self.assertEqual(e_d_refreshed["latest_evidence"]["candidate_id"], "c-d2")
+        self.assertAlmostEqual(e_d_refreshed["latest_evidence"]["raw_score"], 0.77)
         self.assertEqual(e_d_refreshed["detection_key"], "c-d2")
         self.assertEqual(e_d_refreshed["tag"], "D99")
         self.assertEqual(e_d_refreshed["subtype"], "sliding")

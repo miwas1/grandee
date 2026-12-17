@@ -85,7 +85,11 @@ class WorkbookExportTests(GrandeeAPITestCase):
         boq = wb["BOQ"]
 
         door_row = self.find_row(boq, "Single door D01")
-        self.assertEqual(boq.cell(row=door_row, column=7).value, 2)
+        # Linked is a live COUNTIFS over the References sheet (rejected excluded).
+        linked_formula = boq.cell(row=door_row, column=7).value
+        self.assertIsInstance(linked_formula, str)
+        self.assertTrue(linked_formula.startswith("=COUNTIFS("), linked_formula)
+        self.assertIn("References!", linked_formula)
         self.assertEqual(boq.cell(row=door_row, column=8).value, 1)
         self.assertIn("IF(I", boq.cell(row=door_row, column=4).value)
         self.assertIn("ROUND(D", boq.cell(row=door_row, column=6).value)

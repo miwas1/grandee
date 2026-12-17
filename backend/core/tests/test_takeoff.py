@@ -1320,12 +1320,13 @@ class BreakdownTests(TakeoffBase):
         self.assertEqual([row["sheet_id"] for row in by_drawing], [s["id"] for s in self.sheets])
         self.assertEqual(
             [(row["confirmed"], row["pending"], row["total"]) for row in by_drawing],
-            [(1, 1, 2), (1, 0, 1), (0, 1, 1)],
+            [(1, 1, 2), (1, 0, 1), (0, 0, 0)],
         )
         self.assertFalse(by_drawing[2]["counts_toward_quantities"])
+        self.assertEqual(by_drawing[2]["excluded"], 1)
         self.assertEqual(
             [(row["floor"], row["confirmed"], row["pending"], row["total"]) for row in data["by_floor"]],
-            [("First", 1, 1, 2), ("Ground", 1, 1, 2)],
+            [("First", 1, 0, 1), ("Ground", 1, 1, 2)],
         )
 
         self.assertEqual(len(data["grid_locations"]), 2)
@@ -1337,14 +1338,14 @@ class BreakdownTests(TakeoffBase):
         self.assertEqual(locations["Grid A-B/1-2"]["pending"], 1)
 
         self.assertEqual(data["confirmed_quantity"], "2.000")
-        self.assertEqual(data["pending_quantity"], "2.000")
-        self.assertEqual(data["linked_count"], 4)
-        self.assertEqual(data["linked_count"], 2 + 2)
+        self.assertEqual(data["pending_quantity"], "1.000")
+        self.assertEqual(data["linked_count"], 3)
+        self.assertEqual(data["linked_count"], 2 + 1)
         self.assertEqual(data["quantity_adjustment"], "1.000")
-        self.assertEqual(data["effective_quantity"], "5.000")
+        self.assertEqual(data["effective_quantity"], "4.000")
         self.assertEqual(Decimal(data["effective_quantity"]), Decimal(data["linked_count"]) + Decimal(data["quantity_adjustment"]))
         self.assertEqual(data["rate"], "100.00")
-        self.assertEqual(data["amount"], "500.00")
+        self.assertEqual(data["amount"], "400.00")
         self.assertEqual(data["rejected_count"], 1)
         self.assertEqual(data["adjustments"][0]["new_value"], "1.000")
         self.assertIn("contains_unverified", data["flags"])
@@ -1363,7 +1364,7 @@ class BreakdownTests(TakeoffBase):
         self.assertEqual(overridden["override_quantity"], "10.000")
         self.assertEqual(overridden["effective_quantity"], "10.000")
         self.assertEqual(overridden["amount"], "1000.00")
-        self.assertEqual(overridden["linked_count"], 4)
+        self.assertEqual(overridden["linked_count"], 3)
 
         missing = self.client.get("/api/boq/items/00000000-0000-0000-0000-000000000000/breakdown")
         self.assertEqual(missing.status_code, 404)

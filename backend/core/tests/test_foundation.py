@@ -157,7 +157,8 @@ class CountingRuleTests(FoundationBase):
         sheet = workbook["BOQ"]
         rows = [row for row in sheet.iter_rows(values_only=True) if row[0] == "1.1"]
         self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0][6], 2)  # "Linked" column feeds the quantity formula
+        # "Linked" column is a live COUNTIFS over the References evidence sheet.
+        self.assertTrue(str(rows[0][6]).startswith("=COUNTIFS("), rows[0][6])
         # The rejected occurrence is still listed as evidence.
         refs = [row for row in workbook["References"].iter_rows(values_only=True)]
         self.assertIn("rejected", [row[13] for row in refs])

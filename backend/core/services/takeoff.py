@@ -34,8 +34,11 @@ from core.models import (
     Project,
     QuantityAdjustment,
     Sheet,
+    counted_entities_q,
+    is_counted_entity,
 )
 from core.services import boq as boq_service
+from core.services import conflicts as conflict_service
 from core.services import entities as entity_service
 from core.services import history
 
@@ -51,7 +54,12 @@ CATEGORY_LABELS = {
     "opening": "Unclassified opening",
 }
 CATEGORY_RANK = {"door": 0, "window": 1, "opening": 2}
-FLAG_ORDER = ("conflicting_specification", "empty", "contains_unverified")
+FLAG_ORDER = (
+    "conflicting_specification",
+    "empty",
+    "contains_unverified",
+    "override_scope_changed",
+)
 REGROUP_FIELDS = {"tag", "subtype", "attributes", "entity_type_id", "entity_type", "category"}
 LINK_FIELDS = {"verification", "boq_item_id", "boq_assignment"}
 NOT_RECORDED_KEY = "not_recorded"
@@ -256,10 +264,18 @@ def _is_removable_empty(item: BOQItem) -> bool:
 
 
 def compute_item_flags(item: BOQItem, entities: list[Entity] | None = None) -> list[str]:
-    """Recompute the managed flags: conflicting_specification, empty, contains_unverified."""
+    """Recompute the managed flags: conflicting_specification, empty, contains_unverified.
+
+    Only count-eligible occurrences (non-rejected, non-duplicate, on a sheet
+    that counts toward quantities) can create a conflict or an unverified
+    flag. An empty generated row whose only links are rejected/excluded is
+    ignored when deciding whether an active sibling has a live conflict.
+    """
     if entities is None:
-        entities = list(item.entities.select_related("entity_type"))
-    counting = [e for e in entities if e.verification != _REJECTED]
+        entities = list(
+            item.entities.select_related("entity_type", "sheet")
+        )
+    counting = [e for e in entities if is_counted_entity(e)]
     flags: list[str] = []
 
     conflicting = False
@@ -269,7 +285,7 @@ def compute_item_flags(item: BOQItem, entities: list[Entity] | None = None) -> l
     if len(member_keys) > 1:
         conflicting = True
 
-    if not conflicting and item.origin == _GENERATED and item.group_key:
+    if counting and not conflicting and item.origin == _GENERATED and item.group_key:
         _, tag, _, _ = parse_group_key(item.group_key)
         if tag and tag != "untagged":
             siblings = (
@@ -279,6 +295,10 @@ def compute_item_flags(item: BOQItem, entities: list[Entity] | None = None) -> l
                 .only("id", "group_key")
             )
             for sibling in siblings:
+                # A generated row with no counted occurrences (for example only
+                # rejected evidence) is not a live conflicting group.
+                if not sibling.entities.filter(counted_entities_q("")).exists():
+                    continue
                 _, sibling_tag, _, _ = parse_group_key(sibling.group_key)
                 if sibling_tag == tag and sibling.group_key != item.group_key:
                     conflicting = True
@@ -290,6 +310,8 @@ def compute_item_flags(item: BOQItem, entities: list[Entity] | None = None) -> l
         flags.append("empty")
     if any(e.verification == _UNVERIFIED for e in counting):
         flags.append("contains_unverified")
+    if item.override_quantity is not None and "override_scope_changed" in (item.flags or []):
+        flags.append("override_scope_changed")
     return [flag for flag in FLAG_ORDER if flag in flags]
 
 
@@ -600,6 +622,10 @@ def place_entity(entity: Entity, *, assignment: str = Entity.BoqAssignment.AUTO)
         entity = _fresh_entity(entity)
         if entity.boq_item_id:
             return {"affected_item_ids": [], "item_id": str(entity.boq_item_id), "created_item": False}
+        if not entity.sheet.counts_toward_quantities:
+            # Excluded sheets keep their occurrences as evidence but never
+            # place new occurrences into bill quantities.
+            return {"affected_item_ids": [], "item_id": None, "created_item": False}
         key = group_key_for(entity)
         if key is None:
             return {"affected_item_ids": [], "item_id": None, "created_item": False}
@@ -659,7 +685,7 @@ def regroup_entity(entity) -> dict:
         old_item_id = str(old_item.id) if old_item else None
 
         # A rejected occurrence keeps its link as evidence; only flags refresh.
-        if entity.verification == _REJECTED:
+        if entity.verification == _REJECTED or not entity.sheet.counts_toward_quantities:
             affected = [old_item_id] if old_item_id else []
             if affected:
                 finalized = _finalize_items(
@@ -715,6 +741,7 @@ def regroup_entity(entity) -> dict:
         affected = [old_item_id]
         if target_item is not None and str(target_item.id) != old_item_id:
             affected.append(str(target_item.id))
+        boq_service.assert_items_non_negative(affected, TakeoffConflict)
         # Refresh every generated row in the project so tag-conflict flags on
         # sibling rows clear or appear immediately; only the emptied old row
         # may be removed.
@@ -846,6 +873,7 @@ def merge_items(target, source_ids) -> dict:
                     project, "takeoff.item.update", item_before=before_item, item_after=after_item
                 )
 
+        boq_service.assert_items_non_negative([target_item.id], TakeoffConflict)
         source_ids_str = [str(s.id) for s in sources]
         for source in sources:
             snapshot = history.item_snapshot(source)
@@ -906,6 +934,7 @@ def split_item(item, entity_ids, description=None) -> dict:
             _link_entity(entity, new_item, Entity.BoqAssignment.MANUAL)
             moved_ids.append(str(entity.id))
 
+        boq_service.assert_items_non_negative([source.id, new_item.id], TakeoffConflict)
         source.invalidate_verification()
         new_item.invalidate_verification()
         _finalize_items([str(source.id), str(new_item.id)], remove_empty=False)
@@ -943,6 +972,7 @@ def reassign_entities(entity_ids, target_item) -> dict:
             moved_ids.append(str(entity.id))
 
         affected = [str(target.id)] + sorted(previous_items - {str(target.id)})
+        boq_service.assert_items_non_negative(affected, TakeoffConflict)
         for item_id in affected:
             obj = BOQItem.objects.filter(id=item_id).first()
             if obj:
@@ -967,6 +997,26 @@ def _apply_verification(entity_ids, action: str, reason: str = "") -> dict:
     ids = _parse_id_list(entity_ids, "entity_ids")
     with history.group():
         entities = _load_entities(ids)
+        # Validate the whole batch before writing anything: every occurrence
+        # must share one project and its linked bill row must belong to that
+        # same project. A mixed request is rejected in full.
+        projects = {entity.sheet.drawing.project_id for entity in entities}
+        if len(projects) > 1:
+            raise InvalidTakeoff(
+                "All occurrences in a bulk edit must belong to the same project."
+            )
+        batch_project = next(iter(projects))
+        incompatible = [
+            entity.reference
+            for entity in entities
+            if entity.boq_item_id
+            and entity.boq_item.section.project_id != batch_project
+        ]
+        if incompatible:
+            raise InvalidTakeoff(
+                "Occurrence(s) are linked to a bill row in another project: "
+                + ", ".join(incompatible)
+            )
         now = timezone.now()
         changed_ids: list[str] = []
         affected_items: list[str] = []
@@ -979,6 +1029,7 @@ def _apply_verification(entity_ids, action: str, reason: str = "") -> dict:
                     entity.verified_at = now
                 entity.rejection_reason = ""
                 entity.duplicate_of = None
+                conflict_service.record_resolution(entity, "confirm")
             elif action == "reject":
                 entity.verification = _REJECTED
                 entity.verified_at = None
@@ -1002,6 +1053,7 @@ def _apply_verification(entity_ids, action: str, reason: str = "") -> dict:
                         "verified_at",
                         "rejection_reason",
                         "duplicate_of",
+                        "conflict_resolution",
                         "updated_at",
                     ]
                 )
@@ -1016,6 +1068,7 @@ def _apply_verification(entity_ids, action: str, reason: str = "") -> dict:
                 affected_items.append(str(entity.boq_item_id))
 
         affected = list(dict.fromkeys(affected_items))
+        boq_service.assert_items_non_negative(affected, TakeoffConflict)
         for item_id in affected:
             obj = BOQItem.objects.filter(id=item_id).first()
             if obj:
@@ -1104,6 +1157,7 @@ def merge_entities(keep_id, absorb_ids) -> dict:
                 affected_items.append(str(entity.boq_item_id))
 
         affected = list(dict.fromkeys(affected_items))
+        boq_service.assert_items_non_negative(affected, TakeoffConflict)
         for item_id in affected:
             obj = BOQItem.objects.filter(id=item_id).first()
             if obj:
@@ -1325,8 +1379,10 @@ def breakdown(item) -> dict:
         if entity.verification == _REJECTED:
             rejected.append(payload)
             continue
+        eligible = is_counted_entity(entity)
+        payload["excluded"] = not eligible
         occurrences.append(payload)
-        if not entity.sheet.counts_toward_quantities:
+        if not eligible:
             excluded.append(payload)
 
     by_drawing: dict[str, dict] = {}
@@ -1350,8 +1406,14 @@ def breakdown(item) -> dict:
                 "confirmed": 0,
                 "pending": 0,
                 "total": 0,
+                "excluded": 0,
             },
         )
+        if payload["excluded"]:
+            # Preserved as evidence with an explicit marker; never counted in
+            # the breakdown totals.
+            sheet_entry["excluded"] += 1
+            continue
         floor_label = payload["floor"].strip() or NOT_RECORDED_LABEL
         floor_entry = by_floor.setdefault(
             floor_label, {"floor": floor_label, "confirmed": 0, "pending": 0, "total": 0}
@@ -1415,6 +1477,7 @@ def breakdown(item) -> dict:
         "amount": boq_service.money_str(item.amount),
         "adjustments": [boq_service.adjustment_payload(a) for a in item.adjustments.all()],
         "excluded": excluded,
+        "excluded_count": len(excluded),
         "flags": list(item.flags or []),
         "verification_state": item.verification_state,
     }
@@ -1493,6 +1556,8 @@ def classification(project, group_by=None) -> list[dict]:
         Entity.objects.filter(
             sheet__drawing__project=project,
             entity_type__category__in=GENERATED_CATEGORIES,
+            sheet__counts_toward_quantities=True,
+            duplicate_of__isnull=True,
         )
         .exclude(verification=_REJECTED)
         .select_related("entity_type", "sheet__drawing")

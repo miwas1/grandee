@@ -342,6 +342,42 @@ class SearchWorkflowTests(FindSimilarBase):
         response = self.client.delete(f"/api/symbol-examples/{self.tpl['examples'][0]['id']}")
         self.assertEqual(response.status_code, 409)
 
+    def test_rejecting_an_already_rejected_match_is_skipped(self):
+        search = self.run_search(self.tpl, scope="sheet", sheet=self.sheets[0])
+        target = next(m for m in search["matches"] if "different_tag" in m["flags"])
+        first = self.decide(search, [target["id"]], "reject", learn=False)
+        self.assertEqual(first["summary"]["rejected"], 1)
+        second = self.decide(search, [target["id"]], "reject", learn=False)
+        self.assertEqual(second["summary"]["rejected"], 0)
+        self.assertEqual(second["summary"]["skipped"], 1)
+        self.assertEqual(second["summary"]["new_occurrences"], 0)
+
+    def test_accepting_an_already_linked_verified_match_changes_no_count(self):
+        search = self.run_search(self.tpl, scope="sheet", sheet=self.sheets[0])
+        first = self.decide(search, [self.visible(search)[0]["id"]], "accept")
+        entity_id = first["created_entity_ids"][0]
+        entity = Entity.objects.get(id=entity_id)
+        self.assertEqual(entity.verification, "verified")
+        self.assertEqual(str(entity.boq_item_id), self.item["id"])
+        before_count = Entity.objects.count()
+        before_linked = self.ok(self.client.get(f"/api/projects/{self.project['id']}/boq"))
+        row_before = next(i for s in before_linked["sections"] for i in s["items"] if i["id"] == self.item["id"])
+        again = self.run_search(self.tpl, scope="sheet", sheet=self.sheets[0])
+        linked = next(
+            m for m in again["matches"]
+            if m["existing"] and m["existing"]["id"] == entity_id
+        )
+        preview = self.decide(again, [linked["id"]], "accept", preview=True)
+        self.assertEqual(preview["summary"]["new_occurrences"], 0)
+        self.assertEqual(preview["items"], [])
+        result = self.decide(again, [linked["id"]], "accept")
+        self.assertEqual(result["summary"]["new_occurrences"], 0)
+        self.assertEqual(Entity.objects.count(), before_count)
+        after = self.ok(self.client.get(f"/api/projects/{self.project['id']}/boq"))
+        row_after = next(i for s in after["sections"] for i in s["items"] if i["id"] == self.item["id"])
+        self.assertEqual(row_after["linked_count"], row_before["linked_count"])
+        self.assertEqual(row_after["effective_quantity"], row_before["effective_quantity"])
+
     def test_missing_pdf_is_reported_per_sheet(self):
         search = self.ok(self.post(f"/api/symbol-templates/{self.tpl['id']}/searches", {"scope": "project", "sheet_id": self.sheets[0]["id"]}))
         drawing = Sheet.objects.get(id=self.sheets[0]["id"]).drawing
@@ -443,3 +479,43 @@ class ProjectFeedbackTests(FindSimilarBase):
         self.assertEqual(response.status_code, 404)
         response = self.post(f"/api/symbol-templates/{template['id']}/examples", {"sheet_id": other_sheets[0]["id"], "bbox": TRUTH[1][0]["bbox"]})
         self.assertEqual(response.status_code, 404)
+
+
+class DecisionNetDeltaTests(FindSimilarBase):
+    """F-16: the preview net change is a server-computed Decimal total."""
+
+    def test_preview_net_delta_is_server_decimal_and_null_when_unpriced(self):
+        project, _drawing, sheets, item, _other = self.make_project("Decimal preview")
+        types = self.types()
+        template = self.template(
+            project,
+            sheets[0],
+            entity_type_id=str(types["D01"].id),
+            boq_item_id=item["id"],
+        )
+        search = self.run_search(template, sheet=sheets[0])
+        ids = [m["id"] for m in self.visible(search) if "different_tag" not in m["flags"]]
+        preview = self.decide(search, ids, "accept", preview=True)
+        self.assertEqual(
+            Decimal(preview["net_amount_delta"]), Decimal("250.00") * len(ids)
+        )
+
+        # An unpriced row makes the net undefined rather than treating null as 0.
+        unpriced = self.ok(
+            self.post(
+                f"/api/sections/{item['section_id']}/items",
+                {"code": "D.3", "description": "Unpriced", "unit": "No.", "rate": None},
+            )
+        )
+        template2 = self.template(
+            project,
+            sheets[0],
+            truth=TRUTH[1][1],
+            entity_type_id=str(types["D01"].id),
+            boq_item_id=unpriced["id"],
+            name="Unpriced",
+        )
+        search2 = self.run_search(template2, sheet=sheets[0])
+        ids2 = [m["id"] for m in self.visible(search2) if "different_tag" not in m["flags"]]
+        preview2 = self.decide(search2, ids2, "accept", preview=True)
+        self.assertIsNone(preview2["net_amount_delta"])
