@@ -12,6 +12,7 @@ dependencies = [
     "opencv-python-headless==5.1.0.95",
     "pdfminer.six==20260107",
     "pypdfium2==5.15.2",
+    "shapely==2.2.0",
 ]
 
 [dependency-groups]
