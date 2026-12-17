@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { useMutation, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Building2, FilePlus2, FolderOpen } from 'lucide-react'
 
 import { ApiError, api } from './api/client'
@@ -31,6 +31,7 @@ import { AnalysisPanel } from './components/AnalysisPanel'
 import { BOQPanel } from './components/BOQPanel'
 import { DrawingViewer } from './components/DrawingViewer'
 import { ProjectDialog } from './components/ProjectDialog'
+import { ReconcilePanel } from './components/ReconcilePanel'
 import { TopBar } from './components/TopBar'
 import {
   ConfirmDialog,
@@ -66,6 +67,8 @@ export default function App() {
   const [createOpen, setCreateOpen] = useState(false)
   // Day 3: Analyse Drawings dialog (opened from TopBar or shortcut A).
   const [analysisOpen, setAnalysisOpen] = useState(false)
+  // Stage 4E: schedule reconciliation panel linked to the BOQ.
+  const [reconcileOpen, setReconcileOpen] = useState(false)
   // Day 3: Review workspace side panel (TopBar "Review" or shortcut R).
   const [reviewOpen, setReviewOpen] = useState(false)
   // Review "Find similar" (F): the occurrence to open Find Similar on once its sheet loads.
@@ -104,6 +107,12 @@ export default function App() {
     }, kind === 'error' ? 8000 : 5000)
   }, [])
 
+  const day4StatusQuery = useQuery({
+    queryKey: ['day4-status'],
+    queryFn: () => api.day4Status(),
+    refetchOnWindowFocus: false,
+  })
+  const reconciliationEnabled = Boolean(day4StatusQuery.data?.schedule_reconciliation_enabled)
   const projectsQuery = useProjects()
   const projectQuery = useProject(projectId)
   const boqQuery = useBoq(projectId)
@@ -701,6 +710,7 @@ export default function App() {
             selectedEntityId={selectedEntityId}
             onOpenOccurrence={handleOpenOccurrence}
             onHighlightAxes={handleHighlightAxes}
+            onOpenReconcile={reconciliationEnabled ? () => setReconcileOpen(true) : undefined}
           />
           <div
             className="splitter"
@@ -793,6 +803,35 @@ export default function App() {
       />
 
       {createOpen ? <ProjectDialog onClose={() => setCreateOpen(false)} onCreate={createProject} /> : null}
+
+      {reconcileOpen && project ? (
+        <ReconcilePanel
+          projectId={project.id}
+          notify={notify}
+          onClose={() => setReconcileOpen(false)}
+          onOpenSheet={handleOpenSheet}
+          onFocusBox={(targetSheetId, box) => {
+            if (targetSheetId) {
+              setSheetId(targetSheetId)
+              setFocus({ sheetId: targetSheetId, box, nonce: Date.now() })
+            }
+          }}
+          onAddMissingOccurrence={(row) => {
+            const itemId = row.affected_item_ids?.[0] ?? null
+            if (itemId) {
+              suppressRowNav.current = true
+              setSelectedItemId(itemId)
+            }
+            // Open the plan sheet at full view (no zoom onto an existing marker)
+            // so the surveyor can place the missing occurrence where it belongs.
+            const source = row.plan_sources?.[0]
+            if (source) setSheetId(source.sheet_id)
+            setTool('door')
+            setReconcileOpen(false)
+            notify('Place the missing marker on the plan; it links to the selected bill row. The discrepancy closes on reanalysis.', 'info')
+          }}
+        />
+      ) : null}
 
       {/* Day 3: Analyse Drawings (stage 1 wiring; stage 2 extends this panel). */}
       {analysisOpen && project ? (

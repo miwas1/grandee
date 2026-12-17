@@ -8,13 +8,16 @@ import {
   ChevronRight,
   DoorOpen,
   Eye,
+  FileSpreadsheet,
   EyeOff,
   Grid3x3,
   Hexagon,
+  Layers,
   Maximize2,
   PenLine,
   MousePointer2,
   RotateCw,
+  Ruler,
   ScanSearch,
   ZoomIn,
   ZoomOut,
@@ -54,6 +57,22 @@ export function ViewerToolbar({
   similarityPanelOpen,
   onToggleSimilarityPanel,
   similarityCount,
+  wallSuggestionsEnabled,
+  wallPanelOpen,
+  onToggleWallPanel,
+  wallCount,
+  hostSuggestionsEnabled,
+  hostPanelOpen,
+  onToggleHostPanel,
+  hostCount,
+  roomSuggestionsEnabled,
+  roomPanelOpen,
+  onToggleRoomPanel,
+  roomCount,
+  scheduleExtractionEnabled,
+  schedulePanelOpen,
+  onToggleSchedulePanel,
+  scheduleCount,
 }: {
   projectId: string
   sheet: Sheet
@@ -81,6 +100,22 @@ export function ViewerToolbar({
   similarityPanelOpen: boolean
   onToggleSimilarityPanel: () => void
   similarityCount: number
+  wallSuggestionsEnabled: boolean
+  wallPanelOpen: boolean
+  onToggleWallPanel: () => void
+  wallCount: number
+  hostSuggestionsEnabled: boolean
+  hostPanelOpen: boolean
+  onToggleHostPanel: () => void
+  hostCount: number
+  roomSuggestionsEnabled: boolean
+  roomPanelOpen: boolean
+  onToggleRoomPanel: () => void
+  roomCount: number
+  scheduleExtractionEnabled: boolean
+  schedulePanelOpen: boolean
+  onToggleSchedulePanel: () => void
+  scheduleCount: number
 }) {
   const invalidate = useInvalidateTakeoff(projectId)
   const [scopePreview, setScopePreview] = useState<SheetScopePreview | null>(null)
@@ -314,6 +349,62 @@ export function ViewerToolbar({
           <Copy size={13} /> Find similar{similarityCount ? ` ${similarityCount}` : ''}
         </button>
       </div>
+
+      {wallSuggestionsEnabled ? (
+        <div className="tool-group" aria-label="Wall suggestions">
+          <button
+            type="button"
+            className={`tool-btn${wallPanelOpen ? ' active' : ''}`}
+            onClick={onToggleWallPanel}
+            aria-pressed={wallPanelOpen}
+            title="Suggest architectural walls from the PDF's vector line work"
+          >
+            <Ruler size={13} /> Walls{wallCount ? ` ${wallCount}` : ''}
+          </button>
+        </div>
+      ) : null}
+
+      {hostSuggestionsEnabled ? (
+        <div className="tool-group" aria-label="Opening host suggestions">
+          <button
+            type="button"
+            className={`tool-btn${hostPanelOpen ? ' active' : ''}`}
+            onClick={onToggleHostPanel}
+            aria-pressed={hostPanelOpen}
+            title="Suggest opening hosts from confirmed wall runs"
+          >
+            <DoorOpen size={13} /> Hosts{hostCount ? ` ${hostCount}` : ''}
+          </button>
+        </div>
+      ) : null}
+
+      {roomSuggestionsEnabled ? (
+        <div className="tool-group" aria-label="Room proposals">
+          <button
+            type="button"
+            className={`tool-btn${roomPanelOpen ? ' active' : ''}`}
+            onClick={onToggleRoomPanel}
+            aria-pressed={roomPanelOpen}
+            title="Recover editable room proposals from confirmed wall geometry"
+          >
+            <Layers size={13} /> Rooms{roomCount ? ` ${roomCount}` : ''}
+          </button>
+        </div>
+      ) : null}
+
+      {scheduleExtractionEnabled ? (
+        <div className="tool-group" aria-label="Schedule extraction">
+          <button
+            type="button"
+            className={`tool-btn${schedulePanelOpen ? ' active' : ''}`}
+            onClick={onToggleSchedulePanel}
+            aria-pressed={schedulePanelOpen}
+            title="Extract a door/window schedule region"
+          >
+            <FileSpreadsheet size={13} /> Schedules{scheduleCount ? ` ${scheduleCount}` : ''}
+          </button>
+        </div>
+      ) : null}
 
       <span style={{ flex: 1 }} />
 

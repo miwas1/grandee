@@ -159,6 +159,11 @@ export function Day4WallPanel({
               {face.net_area_m2 ?? 'pending'} m² ({face.deductions.length} hosted)
             </div>
           ))}
+          {breakdown.host_openings.some((host) => host.resolution_status === 'pending_split_resolution') ? (
+            <div className="entity-sub" role="status">
+              A hosted opening is split by a wall split point and needs its relationship resolved.
+            </div>
+          ) : null}
           <div className="entity-sub">Host openings</div>
           {openings.map((opening) => (
             <div key={opening.id} className="benchmark-actions">

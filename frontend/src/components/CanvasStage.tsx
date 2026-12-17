@@ -32,6 +32,10 @@ import { BenchmarkOverlay, type BenchmarkDraft, type BenchmarkLayerProps } from 
 import { DetectorOverlay, type DetectorLayerProps } from './DetectorOverlay'
 import { SimilarityOverlay, type SimilarityDraft, type SimilarityLayerProps } from './SimilarityOverlay'
 import { ReviewOverlay, type ReviewLayerProps } from './ReviewOverlay'
+import { WallSuggestionOverlay, type WallSuggestionDraft, type WallSuggestionLayerProps } from './WallSuggestionOverlay'
+import { HostSuggestionOverlay, type HostSuggestionDraft, type HostSuggestionLayerProps } from './HostSuggestionOverlay'
+import { RoomProposalOverlay, type RoomProposalDraft, type RoomProposalLayerProps } from './RoomProposalOverlay'
+import { ScheduleOverlay, type ScheduleDraft, type ScheduleLayerProps } from './ScheduleOverlay'
 import { DRAWING_TOOLS } from '../hooks/useSimilarityWorkspace'
 import { EmptyState } from './ui'
 
@@ -72,6 +76,14 @@ interface CanvasStageProps {
   similarityLayer?: SimilarityLayerProps | null
   /** Outline of the region or empty cell being reviewed (only while Review is open). */
   reviewLayer?: ReviewLayerProps | null
+  /** Vector wall suggestion proposals and region selection (only while Walls is open). */
+  wallLayer?: WallSuggestionLayerProps | null
+  /** Opening host proposals and region selection (only while Hosts is open). */
+  hostLayer?: HostSuggestionLayerProps | null
+  /** Room proposals and region selection (only while Rooms is open). */
+  roomLayer?: RoomProposalLayerProps | null
+  /** Schedule extraction region/guides/records (only while Schedules is open). */
+  scheduleLayer?: ScheduleLayerProps | null
   /** Entities that contribute to the selected bill row (distinct from selection). */
   highlightedEntityIds?: string[]
   /** Highest-priority hint while a correction mode (e.g. merge pick) is active. */
@@ -104,6 +116,10 @@ export const CanvasStage = forwardRef<StageHandle, CanvasStageProps>(function Ca
     detectorLayer,
     similarityLayer,
     reviewLayer,
+    wallLayer,
+    hostLayer,
+    roomLayer,
+    scheduleLayer,
     highlightedEntityIds,
     correctionHint,
     lockMarkers,
@@ -138,6 +154,14 @@ export const CanvasStage = forwardRef<StageHandle, CanvasStageProps>(function Ca
   const benchDraftRef = useRef<{ pointerId: number; start: NormPoint; startX: number; startY: number } | null>(null)
   const [simDraft, setSimDraft] = useState<SimilarityDraft | null>(null)
   const simDraftRef = useRef<{ start: NormPoint; startX: number; startY: number } | null>(null)
+  const [wallDraft, setWallDraft] = useState<WallSuggestionDraft | null>(null)
+  const wallDraftRef = useRef<{ start: NormPoint; startX: number; startY: number } | null>(null)
+  const [hostDraft, setHostDraft] = useState<HostSuggestionDraft | null>(null)
+  const hostDraftRef = useRef<{ start: NormPoint; startX: number; startY: number } | null>(null)
+  const [roomDraft, setRoomDraft] = useState<RoomProposalDraft | null>(null)
+  const roomDraftRef = useRef<{ start: NormPoint; startX: number; startY: number } | null>(null)
+  const [scheduleDraft, setScheduleDraft] = useState<ScheduleDraft | null>(null)
+  const scheduleDraftRef = useRef<{ start: NormPoint; startX: number; startY: number } | null>(null)
   const similarityDrawing = Boolean(similarityLayer && DRAWING_TOOLS.includes(similarityLayer.tool))
   const renderTaskRef = useRef<RenderTask | null>(null)
   // Latest rendered viewport, read by imperative helpers outside render.
@@ -359,6 +383,86 @@ export const CanvasStage = forwardRef<StageHandle, CanvasStageProps>(function Ca
     setSimDraft(null)
   }, [similarityLayer?.tool, sheet.id])
 
+  useEffect(() => {
+    wallDraftRef.current = null
+    setWallDraft(null)
+  }, [wallLayer?.tool, sheet.id])
+
+  useEffect(() => {
+    if (!wallLayer || wallLayer.tool !== 'region') return
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        event.stopImmediatePropagation()
+        wallDraftRef.current = null
+        setWallDraft(null)
+        wallLayer.onCancelRegion()
+      }
+    }
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
+  }, [wallLayer])
+
+  useEffect(() => {
+    hostDraftRef.current = null
+    setHostDraft(null)
+  }, [hostLayer?.tool, sheet.id])
+
+  useEffect(() => {
+    if (!hostLayer || hostLayer.tool !== 'region') return
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        event.stopImmediatePropagation()
+        hostDraftRef.current = null
+        setHostDraft(null)
+        hostLayer.onCancelRegion()
+      }
+    }
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
+  }, [hostLayer])
+
+  useEffect(() => {
+    roomDraftRef.current = null
+    setRoomDraft(null)
+  }, [roomLayer?.tool, sheet.id])
+
+  useEffect(() => {
+    if (!roomLayer || roomLayer.tool !== 'region') return
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        event.stopImmediatePropagation()
+        roomDraftRef.current = null
+        setRoomDraft(null)
+        roomLayer.onCancelRegion()
+      }
+    }
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
+  }, [roomLayer])
+
+  useEffect(() => {
+    scheduleDraftRef.current = null
+    setScheduleDraft(null)
+  }, [scheduleLayer?.tool, sheet.id])
+
+  useEffect(() => {
+    if (!scheduleLayer || scheduleLayer.tool !== 'region') return
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        event.stopImmediatePropagation()
+        scheduleDraftRef.current = null
+        setScheduleDraft(null)
+        scheduleLayer.onCancelRegion()
+      }
+    }
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
+  }, [scheduleLayer])
+
   const finishTrace = useCallback(() => {
     if (!tracing) return
     const points = cleanTrace(trace)
@@ -428,6 +532,42 @@ export const CanvasStage = forwardRef<StageHandle, CanvasStageProps>(function Ca
 
   const onPointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
     if (event.button !== 0) return
+    if (scheduleLayer && scheduleLayer.tool === 'region') {
+      const point = toNormalised(event.clientX, event.clientY)
+      if (!point) return
+      const start: NormPoint = [point.x, point.y]
+      scheduleDraftRef.current = { start, startX: event.clientX, startY: event.clientY }
+      setScheduleDraft({ start, end: start })
+      event.currentTarget.setPointerCapture(event.pointerId)
+      return
+    }
+    if (roomLayer && roomLayer.tool === 'region') {
+      const point = toNormalised(event.clientX, event.clientY)
+      if (!point) return
+      const start: NormPoint = [point.x, point.y]
+      roomDraftRef.current = { start, startX: event.clientX, startY: event.clientY }
+      setRoomDraft({ start, end: start })
+      event.currentTarget.setPointerCapture(event.pointerId)
+      return
+    }
+    if (hostLayer && hostLayer.tool === 'region') {
+      const point = toNormalised(event.clientX, event.clientY)
+      if (!point) return
+      const start: NormPoint = [point.x, point.y]
+      hostDraftRef.current = { start, startX: event.clientX, startY: event.clientY }
+      setHostDraft({ start, end: start })
+      event.currentTarget.setPointerCapture(event.pointerId)
+      return
+    }
+    if (wallLayer && wallLayer.tool === 'region') {
+      const point = toNormalised(event.clientX, event.clientY)
+      if (!point) return
+      const start: NormPoint = [point.x, point.y]
+      wallDraftRef.current = { start, startX: event.clientX, startY: event.clientY }
+      setWallDraft({ start, end: start })
+      event.currentTarget.setPointerCapture(event.pointerId)
+      return
+    }
     if (similarityDrawing && similarityLayer) {
       const point = toNormalised(event.clientX, event.clientY)
       if (!point) return
@@ -473,6 +613,30 @@ export const CanvasStage = forwardRef<StageHandle, CanvasStageProps>(function Ca
 
   const onPointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
     if (tracing && !dragRef.current?.moved) setHover(tracePoint(event))
+    const scheduleActive = scheduleDraftRef.current
+    if (scheduleActive) {
+      const point = toNormalised(event.clientX, event.clientY)
+      if (point) setScheduleDraft({ start: scheduleActive.start, end: [point.x, point.y] })
+      return
+    }
+    const roomActive = roomDraftRef.current
+    if (roomActive) {
+      const point = toNormalised(event.clientX, event.clientY)
+      if (point) setRoomDraft({ start: roomActive.start, end: [point.x, point.y] })
+      return
+    }
+    const hostActive = hostDraftRef.current
+    if (hostActive) {
+      const point = toNormalised(event.clientX, event.clientY)
+      if (point) setHostDraft({ start: hostActive.start, end: [point.x, point.y] })
+      return
+    }
+    const wallActive = wallDraftRef.current
+    if (wallActive) {
+      const point = toNormalised(event.clientX, event.clientY)
+      if (point) setWallDraft({ start: wallActive.start, end: [point.x, point.y] })
+      return
+    }
     const simActive = simDraftRef.current
     if (simActive && similarityLayer) {
       const point = toNormalised(event.clientX, event.clientY)
@@ -508,6 +672,70 @@ export const CanvasStage = forwardRef<StageHandle, CanvasStageProps>(function Ca
   }
 
   const onPointerUp = (event: React.PointerEvent<HTMLDivElement>) => {
+    const scheduleActive = scheduleDraftRef.current
+    if (scheduleActive) {
+      scheduleDraftRef.current = null
+      setScheduleDraft(null)
+      const point = toNormalised(event.clientX, event.clientY)
+      const distance = Math.hypot(event.clientX - scheduleActive.startX, event.clientY - scheduleActive.startY)
+      if (!scheduleLayer || !point || distance < 4) return
+      const bbox = [
+        Math.min(scheduleActive.start[0], point.x),
+        Math.min(scheduleActive.start[1], point.y),
+        Math.max(scheduleActive.start[0], point.x),
+        Math.max(scheduleActive.start[1], point.y),
+      ]
+      if (bbox[2] - bbox[0] > 0.002 && bbox[3] - bbox[1] > 0.002) scheduleLayer.onDrawRegion(bbox)
+      return
+    }
+    const roomActive = roomDraftRef.current
+    if (roomActive) {
+      roomDraftRef.current = null
+      setRoomDraft(null)
+      const point = toNormalised(event.clientX, event.clientY)
+      const distance = Math.hypot(event.clientX - roomActive.startX, event.clientY - roomActive.startY)
+      if (!roomLayer || !point || distance < 4) return
+      const bbox = [
+        Math.min(roomActive.start[0], point.x),
+        Math.min(roomActive.start[1], point.y),
+        Math.max(roomActive.start[0], point.x),
+        Math.max(roomActive.start[1], point.y),
+      ]
+      if (bbox[2] - bbox[0] > 0.002 && bbox[3] - bbox[1] > 0.002) roomLayer.onDrawRegion(bbox)
+      return
+    }
+    const hostActive = hostDraftRef.current
+    if (hostActive) {
+      hostDraftRef.current = null
+      setHostDraft(null)
+      const point = toNormalised(event.clientX, event.clientY)
+      const distance = Math.hypot(event.clientX - hostActive.startX, event.clientY - hostActive.startY)
+      if (!hostLayer || !point || distance < 4) return
+      const bbox = [
+        Math.min(hostActive.start[0], point.x),
+        Math.min(hostActive.start[1], point.y),
+        Math.max(hostActive.start[0], point.x),
+        Math.max(hostActive.start[1], point.y),
+      ]
+      if (bbox[2] - bbox[0] > 0.002 && bbox[3] - bbox[1] > 0.002) hostLayer.onDrawRegion(bbox)
+      return
+    }
+    const wallActive = wallDraftRef.current
+    if (wallActive) {
+      wallDraftRef.current = null
+      setWallDraft(null)
+      const point = toNormalised(event.clientX, event.clientY)
+      const distance = Math.hypot(event.clientX - wallActive.startX, event.clientY - wallActive.startY)
+      if (!wallLayer || !point || distance < 4) return
+      const bbox = [
+        Math.min(wallActive.start[0], point.x),
+        Math.min(wallActive.start[1], point.y),
+        Math.max(wallActive.start[0], point.x),
+        Math.max(wallActive.start[1], point.y),
+      ]
+      if (bbox[2] - bbox[0] > 0.002 && bbox[3] - bbox[1] > 0.002) wallLayer.onDrawRegion(bbox)
+      return
+    }
     const simActive = simDraftRef.current
     if (simActive) {
       simDraftRef.current = null
@@ -617,6 +845,26 @@ export const CanvasStage = forwardRef<StageHandle, CanvasStageProps>(function Ca
     ? 'Click a candidate to inspect it · colours show matched / false positive / duplicate / missed reference'
     : null
 
+  const wallHint =
+    wallLayer && wallLayer.tool === 'region'
+      ? 'Drag a rectangle over the architectural plan region to suggest walls · Esc cancels'
+      : null
+
+  const hostHint =
+    hostLayer && hostLayer.tool === 'region'
+      ? 'Drag a rectangle over the plan region containing the openings · Esc cancels'
+      : null
+
+  const roomHint =
+    roomLayer && roomLayer.tool === 'region'
+      ? 'Drag a rectangle over the plan region to recover rooms · Esc cancels'
+      : null
+
+  const scheduleHint =
+    scheduleLayer && scheduleLayer.tool === 'region'
+      ? 'Drag a rectangle over the door/window schedule · Esc cancels'
+      : null
+
   const similarityHint = (() => {
     switch (similarityLayer?.tool) {
       case 'draw':
@@ -637,6 +885,14 @@ export const CanvasStage = forwardRef<StageHandle, CanvasStageProps>(function Ca
   const contributingIds = new Set(highlightedEntityIds ?? [])
   const hint = correctionHint
     ? correctionHint
+    : scheduleHint
+    ? scheduleHint
+    : roomHint
+    ? roomHint
+    : hostHint
+    ? hostHint
+    : wallHint
+    ? wallHint
     : tracing
     ? traceHint(tracing, cleanTrace(trace).length)
     : similarityLayer && similarityLayer.tool !== 'none'
@@ -660,7 +916,7 @@ export const CanvasStage = forwardRef<StageHandle, CanvasStageProps>(function Ca
   return (
     <div
       ref={stageRef}
-      className={`canvas-stage${tool !== 'select' || similarityDrawing ? ' annotating' : ''}${tool === 'axis' ? ' drawing-axis' : ''}${dragging ? ' panning' : ''}`}
+      className={`canvas-stage${tool !== 'select' || similarityDrawing || Boolean(wallLayer && wallLayer.tool === 'region') || Boolean(hostLayer && hostLayer.tool === 'region') || Boolean(roomLayer && roomLayer.tool === 'region') || Boolean(scheduleLayer && scheduleLayer.tool === 'region') ? ' annotating' : ''}${tool === 'axis' ? ' drawing-axis' : ''}${dragging ? ' panning' : ''}`}
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}
@@ -673,9 +929,17 @@ export const CanvasStage = forwardRef<StageHandle, CanvasStageProps>(function Ca
         draftRef.current = null
         benchDraftRef.current = null
         simDraftRef.current = null
+        wallDraftRef.current = null
+        hostDraftRef.current = null
+        roomDraftRef.current = null
+        scheduleDraftRef.current = null
         setDraftAxis(null)
         setBenchDraft(null)
         setSimDraft(null)
+        setWallDraft(null)
+        setHostDraft(null)
+        setRoomDraft(null)
+        setScheduleDraft(null)
         setDragging(false)
       }}
       role="application"
@@ -736,6 +1000,18 @@ export const CanvasStage = forwardRef<StageHandle, CanvasStageProps>(function Ca
                 <SimilarityOverlay layer={similarityLayer} draft={simDraft} toScreen={toScreen} toNormalised={toNormalised} />
               ) : null}
               {reviewLayer ? <ReviewOverlay layer={reviewLayer} toScreen={toScreen} /> : null}
+              {wallLayer ? (
+                <WallSuggestionOverlay layer={wallLayer} draft={wallDraft} toScreen={toScreen} />
+              ) : null}
+              {hostLayer ? (
+                <HostSuggestionOverlay layer={hostLayer} draft={hostDraft} toScreen={toScreen} />
+              ) : null}
+              {roomLayer ? (
+                <RoomProposalOverlay layer={roomLayer} draft={roomDraft} toScreen={toScreen} />
+              ) : null}
+              {scheduleLayer ? (
+                <ScheduleOverlay layer={scheduleLayer} draft={scheduleDraft} toScreen={toScreen} />
+              ) : null}
               {traced.map((entity) => {
                 const points = entity.points
                   .map(([x, y]) => toScreen({ x, y }))

@@ -20,6 +20,10 @@ import { useGridWorkspace } from '../hooks/useGridWorkspace'
 import { useBenchmarkWorkspace } from '../hooks/useBenchmarkWorkspace'
 import { useDetectorWorkspace } from '../hooks/useDetectorWorkspace'
 import { useSimilarityWorkspace } from '../hooks/useSimilarityWorkspace'
+import { useWallWorkspace } from '../hooks/useWallWorkspace'
+import { useHostWorkspace } from '../hooks/useHostWorkspace'
+import { useRoomWorkspace } from '../hooks/useRoomWorkspace'
+import { useScheduleWorkspace } from '../hooks/useScheduleWorkspace'
 import type { TakeoffWorkspace } from '../hooks/useTakeoffWorkspace'
 import { nudgeBox, visibleMatches } from '../lib/similarity'
 import { highlightAxes, type TraceKind } from '../lib/references'
@@ -34,6 +38,10 @@ import { BenchmarkPanel } from './BenchmarkPanel'
 import { DetectorPanel } from './DetectorPanel'
 import { ReviewPanel } from './ReviewPanel'
 import { SimilarityPanel } from './SimilarityPanel'
+import { WallSuggestionPanel } from './WallSuggestionPanel'
+import { HostSuggestionPanel } from './HostSuggestionPanel'
+import { RoomProposalPanel } from './RoomProposalPanel'
+import { SchedulePanel } from './SchedulePanel'
 import { CanvasStage, type StageHandle } from './CanvasStage'
 import { CorrectionBar } from './CorrectionBar'
 import { EntityInspector } from './EntityInspector'
@@ -151,6 +159,10 @@ export function DrawingViewer({
   const benchmark = useBenchmarkWorkspace(sheet.drawing_id, sheet.id, notify)
   const detector = useDetectorWorkspace(sheet.id, notify)
   const similarity = useSimilarityWorkspace(project.id, sheet.id, notify)
+  const wall = useWallWorkspace(sheet.id, notify)
+  const host = useHostWorkspace(sheet.id, notify)
+  const room = useRoomWorkspace(sheet.id, notify)
+  const schedule = useScheduleWorkspace(sheet.id, notify)
   const setGridVisible = grid.setVisible
   // Merge pick mode: the kept occurrence waits for a second marker click.
   const [mergePick, setMergePick] = useState<
@@ -229,6 +241,34 @@ export function DrawingViewer({
     if (similarity.panelOpen && tool !== 'select') similarity.setPanelOpen(false)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tool, similarity.panelOpen])
+  useEffect(() => {
+    if (wall.panelOpen && tool !== 'select') {
+      wall.setPanelOpen(false)
+      wall.setTool('none')
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tool, wall.panelOpen])
+  useEffect(() => {
+    if (host.panelOpen && tool !== 'select') {
+      host.setPanelOpen(false)
+      host.setTool('none')
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tool, host.panelOpen])
+  useEffect(() => {
+    if (room.panelOpen && tool !== 'select') {
+      room.setPanelOpen(false)
+      room.setTool('none')
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tool, room.panelOpen])
+  useEffect(() => {
+    if (schedule.panelOpen && tool !== 'select') {
+      schedule.setPanelOpen(false)
+      schedule.setTool('none')
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tool, schedule.panelOpen])
 
   // Review and the drawing-side panels (Grid, Benchmark, Detector, Find
   // Similar) share one side-panel slot: opening Review closes the others.
@@ -239,6 +279,14 @@ export function DrawingViewer({
     benchmark.setPanelOpen(false)
     detector.setPanelOpen(false)
     similarity.setPanelOpen(false)
+    wall.setPanelOpen(false)
+    wall.setTool('none')
+    host.setPanelOpen(false)
+    host.setTool('none')
+    room.setPanelOpen(false)
+    room.setTool('none')
+    schedule.setPanelOpen(false)
+    schedule.setTool('none')
     selectAxis(null)
     if (tool !== 'select') onToolChange('select')
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -252,6 +300,14 @@ export function DrawingViewer({
     benchmark.setPanelOpen(false)
     detector.setPanelOpen(false)
     similarity.setPanelOpen(false)
+    wall.setPanelOpen(false)
+    wall.setTool('none')
+    host.setPanelOpen(false)
+    host.setTool('none')
+    room.setPanelOpen(false)
+    room.setTool('none')
+    schedule.setPanelOpen(false)
+    schedule.setTool('none')
     selectAxis(null)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [modalOpen])
@@ -459,6 +515,10 @@ export function DrawingViewer({
         grid.setPanelOpen(false)
         benchmark.setPanelOpen(false)
         detector.setPanelOpen(false)
+        wall.setPanelOpen(false)
+        host.setPanelOpen(false)
+        room.setPanelOpen(false)
+        schedule.setPanelOpen(false)
         selectAxis(null)
         if (tool !== 'select') onToolChange('select')
       }
@@ -624,6 +684,10 @@ export function DrawingViewer({
             benchmark.setPanelOpen(false)
             detector.setPanelOpen(false)
             similarity.setPanelOpen(false)
+            wall.setPanelOpen(false)
+            host.setPanelOpen(false)
+            room.setPanelOpen(false)
+            schedule.setPanelOpen(false)
             grid.setVisible(true)
             onSelectEntity(null)
             if (tool !== 'select' && tool !== 'axis') onToolChange('select')
@@ -641,6 +705,10 @@ export function DrawingViewer({
             grid.setPanelOpen(false)
             detector.setPanelOpen(false)
             similarity.setPanelOpen(false)
+            wall.setPanelOpen(false)
+            host.setPanelOpen(false)
+            room.setPanelOpen(false)
+            schedule.setPanelOpen(false)
             selectAxis(null)
             onSelectEntity(null)
             onToolChange('select')
@@ -656,6 +724,10 @@ export function DrawingViewer({
             grid.setPanelOpen(false)
             benchmark.setPanelOpen(false)
             similarity.setPanelOpen(false)
+            wall.setPanelOpen(false)
+            host.setPanelOpen(false)
+            room.setPanelOpen(false)
+            schedule.setPanelOpen(false)
             selectAxis(null)
             onSelectEntity(null)
             onToolChange('select')
@@ -669,6 +741,94 @@ export function DrawingViewer({
             (row) => row.status === 'proposed' && row.score >= similarity.threshold && !(similarity.hideConfirmed && row.kind === 'confirmed'),
           ).length
         }
+        wallSuggestionsEnabled={wall.enabled}
+        wallPanelOpen={wall.panelOpen}
+        wallCount={wall.candidates.length}
+        onToggleWallPanel={() => {
+          const next = !wall.panelOpen
+          wall.setPanelOpen(next)
+          if (next) {
+            onCloseReview()
+            grid.setPanelOpen(false)
+            benchmark.setPanelOpen(false)
+            detector.setPanelOpen(false)
+            similarity.setPanelOpen(false)
+            host.setPanelOpen(false)
+            room.setPanelOpen(false)
+            schedule.setPanelOpen(false)
+            selectAxis(null)
+            onSelectEntity(null)
+            onToolChange('select')
+          } else {
+            wall.setTool('none')
+          }
+        }}
+        hostSuggestionsEnabled={host.enabled}
+        hostPanelOpen={host.panelOpen}
+        hostCount={host.openings.length}
+        onToggleHostPanel={() => {
+          const next = !host.panelOpen
+          host.setPanelOpen(next)
+          if (next) {
+            onCloseReview()
+            grid.setPanelOpen(false)
+            benchmark.setPanelOpen(false)
+            detector.setPanelOpen(false)
+            similarity.setPanelOpen(false)
+            wall.setPanelOpen(false)
+            room.setPanelOpen(false)
+            schedule.setPanelOpen(false)
+            selectAxis(null)
+            onSelectEntity(null)
+            onToolChange('select')
+          } else {
+            host.setTool('none')
+          }
+        }}
+        roomSuggestionsEnabled={room.enabled}
+        roomPanelOpen={room.panelOpen}
+        roomCount={room.rooms.length}
+        onToggleRoomPanel={() => {
+          const next = !room.panelOpen
+          room.setPanelOpen(next)
+          if (next) {
+            onCloseReview()
+            grid.setPanelOpen(false)
+            benchmark.setPanelOpen(false)
+            detector.setPanelOpen(false)
+            similarity.setPanelOpen(false)
+            wall.setPanelOpen(false)
+            host.setPanelOpen(false)
+            schedule.setPanelOpen(false)
+            selectAxis(null)
+            onSelectEntity(null)
+            onToolChange('select')
+          } else {
+            room.setTool('none')
+          }
+        }}
+        scheduleExtractionEnabled={schedule.enabled}
+        schedulePanelOpen={schedule.panelOpen}
+        scheduleCount={schedule.records.length}
+        onToggleSchedulePanel={() => {
+          const next = !schedule.panelOpen
+          schedule.setPanelOpen(next)
+          if (next) {
+            onCloseReview()
+            grid.setPanelOpen(false)
+            benchmark.setPanelOpen(false)
+            detector.setPanelOpen(false)
+            similarity.setPanelOpen(false)
+            wall.setPanelOpen(false)
+            host.setPanelOpen(false)
+            room.setPanelOpen(false)
+            selectAxis(null)
+            onSelectEntity(null)
+            onToolChange('select')
+          } else {
+            schedule.setTool('none')
+          }
+        }}
       />
       <div className="viewer-body">
         <SheetRail drawings={drawings} activeSheetId={sheet.id} onSelect={onOpenSheet} />
@@ -776,6 +936,66 @@ export function DrawingViewer({
                   }
                 : null
             }
+            scheduleLayer={
+              schedule.panelOpen
+                ? {
+                    tool: schedule.tool,
+                    regionBox: schedule.region?.sheet_id === sheet.id ? schedule.region.bbox : null,
+                    table: schedule.run?.table ?? null,
+                    records: schedule.records,
+                    selectedRecordId: schedule.selectedRecordId,
+                    onSelectRecord: (recordId) => schedule.selectRecord(recordId),
+                    onDrawRegion: schedule.setRegionFromBox,
+                    onCancelRegion: schedule.cancelRegion,
+                  }
+                : null
+            }
+            roomLayer={
+              room.panelOpen
+                ? {
+                    tool: room.tool,
+                    regionBox: room.region?.sheet_id === sheet.id ? room.region.bbox : null,
+                    rooms: room.rooms,
+                    exteriorSpaces: room.run?.exterior_spaces ?? [],
+                    repairIssues: room.run?.repair_issues ?? [],
+                    temporaryClosures: room.run?.temporary_closures ?? [],
+                    selectedRoomId: room.selectedRoomId,
+                    selectedIssueId: room.selectedIssueId,
+                    onSelectRoom: (roomId) => room.selectRoom(roomId),
+                    onSelectIssue: (issueId) => room.selectIssue(issueId),
+                    onDrawRegion: room.setRegionFromBox,
+                    onCancelRegion: room.cancelRegion,
+                  }
+                : null
+            }
+            hostLayer={
+              host.panelOpen
+                ? {
+                    tool: host.tool,
+                    regionBox: host.region?.sheet_id === sheet.id ? host.region.bbox : null,
+                    openings: host.openings,
+                    selectedOpeningId: host.selectedOpeningId,
+                    selectedCandidateKey: host.selectedCandidateKey,
+                    onSelectOpening: host.selectOpening,
+                    onSelectCandidate: (candidateKey) => host.selectCandidate(candidateKey),
+                    onDrawRegion: host.setRegionFromBox,
+                    onCancelRegion: host.cancelRegion,
+                  }
+                : null
+            }
+            wallLayer={
+              wall.panelOpen
+                ? {
+                    tool: wall.tool,
+                    regionBox: wall.region?.sheet_id === sheet.id ? wall.region.bbox : null,
+                    candidates: wall.visibleCandidates,
+                    selectedId: wall.selectedId,
+                    onSelectCandidate: (candidateId) => wall.selectCandidate(candidateId),
+                    onDrawRegion: wall.setRegionFromBox,
+                    onCancelRegion: wall.cancelRegion,
+                  }
+                : null
+            }
             onCreateAxis={(start, end) => {
               grid.createAxis(start, end)
               onToolChange('select')
@@ -813,7 +1033,51 @@ export function DrawingViewer({
             </span>
           ) : null}
         </div>
-        {grid.panelOpen ? (
+        {schedule.panelOpen ? (
+          <SchedulePanel
+            workspace={schedule}
+            sheet={sheet}
+            onOpenSheet={onOpenSheet}
+            onFocusBox={(sheetId, box) => onFocusBox(sheetId, box)}
+          />
+        ) : room.panelOpen ? (
+          <RoomProposalPanel
+            workspace={room}
+            sheet={sheet}
+            onOpenSheet={onOpenSheet}
+            onFocusBox={(sheetId, box) => onFocusBox(sheetId, box)}
+          />
+        ) : host.panelOpen ? (
+          <HostSuggestionPanel
+            workspace={host}
+            sheet={sheet}
+            onOpenSheet={onOpenSheet}
+            onFocusBox={(sheetId, box) => onFocusBox(sheetId, box)}
+          />
+        ) : wall.panelOpen ? (
+          <WallSuggestionPanel
+            workspace={wall}
+            sheet={sheet}
+            onOpenSheet={onOpenSheet}
+            onOpenGridReference={(candidate) => {
+              if (candidate.focus_box) onFocusBox(sheet.id, candidate.focus_box)
+              wall.setPanelOpen(false)
+              grid.setPanelOpen(true)
+              grid.setVisible(true)
+              notify(
+                candidate.grid_reference
+                  ? `Grid reference: ${candidate.grid_reference} (${candidate.sheet_reference})`
+                  : `No grid reference for this proposal on ${candidate.sheet_reference}.`,
+                'info',
+              )
+            }}
+            onTraceManually={() => {
+              wall.setPanelOpen(false)
+              wall.setTool('none')
+              onToolChange('wall')
+            }}
+          />
+        ) : grid.panelOpen ? (
           <GridPanel grid={grid} tool={tool} onToolChange={onToolChange} />
         ) : benchmark.panelOpen ? (
           <BenchmarkPanel workspace={benchmark} sheet={sheet} />
