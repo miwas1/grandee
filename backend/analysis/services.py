@@ -1357,6 +1357,17 @@ def apply_changes(
                 run.summary = summary
 
     run = AnalysisRun.objects.select_related("project").get(id=run_id)
+    if bill_result is not None:
+        # Reapply the bill impact onto the freshly loaded row so reopening the
+        # run shows the same summary that the apply response returned.
+        summary = dict(run.summary or {})
+        timings = dict(summary.get("timings") or {})
+        timings["bill_s"] = round(
+            float(timings.get("bill_s", 0.0)) + float(bill_result.get("duration_s", 0.0) or 0.0), 4
+        )
+        summary["timings"] = timings
+        summary["bill"] = {k: v for k, v in bill_result.items() if k != "duration_s"}
+        run.summary = summary
     _refresh_run_status(run)
     _refresh_summary(run)
     run.save()
