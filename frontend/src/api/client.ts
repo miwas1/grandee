@@ -63,6 +63,18 @@ import type {
   SheetPatch,
   WallBreakdownPayload,
   WallRunPayload,
+  Day4Status,
+  WallSuggestionRunPayload,
+  WallSuggestionAcceptResult,
+  HostSuggestionRunPayload,
+  HostConfirmResult,
+  HostDecisionPayload,
+  RoomProposalRunPayload,
+  RoomApproveResult,
+  ScheduleExtractionRunPayload,
+  ScheduleRecordPayload,
+  SchedulePairPayload,
+  ScheduleDiscrepancyPayload,
   SheetReferences,
   SheetGrids,
   SplitEntityResponse,
@@ -173,10 +185,7 @@ export const api = {
   deleteEntity: (entityId: string) =>
     request<{ detail: string }>(`/entities/${entityId}`, { method: 'DELETE' }),
 
-  day4Status: () =>
-    request<{ wall_measurements_enabled: boolean; typed_boq_links_enabled: boolean; pdfium_vector_extractor_enabled: boolean }>(
-      '/day4/status',
-    ),
+  day4Status: () => request<Day4Status>('/day4/status'),
   listWallRuns: (sheetId: string) =>
     request<{ sheet_id: string; wall_runs: WallRunPayload[] }>(`/sheets/${sheetId}/wall-runs`),
   createWallRun: (sheetId: string, body: Record<string, unknown>) =>
@@ -187,6 +196,172 @@ export const api = {
     request<OpeningHostPayload>(`/wall-runs/${wallRunId}/openings`, jsonBody('POST', body)),
   wallBreakdown: (wallRunId: string) =>
     request<WallBreakdownPayload>(`/wall-runs/${wallRunId}/breakdown`),
+  suggestWalls: (
+    sheetId: string,
+    body: { region?: number[] | null; settings?: Record<string, unknown> | null; refresh?: boolean },
+  ) => request<WallSuggestionRunPayload>(`/sheets/${sheetId}/wall-suggestions`, jsonBody('POST', body)),
+  getWallSuggestions: (runId: string) =>
+    request<WallSuggestionRunPayload>(`/wall-suggestions/${runId}`),
+  acceptWallCandidate: (
+    runId: string,
+    candidateId: string,
+    body: { label?: string; length_m?: string | null; height_m?: string | null; thickness_m?: string | null; confirmed_by?: string },
+  ) =>
+    request<WallSuggestionAcceptResult>(
+      `/wall-suggestions/${runId}/candidates/${encodeURIComponent(candidateId)}/accept`,
+      jsonBody('POST', body),
+    ),
+  rejectWallCandidate: (runId: string, candidateId: string, body: { reason?: string }) =>
+    request<{ decision: unknown }>(
+      `/wall-suggestions/${runId}/candidates/${encodeURIComponent(candidateId)}/reject`,
+      jsonBody('POST', body),
+    ),
+  editWallCandidate: (
+    runId: string,
+    candidateId: string,
+    body: { operation: string; params?: Record<string, unknown> },
+  ) =>
+    request<WallSuggestionRunPayload>(
+      `/wall-suggestions/${runId}/candidates/${encodeURIComponent(candidateId)}/edit`,
+      jsonBody('POST', body),
+    ),
+  undoWallSuggestions: (runId: string) =>
+    request<WallSuggestionRunPayload>(`/wall-suggestions/${runId}/undo`, jsonBody('POST', {})),
+  suggestHosts: (
+    sheetId: string,
+    body: { region?: number[] | null; settings?: Record<string, unknown> | null; refresh?: boolean },
+  ) => request<HostSuggestionRunPayload>(`/sheets/${sheetId}/host-suggestions`, jsonBody('POST', body)),
+  getHostSuggestions: (runId: string) =>
+    request<HostSuggestionRunPayload>(`/host-suggestions/${runId}`),
+  confirmHostSuggestion: (
+    runId: string,
+    occurrenceId: string,
+    body: {
+      wall_run_id: string
+      candidate_key?: string | null
+      affects_faces?: string[] | null
+      confirmed_by?: string
+      override_reason?: string
+      evidence_version?: string | null
+    },
+  ) =>
+    request<HostConfirmResult>(
+      `/host-suggestions/${runId}/openings/${encodeURIComponent(occurrenceId)}/confirm`,
+      jsonBody('POST', body),
+    ),
+  rejectHostSuggestion: (
+    runId: string,
+    occurrenceId: string,
+    body: { candidate_key?: string | null; wall_run_id?: string | null; reason?: string },
+  ) =>
+    request<{ run: HostSuggestionRunPayload; decision: HostDecisionPayload; idempotent: boolean }>(
+      `/host-suggestions/${runId}/openings/${encodeURIComponent(occurrenceId)}/reject`,
+      jsonBody('POST', body),
+    ),
+  detachHostSuggestion: (runId: string, occurrenceId: string, body: { reason?: string }) =>
+    request<{ run: HostSuggestionRunPayload; decision: HostDecisionPayload }>(
+      `/host-suggestions/${runId}/openings/${encodeURIComponent(occurrenceId)}/detach`,
+      jsonBody('POST', body),
+    ),
+  undoHostSuggestions: (runId: string) =>
+    request<HostSuggestionRunPayload>(`/host-suggestions/${runId}/undo`, jsonBody('POST', {})),
+  suggestRooms: (
+    sheetId: string,
+    body: { region?: number[] | null; settings?: Record<string, unknown> | null; refresh?: boolean },
+  ) => request<RoomProposalRunPayload>(`/sheets/${sheetId}/room-proposals`, jsonBody('POST', body)),
+  getRoomProposals: (runId: string) =>
+    request<RoomProposalRunPayload>(`/room-proposals/${runId}`),
+  correctRoomBoundary: (runId: string, roomId: string, points: number[][]) =>
+    request<RoomProposalRunPayload>(
+      `/room-proposals/${runId}/rooms/${encodeURIComponent(roomId)}/correct`,
+      jsonBody('POST', { points }),
+    ),
+  renameRoom: (runId: string, roomId: string, name: string) =>
+    request<RoomProposalRunPayload>(
+      `/room-proposals/${runId}/rooms/${encodeURIComponent(roomId)}/rename`,
+      jsonBody('POST', { name }),
+    ),
+  reviewRoom: (runId: string, roomId: string, status: string, reviewedBy = 'QS') =>
+    request<RoomProposalRunPayload>(
+      `/room-proposals/${runId}/rooms/${encodeURIComponent(roomId)}/review`,
+      jsonBody('POST', { status, reviewed_by: reviewedBy }),
+    ),
+  splitRoom: (runId: string, roomId: string, params: Record<string, unknown>) =>
+    request<RoomProposalRunPayload>(
+      `/room-proposals/${runId}/rooms/${encodeURIComponent(roomId)}/split`,
+      jsonBody('POST', { params }),
+    ),
+  mergeRooms: (runId: string, roomId: string, otherRoomId: string) =>
+    request<RoomProposalRunPayload>(
+      `/room-proposals/${runId}/rooms/${encodeURIComponent(roomId)}/merge`,
+      jsonBody('POST', { other_room_id: otherRoomId }),
+    ),
+  undoRoomEdits: (runId: string) =>
+    request<RoomProposalRunPayload>(`/room-proposals/${runId}/undo`, jsonBody('POST', {})),
+  approveRoomVersion: (runId: string, body: { approved_by?: string; note?: string }) =>
+    request<RoomApproveResult>(`/room-proposals/${runId}/approve`, jsonBody('POST', body)),
+  getRoomVersion: (versionId: string) =>
+    request<{ id: string; version_number: number; rooms: unknown[] }>(`/room-plan-versions/${versionId}`),
+  extractSchedule: (
+    sheetId: string,
+    body: { region?: number[] | null; settings?: Record<string, unknown> | null; strategy?: string; refresh?: boolean },
+  ) => request<ScheduleExtractionRunPayload>(`/sheets/${sheetId}/schedule-extractions`, jsonBody('POST', body)),
+  getScheduleExtraction: (runId: string) =>
+    request<ScheduleExtractionRunPayload>(`/schedule-extractions/${runId}`),
+  updateScheduleGuides: (
+    runId: string,
+    body: { table_index?: number; row_guides?: number[] | null; column_guides?: number[] | null },
+  ) => request<ScheduleExtractionRunPayload>(`/schedule-extractions/${runId}/guides`, jsonBody('PATCH', body)),
+  updateScheduleMapping: (runId: string, columnMapping: Record<string, number | string | null>) =>
+    request<ScheduleExtractionRunPayload>(`/schedule-extractions/${runId}/mapping`, jsonBody('PATCH', { column_mapping: columnMapping })),
+  listScheduleRecords: (sheetId: string, runId?: string | null) =>
+    request<{ sheet_id: string; records: ScheduleRecordPayload[] }>(
+      `/sheets/${sheetId}/schedule-records${runId ? `?run_id=${encodeURIComponent(runId)}` : ''}`,
+    ),
+  patchScheduleRecord: (recordId: string, body: Record<string, unknown>) =>
+    request<ScheduleRecordPayload>(`/schedule-records/${recordId}`, jsonBody('PATCH', body)),
+  createManualScheduleRecord: (sheetId: string, body: Record<string, unknown>) =>
+    request<ScheduleRecordPayload>(`/sheets/${sheetId}/schedule-records`, jsonBody('POST', body)),
+  listProjectScheduleRuns: (projectId: string) =>
+    request<{
+      project_id: string
+      runs: {
+        run_id: string
+        sheet_id: string
+        sheet_reference: string
+        sheet_revision: string
+        floor: string
+        strategy: string
+        rows: number
+        updated_at: string
+      }[]
+    }>(`/projects/${projectId}/schedule-extractions`),
+  listSchedulePairs: (projectId: string) =>
+    request<{ project_id: string; pairs: SchedulePairPayload[] }>(`/projects/${projectId}/schedule-pairs`),
+  createSchedulePair: (
+    projectId: string,
+    body: {
+      schedule_run_id: string
+      building: string
+      floor_scope: string
+      sheet_revision: string
+      confirmed?: boolean
+      confirmed_by?: string
+      note?: string
+      preview_only?: boolean
+    },
+  ) => request<SchedulePairPayload>(`/projects/${projectId}/schedule-pairs`, jsonBody('POST', body)),
+  getSchedulePair: (pairId: string) => request<SchedulePairPayload>(`/schedule-pairs/${pairId}`),
+  reconcileSchedulePair: (pairId: string) =>
+    request<SchedulePairPayload>(`/schedule-pairs/${pairId}/reconcile`, jsonBody('POST', {})),
+  confirmSchedulePair: (pairId: string, body: { confirmed_by?: string }) =>
+    request<SchedulePairPayload>(`/schedule-pairs/${pairId}/confirm`, jsonBody('POST', body)),
+  resolveScheduleDiscrepancy: (discrepancyId: string, body: Record<string, unknown>) =>
+    request<SchedulePairPayload>(`/schedule-discrepancies/${discrepancyId}/resolve`, jsonBody('POST', body)),
+  listProjectScheduleDiscrepancies: (projectId: string) =>
+    request<{ project_id: string; discrepancies: ScheduleDiscrepancyPayload[] }>(
+      `/projects/${projectId}/schedule-discrepancies`,
+    ),
   getBoq: (projectId: string) => request<BOQ>(`/projects/${projectId}/boq`),
   createSection: (projectId: string, body: { code?: string; title: string; sort_order?: number }) =>
     request(`/projects/${projectId}/sections`, jsonBody('POST', body)),

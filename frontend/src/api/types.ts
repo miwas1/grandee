@@ -1,4 +1,5 @@
 export interface Sheet {
+  building?: string
   id: string
   drawing_id: string
   page_number: number
@@ -190,6 +191,7 @@ export interface BOQSection {
 }
 
 export interface BOQ {
+  schedule_discrepancies?: { pairs?: number; discrepancies?: number; open_material?: number; unknown?: number; marks?: string[] }
   sections: BOQSection[]
   total: string
   item_count: number
@@ -1594,6 +1596,13 @@ export interface OpeningHostPayload {
   tag: string
   grid_reference: string
   affects_faces: string[]
+  resolution_status?: 'pending_split_resolution' | 'resolved' | 'stale_invalidated'
+  status?: string
+  stale?: boolean
+  stale_reason?: string
+  evidence_version?: string
+  geometry_snapshot?: Record<string, unknown>
+  approval?: Record<string, unknown>
 }
 
 export interface WallBreakdownPayload {
@@ -1615,8 +1624,600 @@ export interface WallBreakdownPayload {
       approved_deduction_m2: string
       net_area_m2: string | null
       status: string
-      deductions: { host_id: string; occurrence_id: string; category: string; reference: string; area_m2: string | null; status: string }[]
+      deductions: {
+        host_id: string
+        occurrence_id: string
+        category: string
+        reference: string
+        area_m2: string | null
+        status: string
+        approved?: boolean
+        stale?: boolean
+        stale_reason?: string
+        evidence_version?: string
+      }[]
     }[]
     note: string
   }
+}
+
+export interface Day4Status {
+  wall_measurements_enabled: boolean
+  wall_suggestions_enabled: boolean
+  host_suggestions_enabled: boolean
+  room_suggestions_enabled: boolean
+  schedule_extraction_enabled: boolean
+  schedule_reconciliation_enabled: boolean
+  typed_boq_links_enabled: boolean
+  pdfium_vector_extractor_enabled: boolean
+}
+
+export interface WallSuggestionCandidate {
+  candidate_id: string
+  centerline: [number, number][]
+  centerline_pt?: number[][]
+  faces: { a: [number, number][]; b: [number, number][] }
+  length_pt: number
+  separation_pt: number
+  physical_thickness_m: null
+  orientation_deg: number
+  score: number
+  ambiguous: boolean
+  ambiguous_reasons: string[]
+  classification: string
+  internal_external: string
+  manual_edits: number
+  grid_reference: string
+  grid_reference_detail?: {
+    grid_text?: string
+    full_text?: string
+    reference_source?: string
+    status?: string
+    grid_system_id?: string | null
+    sheet_id?: string
+    sheet_reference?: string
+    page_number?: number
+    sheet_revision?: string
+  }
+  sheet_id: string
+  sheet_reference: string
+  page_number: number
+  sheet_revision: string
+  focus_box: number[] | null
+  existing_wall_run_id: string | null
+  label_suffix?: string
+  evidence: {
+    primitive_ids?: number[]
+    face_primitive_ids?: { a?: number[]; b?: number[] }
+    gaps?: { t0: number; t1: number; kind: string; opening_ids?: string[]; points?: [number, number][] }[]
+    openings?: {
+      occurrence_id?: string
+      category?: string
+      tag?: string
+      reference?: string
+      sheet_id?: string
+      focus_box?: number[] | null
+      t0?: number
+      t1?: number
+      distance_to_centerline_pt?: number
+    }[]
+    junction_support?: number
+    band?: { separation_pt: number; pair_count: number; shared_length_pt: number; source: string }
+    rescued_flags?: string[]
+    split_reason?: string
+    parent_candidate_id?: string
+    merged_from?: string[]
+    [key: string]: unknown
+  }
+}
+
+export interface WallSuggestionRunPayload {
+  run_id: string
+  sheet_id: string
+  sheet_reference: string
+  page_number: number
+  sheet_revision: string
+  drawing_sha256: string
+  region: number[]
+  settings: Record<string, unknown>
+  detector_version: string
+  cached: boolean
+  status: string
+  warnings: string[]
+  counts: Record<string, number | Record<string, number>>
+  bands: { separation_pt: number; pair_count: number; shared_length_pt: number; source: string }[]
+  candidates: WallSuggestionCandidate[]
+  decisions: { id: string; candidate_key: string; decision: string; wall_run_id: string | null; created_at: string | null }[]
+  accepted_keys: string[]
+  rejected_keys: string[]
+  rejected_lines: { primitive_id: number; reason: string; flags: string[]; coords: number[][] }[]
+  rejected_pairs: { runs: number[]; reason: string }[]
+  timings_ms: { extraction_ms?: number; detection_ms?: number; total_ms?: number; path?: string }
+  region_pt?: number[] | null
+  note: string
+  created_at: string
+  updated_at: string
+  history_depth: number
+  undo_available: boolean
+}
+
+export interface WallSuggestionAcceptResult {
+  wall_run: WallRunPayload
+  decision: { id: string; candidate_key: string; decision: string; wall_run_id: string | null }
+  breakdown: WallBreakdownPayload
+}
+
+export interface HostSuggestionCandidate {
+  candidate_key: string
+  wall_run_id: string
+  wall_reference: string
+  wall_points: [number, number][]
+  wall_sheet_revision: string
+  wall_floor: string
+  wall_grid_reference: string
+  wall_status: string
+  score: number
+  components: Record<string, number>
+  reasons: string[]
+  distance_pt: number
+  overlap_ratio: number
+  alignment_deg: number | null
+  gap_score: number
+  gap_reason: string
+  span_source: string
+  anchor_source: string
+  opening_span: [number, number][]
+  hinge: [number, number] | null
+  jambs: [number, number][] | null
+  anchor_pt: [number, number] | null
+  wall_angle_deg: number
+  wall_geometry_fingerprint: string
+  evidence_version: string
+  status: 'proposed' | 'tied' | 'existing_host' | 'alternative'
+  tie_reason?: string
+  segment_index?: number
+}
+
+export interface HostOpeningGeometry {
+  span_source: string
+  span: [number, number][] | null
+  hinge: [number, number] | null
+  hinge_side: string | null
+  swing: string | null
+  jambs: [number, number][] | null
+  bbox: number[]
+  x: number | null
+  y: number | null
+  points: number[][]
+  attributes_used: Record<string, { value?: string; confirmed?: boolean; source?: string }>
+  geometry_fingerprint: string
+}
+
+export interface HostExistingPayload {
+  id: string
+  wall_run_id: string
+  wall_reference: string
+  status: string
+  stale: boolean
+  stale_reason: string
+  evidence_version: string
+  geometry_snapshot: Record<string, unknown>
+  affects_faces: string[]
+  approval: Record<string, unknown>
+  sheet_revision: string
+  location_evidence: Record<string, unknown>
+}
+
+export interface HostDecisionPayload {
+  id: string
+  opening_occurrence_id: string
+  candidate_key: string
+  wall_run_id: string | null
+  action: string
+  evidence_version: string
+  geometry_snapshot: Record<string, unknown>
+  evidence: Record<string, unknown>
+  created_at: string | null
+}
+
+export interface HostOpeningRow {
+  occurrence_id: string
+  reference: string
+  category: string
+  tag: string
+  subtype: string
+  sheet_id: string
+  sheet_reference: string
+  floor: string
+  sheet_revision: string
+  grid_reference: string
+  grid_reference_full: string
+  geometry: HostOpeningGeometry
+  evidence_version: string
+  status: 'confirmed' | 'pending' | 'pending_tie' | 'stale' | 'unresolved'
+  tie_reason: string
+  unresolved_reason: string
+  proposed_wall_run_id: string | null
+  proposed_candidate_key: string | null
+  candidates: HostSuggestionCandidate[]
+  rejected_candidates: HostSuggestionCandidate[]
+  existing_host: HostExistingPayload | null
+  existing_hosts: HostExistingPayload[]
+  decisions: HostDecisionPayload[]
+}
+
+export interface HostSuggestionRunPayload {
+  run_id: string
+  sheet_id: string
+  sheet_reference: string
+  page_number: number
+  sheet_revision: string
+  floor: string
+  drawing_sha256: string
+  region: number[]
+  settings: Record<string, unknown>
+  detector_version: string
+  cached: boolean
+  status: string
+  warnings: string[]
+  counts: Record<string, number>
+  openings: HostOpeningRow[]
+  timings_ms: { total_ms?: number }
+  note: string
+  created_at: string
+  updated_at: string
+  history_depth: number
+  undo_available: boolean
+}
+
+export interface HostConfirmResult {
+  run: HostSuggestionRunPayload
+  host: OpeningHostPayload
+  decision: HostDecisionPayload | null
+  breakdown: WallBreakdownPayload
+  idempotent: boolean
+}
+
+export interface RoomWallFaceAdjacency {
+  wall_run_id: string
+  wall_reference: string
+  wall_points: [number, number][]
+  grid_reference: string
+  face_id: 'a' | 'b' | string
+  face_label: string
+  side: string
+  face_points: [number, number][]
+  face_offset_pending_scale: boolean
+  distance_pt: number
+  shared_length_pt: number
+}
+
+export interface RoomProposal {
+  room_id: string
+  polygon: [number, number][]
+  holes: [number, number][][]
+  has_holes: boolean
+  centroid: [number, number]
+  area_preview_pt2: number
+  area_unit: string
+  physical_floor_area_m2: null
+  is_topology_preview: boolean
+  space_type: string
+  source: string
+  name: string
+  name_status: 'single' | 'multiple' | 'absent' | 'manual'
+  label_candidates: { text: string; centre: [number, number] }[]
+  review_status: 'pending_review' | 'confirmed' | string
+  reviewed_by?: string
+  manual_edits: number
+  wall_face_adjacency: RoomWallFaceAdjacency[]
+  touches_exterior: boolean
+  evidence_version: string
+}
+
+export interface RoomExteriorSpace {
+  exterior_id: string
+  space_type: 'exterior'
+  is_room: false
+  polygon: [number, number][]
+  holes: [number, number][][]
+  area_preview_pt2: number
+  area_unit: string
+  physical_floor_area_m2: null
+  note: string
+}
+
+export interface RoomRepairIssue {
+  issue_id: string
+  kind: string
+  message: string
+  coordinates: number[][]
+  repair_location: [number, number] | null
+  focus_box: number[] | null
+  requires_repair: boolean
+}
+
+export interface RoomTemporaryClosure {
+  kind: string
+  billable: false
+  opening_occurrence_id: string | null
+  opening_reference: string
+  wall_run_ids: string[]
+  gap_length_pt: number
+  reason: string
+  points: [number, number][]
+}
+
+export interface RoomApprovedVersion {
+  id: string
+  sheet_id: string
+  sheet_revision: string
+  floor: string
+  version_number: number
+  wall_geometry_fingerprint: string
+  rooms: RoomProposal[]
+  room_count: number
+  approved_by: string
+  note: string
+  created_at: string | null
+}
+
+export interface RoomProposalRunPayload {
+  run_id: string
+  sheet_id: string
+  sheet_reference: string
+  page_number: number
+  sheet_revision: string
+  floor: string
+  drawing_sha256: string
+  region: number[]
+  settings: Record<string, unknown>
+  detector_version: string
+  cached: boolean
+  rebuilt: boolean
+  wall_geometry_changed: boolean
+  previous_wall_geometry_fingerprint: string
+  wall_geometry_fingerprint: string
+  status: string
+  warnings: string[]
+  counts: Record<string, number>
+  rooms: RoomProposal[]
+  exterior_spaces: RoomExteriorSpace[]
+  repair_issues: RoomRepairIssue[]
+  dangles: number[][][]
+  cuts: number[][][]
+  invalid_rings: number[][][]
+  temporary_closures: RoomTemporaryClosure[]
+  billable_closures: unknown[]
+  snap_evidence: {
+    kind: string
+    segment_ids: string[]
+    original_points: [number, number][]
+    snapped_point: [number, number]
+    max_move_pt: number
+  }[]
+  walls: Record<string, unknown>[]
+  openings: { occurrence_id: string; reference: string; category: string; tag: string }[]
+  timings_ms: { total_ms?: number }
+  note: string
+  approved_versions: RoomApprovedVersion[]
+  created_at: string
+  updated_at: string
+  history_depth: number
+  undo_available: boolean
+}
+
+export interface RoomApproveResult {
+  run: RoomProposalRunPayload
+  version: RoomApprovedVersion
+}
+
+export interface ScheduleStrategyComparison {
+  strategy: string
+  ok: boolean
+  rows: number
+  columns: number
+  mapped_columns: string[]
+  score: number
+  issues: number
+  elapsed_ms?: number
+  error?: string | null
+  chosen?: boolean
+}
+
+export interface ScheduleRecordPayload {
+  id: string
+  sheet_id: string
+  run_id: string | null
+  source: string
+  drawing_sha256: string
+  page_number: number
+  sheet_revision: string
+  floor: string
+  region: number[]
+  table_index: number
+  row_index: number
+  table_box: number[]
+  row_box: number[]
+  cell_boxes: Record<string, number[]>
+  source_text: Record<string, unknown>
+  original_text: string
+  original_mark: string
+  proposed_mark: string
+  normalised_mark: string
+  mark_key: string
+  mark_collision: boolean
+  collision_with: string[]
+  qty: number | null
+  qty_raw: string
+  qty_explicit: boolean
+  width_raw: string
+  height_raw: string
+  width_value: string
+  height_value: string
+  units: string
+  material: string
+  floor_scope: string
+  schedule_type: 'counted' | 'type_only' | 'unsupported' | string
+  status: string
+  issues: { kind: string; message: string; row_index?: number; column_index?: number; box?: number[] }[]
+  manual_corrections: Record<string, unknown>[]
+  column_mapping: Record<string, number | string>
+  source_highlight: {
+    sheet_id: string
+    page_number: number
+    sheet_revision: string
+    region: number[]
+    table_box: number[]
+    row_box: number[]
+    cell_boxes: Record<string, number[]>
+    source_text: Record<string, unknown>
+    highlight_box: number[] | null
+  }
+  created_at: string | null
+  updated_at: string | null
+}
+
+export interface ScheduleTablePayload {
+  table_index: number
+  strategy: string
+  box: number[]
+  row_guides: number[]
+  column_guides: number[]
+  header_rows: number[]
+  header_labels: string[]
+  column_mapping: Record<string, number>
+  column_labels: Record<string, string>
+  schedule_type: string
+  unsupported_features: string[]
+  issues: { kind: string; message: string }[]
+  merged_cells: { text: string; columns: number[]; box: number[]; reason: string }[]
+  repeated_headings: { row_index: number; texts: string[] }[]
+  diagrams_above_columns_ignored: { row_index: number; texts: string[] }[]
+  collisions: { mark_key: string; rows: number[]; marks: string[] }[]
+  units: string
+  rows: Record<string, unknown>[]
+  diagnostics?: Record<string, unknown>
+}
+
+export interface ScheduleExtractionRunPayload {
+  run_id: string
+  sheet_id: string
+  sheet_reference: string
+  page_number: number
+  sheet_revision: string
+  floor: string
+  drawing_sha256: string
+  region: number[]
+  settings: Record<string, unknown>
+  detector_version: string
+  strategy: string
+  cached: boolean
+  status: string
+  warnings: string[]
+  note: string
+  table: ScheduleTablePayload | null
+  tables: ScheduleTablePayload[]
+  strategy_comparison: ScheduleStrategyComparison[]
+  diagnostics: {
+    chars_in_region?: number
+    words_in_region?: number
+    image_coverage?: number
+    chosen_strategy?: string
+    ocr_available?: boolean
+    pdfplumber?: { available: boolean; tested: boolean; error?: string; note?: string }
+    ruled?: Record<string, unknown>
+    text_alignment?: Record<string, unknown>
+    [key: string]: unknown
+  }
+  timings_ms: { page_parse_ms?: number; total_ms?: number }
+  records: ScheduleRecordPayload[]
+  manual_records: ScheduleRecordPayload[]
+  counts: Record<string, number>
+  created_at: string
+  updated_at: string
+}
+
+export interface SchedulePairPayload {
+  id: string
+  project_id: string
+  schedule_run_id: string
+  sheet_id: string
+  sheet_reference: string
+  sheet_revision: string
+  building: string
+  floor_scope: string[]
+  status: string
+  confirmed_by: string
+  note: string
+  preview: {
+    aliases: { schedule_mark: string; normalised_mark: string; entity_type_codes: string[]; status: string }[]
+    unit_conversions: {
+      record_id: string
+      mark: string
+      field: string
+      from_units: string
+      to_units: string
+      from_value: string
+      to_value: string
+    }[]
+  }
+  counts: Record<string, number>
+  discrepancies: ScheduleDiscrepancyPayload[]
+  created_at: string
+  updated_at: string
+}
+
+export interface ScheduleDiscrepancyPayload {
+  id: string
+  pair_id: string
+  mark_key: string
+  schedule_mark: string
+  plan_count: number
+  schedule_count: number | null
+  delta: number | null
+  status: string
+  resolution: string
+  resolution_note: string
+  resolution_by: string
+  resolved_at: string | null
+  stale: boolean
+  stale_reason: string
+  scope_overlap: boolean
+  plan_sources: {
+    entity_id: string
+    reference: string
+    tag: string
+    type_code: string
+    sheet_id: string
+    sheet_number: string
+    sheet_revision: string
+    floor: string
+    verification: string
+    boq_item_id: string | null
+    grid_reference: string
+    highlight_box: number[] | null
+  }[]
+  schedule_sources: {
+    record_id: string
+    original_mark: string
+    normalised_mark: string
+    qty: number | null
+    qty_explicit: boolean
+    qty_raw: string
+    schedule_type: string
+    row_index: number
+    table_index: number
+    sheet_revision: string
+    page_number: number
+    floor_scope: string
+    highlight_box: number[] | null
+    cell_boxes: Record<string, number[]>
+    run_id: string | null
+    mark_collision: boolean
+  }[]
+  affected_item_ids: string[]
+  events: { at: string; action: string; by: string; details: Record<string, unknown> }[]
+  created_at: string
+  updated_at: string
 }
