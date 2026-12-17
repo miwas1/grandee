@@ -11,12 +11,13 @@ from django.shortcuts import get_object_or_404
 from ninja import Router, Schema
 from ninja.errors import HttpError
 
-from core.models import BOQItem, Entity, HostSuggestionRun, Project, RoomPlanVersion, RoomTopologyRun, ScheduleExtractionRun, ScheduleRecord, Sheet, WallRun, WallSuggestionRun
+from core.models import BOQItem, Entity, HostSuggestionRun, Project, RoomPlanVersion, RoomTopologyRun, ScheduleDiscrepancy, ScheduleExtractionRun, SchedulePair, ScheduleRecord, Sheet, WallRun, WallSuggestionRun
 from core.services import host_suggestions
 from core.services import measurements
 from core.services import room_proposals
 from core.services import room_topology
 from core.services import schedule_service
+from core.services import schedules
 from core.services import wall_geometry
 from core.services import wall_suggestions
 
@@ -158,6 +159,40 @@ class ScheduleMappingIn(Schema):
     column_mapping: dict = {}
 
 
+class SchedulePairIn(Schema):
+    schedule_run_id: Any = None
+    building: str = ""
+    floor_scope: str = ""
+    sheet_revision: str = ""
+    confirmed: bool = False
+    confirmed_by: str = ""
+    note: str = ""
+    preview_only: bool = False
+
+
+class SchedulePairConfirmIn(Schema):
+    confirmed_by: str = ""
+
+
+class ScheduleResolveIn(Schema):
+    action: str
+    entity_id: Any = None
+    schedule_record_id: Any = None
+    tag: str | None = None
+    entity_type_id: Any = None
+    source: str | None = None
+    note: str = ""
+    by: str = "QS"
+    qty: Any = None
+    qty_raw: Any = None
+    width_raw: Any = None
+    height_raw: Any = None
+    units: str | None = None
+    material: str | None = None
+    floor_scope: str | None = None
+    original_mark: str | None = None
+
+
 class ScheduleRecordIn(Schema):
     original_mark: str | None = None
     proposed_mark: str | None = None
@@ -189,6 +224,7 @@ def _handle(fn):
         room_proposals.RoomProposalError,
         room_topology.RoomTopologyError,
         schedule_service.ScheduleError,
+        schedules.SchedulePairError,
     ) as exc:
         raise HttpError(exc.status, str(exc))
 
@@ -201,6 +237,7 @@ def day4_status(request):
         "host_suggestions_enabled": host_suggestions.suggestions_enabled(),
         "room_suggestions_enabled": room_proposals.rooms_enabled(),
         "schedule_extraction_enabled": schedule_service.schedules_enabled(),
+        "schedule_reconciliation_enabled": schedule_service.schedules_enabled(),
         "typed_boq_links_enabled": measurements.typed_links_enabled(),
         "pdfium_vector_extractor_enabled": bool(
             getattr(settings, "GRANDEE_PDFIUM_VECTOR_EXTRACTOR", False)
@@ -667,3 +704,109 @@ def create_manual_schedule_record(request, sheet_id: UUID, payload: ScheduleReco
     sheet = get_object_or_404(Sheet.objects.select_related("drawing__project"), id=sheet_id)
     data = payload.model_dump(exclude_unset=True)
     return _handle(lambda: schedule_service.create_manual_record(sheet, data))
+
+
+# ---------------------------------------------------------------------------
+# Stage 4E: pair schedules with the plan and reconcile against the editable BOQ
+# ---------------------------------------------------------------------------
+@router.post("/projects/{project_id}/schedule-pairs")
+def create_schedule_pair(request, project_id: UUID, payload: SchedulePairIn):
+    project = get_object_or_404(Project, id=project_id)
+    run = get_object_or_404(
+        ScheduleExtractionRun.objects.select_related("sheet__drawing__project"), id=payload.schedule_run_id
+    )
+
+    def action():
+        if payload.preview_only:
+            return schedules.pairing_preview(
+                project,
+                run,
+                floor_scope=payload.floor_scope,
+                sheet_revision=payload.sheet_revision,
+            )
+        pair = schedules.create_pairing(
+            project,
+            run,
+            building=payload.building,
+            floor_scope=payload.floor_scope,
+            sheet_revision=payload.sheet_revision,
+            confirmed=payload.confirmed,
+            confirmed_by=payload.confirmed_by,
+            note=payload.note,
+        )
+        return schedules.pair_payload(pair)
+
+    return _handle(action)
+
+
+@router.get("/projects/{project_id}/schedule-extractions")
+def list_project_schedule_extractions(request, project_id: UUID):
+    project = get_object_or_404(Project, id=project_id)
+
+    def action():
+        schedule_service.require_schedules()
+        runs = (
+            ScheduleExtractionRun.objects.filter(sheet__drawing__project=project)
+            .select_related("sheet")
+            .order_by("-updated_at", "-created_at")
+        )
+        return {
+            "project_id": str(project.id),
+            "runs": [
+                {
+                    "run_id": str(run.id),
+                    "sheet_id": str(run.sheet_id),
+                    "sheet_reference": run.sheet.full_label,
+                    "sheet_revision": run.sheet_revision,
+                    "floor": run.floor,
+                    "strategy": (run.result or {}).get("strategy", run.strategy),
+                    "rows": run.records.count(),
+                    "updated_at": run.updated_at.isoformat(),
+                }
+                for run in runs
+            ],
+        }
+
+    return _handle(action)
+
+
+@router.get("/projects/{project_id}/schedule-pairs")
+def list_schedule_pairs(request, project_id: UUID):
+    project = get_object_or_404(Project, id=project_id)
+    return _handle(lambda: {"project_id": str(project.id), "pairs": schedules.list_pairs(project)})
+
+
+@router.get("/projects/{project_id}/schedule-discrepancies")
+def list_project_schedule_discrepancies(request, project_id: UUID):
+    project = get_object_or_404(Project, id=project_id)
+    return _handle(lambda: {"project_id": str(project.id), "discrepancies": schedules.list_discrepancies(project)})
+
+
+@router.get("/schedule-pairs/{pair_id}")
+def get_schedule_pair(request, pair_id: UUID):
+    pair = get_object_or_404(SchedulePair.objects.select_related("project", "schedule_run__sheet"), id=pair_id)
+    return _handle(lambda: schedules.pair_payload(pair))
+
+
+@router.post("/schedule-pairs/{pair_id}/reconcile")
+def reconcile_schedule_pair(request, pair_id: UUID):
+    pair = get_object_or_404(SchedulePair.objects.select_related("project", "schedule_run__sheet"), id=pair_id)
+    return _handle(lambda: schedules.reconcile_pair(pair))
+
+
+@router.post("/schedule-pairs/{pair_id}/confirm")
+def confirm_schedule_pair(request, pair_id: UUID, payload: SchedulePairConfirmIn | None = None):
+    pair = get_object_or_404(SchedulePair.objects.select_related("project", "schedule_run__sheet"), id=pair_id)
+    data = payload or SchedulePairConfirmIn()
+    return _handle(lambda: schedules.confirm_pairing(pair, confirmed_by=data.confirmed_by))
+
+
+@router.post("/schedule-discrepancies/{discrepancy_id}/resolve")
+def resolve_schedule_discrepancy(request, discrepancy_id: UUID, payload: ScheduleResolveIn):
+    row = get_object_or_404(
+        ScheduleDiscrepancy.objects.select_related("pair__project", "pair__schedule_run__sheet"), id=discrepancy_id
+    )
+    fields = payload.model_dump(exclude_unset=True)
+    return _handle(
+        lambda: schedules.resolve_discrepancy(row, action=payload.action, payload=fields, by=payload.by)
+    )

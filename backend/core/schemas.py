@@ -29,6 +29,7 @@ class SheetOut(Schema):
     title: str
     revision: str
     floor: str = ""
+    building: str = ""
     width_pt: float
     height_pt: float
     rotation: int
@@ -47,6 +48,7 @@ class SheetPatch(Schema):
     title: str | None = None
     revision: str | None = None
     floor: str | None = None
+    building: str | None = None
     rotation: int | None = None
     counts_toward_quantities: bool | None = None
     # Optimistic concurrency: when supplied it must match the stored value.

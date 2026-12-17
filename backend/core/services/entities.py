@@ -481,6 +481,9 @@ def update_entity(
                 _host_suggestions.invalidate_hosts_for_entity(
                     entity, "opening_moved" if _moved else "opening_geometry_changed"
                 )
+                from core.services import schedules as _schedules
+
+                _schedules.invalidate_for_entity(entity)
         history.record(
             project,
             "entity.update",
@@ -551,8 +554,10 @@ def delete_entity(entity: Entity) -> dict:
         EntityType.Category.OPENING,
     ):
         from core.services import host_suggestions as _host_suggestions
+        from core.services import schedules as _schedules
 
         _host_suggestions.invalidate_hosts_for_entity(entity, "opening_deleted")
+        _schedules.invalidate_for_entity(entity)
     entity.delete()
     if item_id:
         from core.services import boq as boq_service

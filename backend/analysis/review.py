@@ -720,4 +720,12 @@ def reviewed_export_blockers(project) -> list[str]:
             f"{len(conflict_entities)} occurrence(s) and {len(conflict_rows)} bill row(s) "
             "have open classification conflicts: " + "; ".join(parts) + "."
         )
+
+    # Stage 4E: unresolved material schedule discrepancies block a reviewed export.
+    try:
+        from core.services import schedules as _schedules
+
+        reasons.extend(_schedules.reviewed_export_blocker_reasons(project))
+    except Exception:
+        pass
     return reasons

@@ -553,6 +553,9 @@ def patch_record(record: ScheduleRecord, payload: dict) -> dict:
     )
     changed_fields.extend(["manual_corrections", "status", "updated_at"])
     record.save(update_fields=sorted(set(changed_fields)))
+    from core.services import schedules as _schedules
+
+    _schedules.invalidate_for_record(record)
     scope = list(ScheduleRecord.objects.filter(sheet=record.sheet))
     _recompute_collisions(scope)
     record.refresh_from_db()

@@ -129,6 +129,8 @@ class Sheet(TimeStampedModel):
     revision = models.CharField(max_length=50, blank=True, default="")
     # Floor or level shown in references ("Ground Floor"); free text, optional.
     floor = models.CharField(max_length=100, blank=True, default="")
+    # Building/block scope for explicit schedule pairing (Stage 4E); free text.
+    building = models.CharField(max_length=120, blank=True, default="")
     width_pt = models.FloatField(default=0)
     height_pt = models.FloatField(default=0)
     rotation = models.PositiveSmallIntegerField(default=0)
@@ -968,3 +970,93 @@ class ScheduleRecord(TimeStampedModel):
             models.Index(fields=["sheet", "run"]),
             models.Index(fields=["sheet", "mark_key"]),
         ]
+
+
+class SchedulePair(TimeStampedModel):
+    """An explicit plan/schedule pairing scope (Stage 4E).
+
+    Pairing is deliberate: project, building, floor scope (comma-separated
+    floors), sheet revision and one schedule extraction run. Unrelated
+    schedules, other buildings and superseded revisions never contribute.
+    """
+
+    class Status(models.TextChoices):
+        PROPOSED = "proposed", "Proposed"
+        CONFIRMED = "confirmed", "Confirmed"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    project = models.ForeignKey(Project, on_delete=models.CASCADE, related_name="schedule_pairs")
+    schedule_run = models.ForeignKey(
+        ScheduleExtractionRun, on_delete=models.CASCADE, related_name="pairs"
+    )
+    building = models.CharField(max_length=120)
+    floor_scope = models.CharField(max_length=200)
+    sheet_revision = models.CharField(max_length=50)
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.PROPOSED)
+    confirmed_by = models.CharField(max_length=120, blank=True, default="")
+    note = models.CharField(max_length=300, blank=True, default="")
+
+    class Meta:
+        ordering = ["created_at", "id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["project", "schedule_run", "building", "floor_scope", "sheet_revision"],
+                name="unique_schedule_pair_scope",
+            )
+        ]
+        indexes = [models.Index(fields=["project", "status"])]
+
+
+class ScheduleDiscrepancy(TimeStampedModel):
+    """One plan-vs-schedule count discrepancy with resolution history.
+
+    Counts are never inferred from rows: the plan side counts eligible
+    occurrences and the schedule side sums explicit quantity cells (blank is
+    unknown). A schedule value alone never creates an occurrence. Resolutions
+    are invalidated (marked stale) when the underlying sources change.
+    """
+
+    class Status(models.TextChoices):
+        OPEN = "open", "Open"
+        MATCHED = "matched", "Matched"
+        UNKNOWN = "unknown", "Unknown"
+        AMBIGUOUS = "ambiguous", "Ambiguous scope"
+        RESOLVED = "resolved", "Resolved"
+        NO_PLAN = "no_plan", "No plan occurrence"
+        NO_SCHEDULE = "no_schedule", "No schedule row"
+
+    class Resolution(models.TextChoices):
+        CHANGE_MARK = "change_mark", "Changed a mark"
+        ADD_MISSING = "add_missing_occurrence", "Added a missing occurrence"
+        REJECT_FALSE = "reject_false_detection", "Rejected a false detection"
+        CORRECT_TRANSCRIPTION = "correct_transcription", "Corrected a schedule transcription"
+        GOVERNING_SOURCE = "governing_source", "Documented governing source"
+        LEFT_OPEN = "left_open", "Left open"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    pair = models.ForeignKey(SchedulePair, on_delete=models.CASCADE, related_name="discrepancies")
+    mark_key = models.CharField(max_length=120)
+    schedule_mark = models.CharField(max_length=120, blank=True, default="")
+    plan_count = models.IntegerField(default=0)
+    schedule_count = models.IntegerField(null=True, blank=True)
+    delta = models.IntegerField(null=True, blank=True)
+    status = models.CharField(max_length=30, choices=Status.choices, default=Status.OPEN)
+    resolution = models.CharField(max_length=40, choices=Resolution.choices, blank=True, default="")
+    resolution_note = models.CharField(max_length=300, blank=True, default="")
+    resolution_by = models.CharField(max_length=120, blank=True, default="")
+    resolved_at = models.DateTimeField(null=True, blank=True)
+    source_fingerprint = models.CharField(max_length=64, blank=True, default="")
+    stale = models.BooleanField(default=False)
+    stale_reason = models.CharField(max_length=200, blank=True, default="")
+    scope_overlap = models.BooleanField(default=False)
+    plan_sources = models.JSONField(default=list, blank=True)
+    schedule_sources = models.JSONField(default=list, blank=True)
+    affected_item_ids = models.JSONField(default=list, blank=True)
+    events = models.JSONField(default=list, blank=True)
+
+    class Meta:
+        ordering = ["mark_key", "created_at", "id"]
+        constraints = [
+            models.UniqueConstraint(fields=["pair", "mark_key"], name="unique_schedule_discrepancy_mark")
+        ]
+        indexes = [models.Index(fields=["pair", "status"])]

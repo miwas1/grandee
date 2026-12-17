@@ -274,12 +274,20 @@ def project_boq(project: Project) -> dict:
         (Decimal(section["subtotal"]) for section in payloads), Decimal("0")
     )
     item_count = sum(len(section["items"]) for section in payloads)
+    schedule_discrepancies = {}
+    try:
+        from core.services import schedules as _schedules
+
+        schedule_discrepancies = _schedules.project_discrepancy_summary(project)
+    except Exception:
+        schedule_discrepancies = {}
     return {
         "sections": payloads,
         "total": money_str(total),
         "item_count": item_count,
         "incomplete": any(section["incomplete"] for section in payloads),
         "currency": project.currency,
+        "schedule_discrepancies": schedule_discrepancies,
     }
 
 

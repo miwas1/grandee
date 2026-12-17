@@ -193,6 +193,7 @@ def _sheet_payload(sheet: Sheet) -> dict:
         "title": sheet.title,
         "revision": sheet.revision,
         "floor": sheet.floor,
+        "building": sheet.building,
         "width_pt": sheet.width_pt,
         "height_pt": sheet.height_pt,
         "rotation": sheet.rotation,
@@ -407,6 +408,8 @@ def update_sheet(request, sheet_id: UUID, payload: SheetPatch):
         sheet.revision = (fields["revision"] or "").strip()[:50]
     if "floor" in fields:
         sheet.floor = (fields["floor"] or "").strip()[:100]
+    if "building" in fields:
+        sheet.building = (fields["building"] or "").strip()[:120]
     if "rotation" in fields and fields["rotation"] is not None:
         rotation = int(fields["rotation"]) % 360
         if rotation not in (0, 90, 180, 270):
