@@ -13,6 +13,7 @@ import {
   RefreshCw,
   SlidersHorizontal,
   Trash2,
+  Scale,
 } from 'lucide-react'
 
 import { api } from '../api/client'
@@ -76,6 +77,8 @@ interface BOQPanelProps {
   selectedEntityId: string | null
   onOpenOccurrence: (occ: BreakdownOccurrence) => void
   onHighlightAxes: (axisIds: string[], sheetId: string | null) => void
+  /** Stage 4E: open the schedule reconciliation panel linked to this bill. */
+  onOpenReconcile?: () => void
 }
 
 export function BOQPanel({
@@ -96,6 +99,7 @@ export function BOQPanel({
   selectedEntityId,
   onOpenOccurrence,
   onHighlightAxes,
+  onOpenReconcile,
 }: BOQPanelProps) {
   const queryClient = useQueryClient()
   const invalidateTakeoff = useInvalidateTakeoff(project.id)
@@ -329,6 +333,19 @@ export function BOQPanel({
             {boq?.item_count ?? 0} rows · {totalLinked} linked occurrence{totalLinked === 1 ? '' : 's'}
           </span>
           <span style={{ flex: 1 }} />
+          {onOpenReconcile ? (
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={onOpenReconcile}
+              title="Pair schedules with the plan and resolve count discrepancies"
+            >
+              <Scale size={12} /> Reconcile
+              {boq?.schedule_discrepancies?.open_material
+                ? ` ${boq.schedule_discrepancies.open_material}`
+                : ''}
+            </button>
+          ) : null}
           <IssueReferencesButton projectId={project.id} notify={notify} />
           {boq?.incomplete ? (
             <span className="badge badge-stale" title="One or more rows have no rate">
