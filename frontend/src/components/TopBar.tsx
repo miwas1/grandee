@@ -1,10 +1,12 @@
 import {
   Check,
+  ClipboardCheck,
   Download,
   FileUp,
   Plus,
   Redo2,
   Ruler,
+  ScanSearch,
   Undo2,
 } from 'lucide-react'
 
@@ -22,6 +24,11 @@ export function TopBar({
   onUndo,
   onRedo,
   exportUrl,
+  onExportReviewed,
+  exportReviewedBusy,
+  onOpenAnalysis,
+  onToggleReview,
+  reviewOpen,
 }: {
   projects: Project[]
   project: Project | null
@@ -34,7 +41,13 @@ export function TopBar({
   onUndo: () => void
   onRedo: () => void
   exportUrl: string | null
+  onExportReviewed: () => void
+  exportReviewedBusy: boolean
+  onOpenAnalysis: () => void
+  onToggleReview: () => void
+  reviewOpen: boolean
 }) {
+  const hasSheets = Boolean(project?.drawings.some((drawing) => drawing.sheets.length > 0))
   return (    <header className="topbar">
       <div className="brand">
         <span className="brand-mark" aria-hidden="true">
@@ -80,6 +93,33 @@ export function TopBar({
         <FileUp size={13} /> {uploading ? 'Uploading…' : 'Upload PDF'}
       </button>
 
+      <button
+        type="button"
+        className="btn btn-sm"
+        onClick={onOpenAnalysis}
+        disabled={!project}
+        title="Analyse drawings for doors and windows (A)"
+        aria-keyshortcuts="A"
+      >
+        <ScanSearch size={13} /> Analyse
+      </button>
+
+      <button
+        type="button"
+        className={`btn btn-sm${reviewOpen ? ' active' : ''}`}
+        onClick={onToggleReview}
+        disabled={!project || !hasSheets}
+        title={
+          project && !hasSheets
+            ? 'Upload a drawing before reviewing occurrences'
+            : 'Review queues, coverage and verification progress (R)'
+        }
+        aria-keyshortcuts="R"
+        aria-pressed={reviewOpen}
+      >
+        <ClipboardCheck size={13} /> Review
+      </button>
+
       <span className="topbar-sep" />
 
       <button
@@ -116,9 +156,25 @@ export function TopBar({
       </span>
 
       {project && exportUrl ? (
-        <a className="btn btn-sm" href={exportUrl} download title="Download the editable Excel workbook">
-          <Download size={13} /> Export
-        </a>
+        <>
+          <a
+            className="btn btn-sm"
+            href={exportUrl}
+            download
+            title="Download the draft editable Excel workbook"
+          >
+            <Download size={13} /> Export draft
+          </a>
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={onExportReviewed}
+            disabled={exportReviewedBusy}
+            title="Download the reviewed workbook. Blocked while any occurrence or bill row is still unverified or a conflict is open."
+          >
+            <Download size={13} /> {exportReviewedBusy ? 'Checking…' : 'Export reviewed'}
+          </button>
+        </>
       ) : (
         <button type="button" className="btn btn-sm" disabled>
           <Download size={13} /> Export

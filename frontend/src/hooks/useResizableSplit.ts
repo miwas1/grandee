@@ -2,7 +2,11 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 
 const STORAGE_KEY = 'grandee.billWidth'
 
-export function useResizableSplit(initial = 560, min = 380, max = 900) {
+// 680px is the default bill width: enough for the Day 3 columns (code, unit,
+// money, references, grid, status) without crowding the description, while
+// leaving the drawing usable beside it on a 1440px screen. The panel stays
+// resizable; below 650px the bill table scrolls horizontally with its header.
+export function useResizableSplit(initial = 680, min = 380, max = 900) {
   const [width, setWidth] = useState(() => {
     const stored = Number(window.localStorage.getItem(STORAGE_KEY))
     return Number.isFinite(stored) && stored >= min && stored <= max ? stored : initial

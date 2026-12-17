@@ -1,25 +1,69 @@
 import type {
+  AnalysisApplyResult,
+  AnalysisDismissResult,
+  AnalysisOptions,
+  AnalysisRegionUpdateResult,
+  AnalysisRun,
+  AnalysisRunInput,
+  AnalysisRunList,
+  AnalysisRunWithAffected,
+  AnnotationCategory,
+  AnnotationGeometryType,
+  AnnotationObject,
+  AnnotationPageRow,
+  AnnotationRegion,
+  AnnotationRegionKind,
+  AnnotationSetDetail,
+  AnnotationSetSummary,
   BOQ,
+  BillGenerationResult,
+  SheetDetectors,
+  DetectionReview,
+  DecisionAction,
+  DecisionPlan,
+  SearchOptionsInput,
+  SearchScope,
+  SimilarityMatch,
+  SimilaritySearch,
+  SimilaritySettings,
+  SymbolCategory,
+  SymbolExample,
+  SymbolSource,
+  SymbolTemplate,
+  DetectionRunSummary,
   BOQItem,
+  ClassificationNode,
   Drawing,
   Entity,
+  EntityActionResponse,
+  EntityCreate,
+  EntityPatch,
   EntityType,
+  ExportMode,
   GridAxis,
   GridAxisPatch,
   GridDiagnostics,
   GridRun,
   GridSystem,
   GridVersion,
+  ItemBreakdown,
   ItemReferences,
   EntityReferences,
   GridReference,
+  MergeEntitiesResponse,
+  MergeItemsResponse,
   NormPoint,
+  ReassignEntitiesResponse,
   ReferenceIssue,
   ReferenceSettings,
+  ReviewWorkspace,
   SheetCoverage,
   CoverageRegion,
+  SheetPatch,
   SheetReferences,
   SheetGrids,
+  SplitEntityResponse,
+  SplitItemResponse,
   HistoryStatus,
   ItemSummary,
   Project,
@@ -28,12 +72,34 @@ import type {
 
 export class ApiError extends Error {
   status: number
+  /** Extra explanations, e.g. the reasons a reviewed export is blocked (409). */
+  reasons: string[]
 
-  constructor(message: string, status: number) {
+  constructor(message: string, status: number, reasons: string[] = []) {
     super(message)
     this.name = 'ApiError'
     this.status = status
+    this.reasons = reasons
   }
+}
+
+/** Read the error detail and optional reasons from a failed JSON response. */
+async function errorFromResponse(response: Response): Promise<ApiError> {
+  let detail = `Request failed (${response.status})`
+  let reasons: string[] = []
+  try {
+    const body = await response.json()
+    if (typeof body?.detail === 'string') detail = body.detail
+    else if (Array.isArray(body?.detail)) {
+      detail = body.detail.map((row: { msg?: string }) => row.msg ?? '').join('; ')
+    }
+    if (Array.isArray(body?.reasons)) {
+      reasons = body.reasons.filter((row: unknown): row is string => typeof row === 'string')
+    }
+  } catch {
+    /* non-JSON error body */
+  }
+  return new ApiError(detail, response.status, reasons)
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -43,19 +109,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   } catch {
     throw new ApiError('Cannot reach the Grandee server. Is the backend running?', 0)
   }
-  if (!response.ok) {
-    let detail = `Request failed (${response.status})`
-    try {
-      const body = await response.json()
-      if (typeof body?.detail === 'string') detail = body.detail
-      else if (Array.isArray(body?.detail)) {
-        detail = body.detail.map((row: { msg?: string }) => row.msg ?? '').join('; ')
-      }
-    } catch {
-      /* non-JSON error body */
-    }
-    throw new ApiError(detail, response.status)
-  }
+  if (!response.ok) throw await errorFromResponse(response)
   if (response.status === 204) return undefined as T
   return (await response.json()) as T
 }
@@ -92,10 +146,8 @@ export const api = {
     request<{ detail: string }>(`/drawings/${drawingId}`, { method: 'DELETE' }),
   drawingFileUrl: (drawingId: string) => `/api/drawings/${drawingId}/file`,
 
-  updateSheet: (
-    sheetId: string,
-    body: Partial<Pick<Sheet, 'sheet_number' | 'title' | 'revision' | 'floor' | 'rotation'>>,
-  ) => request<Sheet>(`/sheets/${sheetId}`, jsonBody('PATCH', body)),
+  updateSheet: (sheetId: string, body: SheetPatch) =>
+    request<Sheet>(`/sheets/${sheetId}`, jsonBody('PATCH', body)),
 
   listEntityTypes: () => request<EntityType[]>('/entity-types'),
   createEntityType: (body: { code: string; name: string; category: string; default_unit?: string }) =>
@@ -106,30 +158,10 @@ export const api = {
     request<Entity[]>(
       `/projects/${projectId}/entities${itemId ? `?item_id=${encodeURIComponent(itemId)}` : ''}`,
     ),
-  createEntity: (
-    sheetId: string,
-    body: {
-      entity_type_id: string
-      x?: number | null
-      y?: number | null
-      points?: number[][]
-      label?: string
-      notes?: string
-      boq_item_id?: string | null
-    },
-  ) => request<Entity>(`/sheets/${sheetId}/entities`, jsonBody('POST', body)),
-  updateEntity: (
-    entityId: string,
-    body: Partial<{
-      entity_type_id: string
-      x: number
-      y: number
-      label: string
-      notes: string
-      verification: string
-      boq_item_id: string | null
-    }>,
-  ) => request<Entity>(`/entities/${entityId}`, jsonBody('PATCH', body)),
+  createEntity: (sheetId: string, body: EntityCreate) =>
+    request<Entity>(`/sheets/${sheetId}/entities`, jsonBody('POST', body)),
+  updateEntity: (entityId: string, body: EntityPatch) =>
+    request<Entity>(`/entities/${entityId}`, jsonBody('PATCH', body)),
   deleteEntity: (entityId: string) =>
     request<{ detail: string }>(`/entities/${entityId}`, { method: 'DELETE' }),
 
@@ -189,7 +221,19 @@ export const api = {
     request<HistoryStatus>(`/projects/${projectId}/history/undo`, { method: 'POST' }),
   redo: (projectId: string) =>
     request<HistoryStatus>(`/projects/${projectId}/history/redo`, { method: 'POST' }),
-  exportUrl: (projectId: string) => `/api/projects/${projectId}/export.xlsx`,
+  exportUrl: (projectId: string, mode: ExportMode = 'draft') =>
+    `/api/projects/${projectId}/export.xlsx?mode=${mode}`,
+  /** Download the workbook as a Blob; a blocked reviewed export (409) throws ApiError with `reasons`. */
+  downloadExport: async (projectId: string, mode: ExportMode = 'draft'): Promise<Blob> => {
+    let response: Response
+    try {
+      response = await fetch(`/api/projects/${projectId}/export.xlsx?mode=${mode}`)
+    } catch {
+      throw new ApiError('Cannot reach the Grandee server. Is the backend running?', 0)
+    }
+    if (!response.ok) throw await errorFromResponse(response)
+    return response.blob()
+  },
 
   getGrids: (sheetId: string) => request<SheetGrids>(`/sheets/${sheetId}/grids`),
   detectGrids: (sheetId: string, config?: Record<string, unknown>) =>
@@ -231,4 +275,253 @@ export const api = {
   referenceIssues: (projectId: string) => request<ReferenceIssue[]>(`/projects/${projectId}/reference-issues`),
   issueReferences: (projectId: string, body: { title?: string; note?: string }) =>
     request<ReferenceIssue>(`/projects/${projectId}/reference-issues`, jsonBody('POST', body)),
+
+  // Day 3 benchmark annotations
+  listAnnotationSets: (drawingId: string) =>
+    request<AnnotationSetSummary[]>(`/drawings/${drawingId}/annotation-sets`),
+  createAnnotationSet: (
+    drawingId: string,
+    body: {
+      version_label: string
+      reviewer?: string
+      notes?: string
+      origin?: string
+      is_ground_truth?: boolean
+      document_format?: string
+    },
+  ) => request<AnnotationSetDetail>(`/drawings/${drawingId}/annotation-sets`, jsonBody('POST', body)),
+  getAnnotationSet: (setId: string) => request<AnnotationSetDetail>(`/annotation-sets/${setId}`),
+  updateAnnotationSet: (
+    setId: string,
+    body: Partial<{
+      version_label: string
+      reviewer: string
+      notes: string
+      origin: string
+      is_ground_truth: boolean
+      status: string
+    }>,
+  ) => request<AnnotationSetDetail>(`/annotation-sets/${setId}`, jsonBody('PATCH', body)),
+  deleteAnnotationSet: (setId: string) =>
+    request<{ detail: string }>(`/annotation-sets/${setId}`, { method: 'DELETE' }),
+  exportAnnotationSet: (setId: string) =>
+    request<Record<string, unknown>>(`/annotation-sets/${setId}/export`),
+  createAnnotationObject: (
+    setId: string,
+    body: {
+      sheet_id: string
+      category: AnnotationCategory
+      geometry_type: AnnotationGeometryType
+      bbox?: number[] | null
+      segment?: number[][] | null
+      tag?: string
+      ambiguous?: boolean
+      source?: string
+      notes?: string
+      classification_confirmed?: boolean
+    },
+  ) => request<AnnotationObject>(`/annotation-sets/${setId}/objects`, jsonBody('POST', body)),
+  updateAnnotationObject: (
+    objectId: string,
+    body: Partial<{
+      category: AnnotationCategory
+      geometry_type: AnnotationGeometryType
+      bbox: number[]
+      segment: number[][]
+      tag: string
+      ambiguous: boolean
+      classification_confirmed: boolean
+      notes: string
+    }>,
+  ) => request<AnnotationObject>(`/annotation-objects/${objectId}`, jsonBody('PATCH', body)),
+  deleteAnnotationObject: (objectId: string) =>
+    request<{ detail: string }>(`/annotation-objects/${objectId}`, { method: 'DELETE' }),
+  createAnnotationRegion: (
+    setId: string,
+    body: {
+      sheet_id: string
+      kind: AnnotationRegionKind
+      bbox: number[]
+      label?: string
+      notes?: string
+      source?: string
+    },
+  ) => request<AnnotationRegion>(`/annotation-sets/${setId}/regions`, jsonBody('POST', body)),
+  deleteAnnotationRegion: (regionId: string) =>
+    request<{ detail: string }>(`/annotation-regions/${regionId}`, { method: 'DELETE' }),
+  updateAnnotationPage: (
+    setId: string,
+    sheetId: string,
+    body: { status: AnnotationPageRow['status']; notes?: string },
+  ) => request<{ sheet_id: string; status: string; notes: string; updated_at: string }>(
+    `/annotation-sets/${setId}/pages/${sheetId}`,
+    jsonBody('PATCH', body),
+  ),
+  importAnnotationSet: (
+    drawingId: string,
+    body: { payload: Record<string, unknown>; version_label?: string; reviewer?: string; is_ground_truth?: boolean },
+  ) => request<AnnotationSetDetail>(`/drawings/${drawingId}/annotation-sets/import`, jsonBody('POST', body)),
+  compareAnnotationSets: (
+    setId: string,
+    body: { other_set_id: string; iou_threshold?: number; segment_tolerance?: number },
+  ) => request<Record<string, unknown>>(`/annotation-sets/${setId}/compare`, jsonBody('POST', body)),
+
+  // Day 3 detector lab
+  getSheetDetectors: (sheetId: string) => request<SheetDetectors>(`/sheets/${sheetId}/detectors`),
+  runSheetDetectors: (
+    sheetId: string,
+    body: { detectors: string[]; options?: Record<string, unknown> | null; include_ensemble?: boolean; ensemble_name?: string | null },
+  ) => request<{ runs: DetectionRunSummary[] }>(`/sheets/${sheetId}/detectors/run`, jsonBody('POST', body)),
+  getDetectionRun: (runId: string) => request<DetectionRunSummary>(`/detection-runs/${runId}`),
+  reviewDetectionRun: (runId: string, body: { annotation_set_id?: string | null }) =>
+    request<DetectionReview>(`/detection-runs/${runId}/review`, jsonBody('POST', body)),
+  deleteDetectionRun: (runId: string) =>
+    request<{ detail: string }>(`/detection-runs/${runId}`, { method: 'DELETE' }),
+
+  // Find Similar
+  listSymbolTemplates: (projectId: string) =>
+    request<{ templates: SymbolTemplate[] }>(`/projects/${projectId}/symbol-templates`),
+  createSymbolTemplate: (
+    projectId: string,
+    body: SymbolSource & {
+      category?: SymbolCategory | null
+      name?: string
+      entity_type_id?: string | null
+      boq_item_id?: string | null
+    },
+  ) => request<SymbolTemplate>(`/projects/${projectId}/symbol-templates`, jsonBody('POST', body)),
+  getSymbolTemplate: (templateId: string) => request<SymbolTemplate>(`/symbol-templates/${templateId}`),
+  updateSymbolTemplate: (
+    templateId: string,
+    body: Partial<{ name: string; category: SymbolCategory; entity_type_id: string | null; boq_item_id: string | null }>,
+  ) => request<SymbolTemplate>(`/symbol-templates/${templateId}`, jsonBody('PATCH', body)),
+  deleteSymbolTemplate: (templateId: string) =>
+    request<void>(`/symbol-templates/${templateId}`, { method: 'DELETE' }),
+  addSymbolExample: (templateId: string, body: SymbolSource & { polarity: 'positive' | 'negative'; note?: string }) =>
+    request<{ example: SymbolExample; created: boolean; template: SymbolTemplate }>(
+      `/symbol-templates/${templateId}/examples`,
+      jsonBody('POST', body),
+    ),
+  deleteSymbolExample: (exampleId: string) =>
+    request<SymbolTemplate>(`/symbol-examples/${exampleId}`, { method: 'DELETE' }),
+  suggestSymbolBoundary: (sheetId: string, body: { x: number; y: number; category?: string | null }) =>
+    request<{ bbox: number[]; method: 'detector' | 'strokes' | 'default' }>(
+      `/sheets/${sheetId}/symbol-boundary`,
+      jsonBody('POST', body),
+    ),
+  startSimilaritySearch: (
+    templateId: string,
+    body: {
+      scope: SearchScope
+      sheet_id?: string | null
+      region?: number[] | null
+      floor?: string | null
+      drawing_ids?: string[] | null
+      options?: SearchOptionsInput
+    },
+  ) => request<SimilaritySearch>(`/symbol-templates/${templateId}/searches`, jsonBody('POST', body)),
+  getSimilaritySearch: (searchId: string) => request<SimilaritySearch>(`/similarity-searches/${searchId}`),
+  advanceSimilaritySearch: (searchId: string, budgetS = 3) =>
+    request<SimilaritySearch>(`/similarity-searches/${searchId}/advance`, jsonBody('POST', { budget_s: budgetS })),
+  cancelSimilaritySearch: (searchId: string) =>
+    request<SimilaritySearch>(`/similarity-searches/${searchId}/cancel`, jsonBody('POST', {})),
+  listSimilaritySearches: (projectId: string) =>
+    request<{ searches: SimilaritySearch[] }>(`/projects/${projectId}/similarity-searches`),
+  decideMatches: (
+    searchId: string,
+    body: {
+      match_ids: string[]
+      action: DecisionAction
+      preview: boolean
+      learn?: boolean
+      entity_type_id?: string | null
+      boq_item_id?: string | null
+    },
+  ) => request<DecisionPlan>(`/similarity-searches/${searchId}/decisions`, jsonBody('POST', body)),
+  updateMatch: (matchId: string, body: Partial<{ entity_type_id: string | null; boq_item_id: string | null }>) =>
+    request<SimilarityMatch>(`/similarity-matches/${matchId}`, jsonBody('PATCH', body)),
+  matchCropUrl: (matchId: string) => `/api/similarity-matches/${matchId}/crop.png`,
+  exampleCropUrl: (exampleId: string) => `/api/symbol-examples/${exampleId}/crop.png`,
+  similaritySettings: (projectId: string) => request<SimilaritySettings>(`/projects/${projectId}/similarity-settings`),
+  updateSimilaritySettings: (projectId: string, body: { training_consent: boolean; note?: string }) =>
+    request<SimilaritySettings>(`/projects/${projectId}/similarity-settings`, jsonBody('PATCH', body)),
+
+  // -------------------------------------------------------------------------
+  // Day 3: Analyse Drawings
+  // -------------------------------------------------------------------------
+  getAnalysisOptions: (projectId: string) =>
+    request<AnalysisOptions>(`/projects/${projectId}/analysis/options`),
+  startAnalysisRun: (projectId: string, body: AnalysisRunInput) =>
+    request<AnalysisRun>(`/projects/${projectId}/analysis/runs`, jsonBody('POST', body)),
+  listAnalysisRuns: (projectId: string) =>
+    request<AnalysisRunList>(`/projects/${projectId}/analysis/runs`),
+  getAnalysisRun: (
+    runId: string,
+    filters?: { kind?: string; status?: string; sheet_id?: string },
+  ) => {
+    const params = new URLSearchParams()
+    if (filters?.kind) params.set('kind', filters.kind)
+    if (filters?.status) params.set('status', filters.status)
+    if (filters?.sheet_id) params.set('sheet_id', filters.sheet_id)
+    const query = params.toString()
+    return request<AnalysisRun>(`/analysis/runs/${runId}${query ? `?${query}` : ''}`)
+  },
+  advanceAnalysisRun: (runId: string, budgetS?: number) =>
+    request<AnalysisRunWithAffected>(
+      `/analysis/runs/${runId}/advance`,
+      jsonBody('POST', budgetS === undefined ? {} : { budget_s: budgetS }),
+    ),
+  cancelAnalysisRun: (runId: string) =>
+    request<AnalysisRunWithAffected>(`/analysis/runs/${runId}/cancel`, { method: 'POST' }),
+  applyAnalysisChanges: (
+    runId: string,
+    body: { change_ids?: string[]; kinds?: string[]; generate_boq?: boolean },
+  ) => request<AnalysisApplyResult>(`/analysis/runs/${runId}/apply`, jsonBody('POST', body)),
+  dismissAnalysisChanges: (runId: string, changeIds: string[]) =>
+    request<AnalysisDismissResult>(
+      `/analysis/runs/${runId}/dismiss`,
+      jsonBody('POST', { change_ids: changeIds }),
+    ),
+  updateAnalysisRegion: (
+    regionId: string,
+    body: { status: AnalysisRegionUpdateResult['status']; note?: string },
+  ) => request<AnalysisRegionUpdateResult>(`/analysis/regions/${regionId}`, jsonBody('POST', body)),
+
+  // -------------------------------------------------------------------------
+  // Day 3: bill generation, corrections, breakdown, classification, review
+  // -------------------------------------------------------------------------
+  generateBill: (projectId: string, body?: { sheet_ids?: string[] }) =>
+    request<BillGenerationResult>(
+      `/projects/${projectId}/boq/generate`,
+      jsonBody('POST', body ?? {}),
+    ),
+  mergeItems: (targetId: string, sourceIds: string[]) =>
+    request<MergeItemsResponse>('/boq/items/merge', jsonBody('POST', { target_id: targetId, source_ids: sourceIds })),
+  splitItem: (itemId: string, body: { entity_ids: string[]; description?: string }) =>
+    request<SplitItemResponse>(`/boq/items/${itemId}/split`, jsonBody('POST', body)),
+  reassignEntities: (itemId: string, entityIds: string[]) =>
+    request<ReassignEntitiesResponse>(
+      `/boq/items/${itemId}/reassign`,
+      jsonBody('POST', { entity_ids: entityIds }),
+    ),
+  getItemBreakdown: (itemId: string) => request<ItemBreakdown>(`/boq/items/${itemId}/breakdown`),
+  confirmEntity: (entityId: string) =>
+    request<EntityActionResponse>(`/entities/${entityId}/confirm`, { method: 'POST' }),
+  rejectEntity: (entityId: string, reason = '') =>
+    request<EntityActionResponse>(`/entities/${entityId}/reject`, jsonBody('POST', { reason })),
+  restoreEntity: (entityId: string) =>
+    request<EntityActionResponse>(`/entities/${entityId}/restore`, { method: 'POST' }),
+  bulkEntities: (body: { entity_ids: string[]; action: 'confirm' | 'reject' | 'restore'; reason?: string }) =>
+    request<EntityActionResponse>('/entities/bulk', jsonBody('POST', body)),
+  mergeEntities: (body: { keep_id: string; absorb_ids: string[] }) =>
+    request<MergeEntitiesResponse>('/entities/merge', jsonBody('POST', body)),
+  splitEntity: (entityId: string, body: { parts?: number; bboxes?: number[][] }) =>
+    request<SplitEntityResponse>(`/entities/${entityId}/split`, jsonBody('POST', body)),
+  addMissingEntity: (sheetId: string, body: EntityCreate) =>
+    request<Entity>(`/sheets/${sheetId}/entities`, jsonBody('POST', body)),
+  getClassification: (projectId: string, groupBy?: string) =>
+    request<ClassificationNode[]>(
+      `/projects/${projectId}/classification${groupBy ? `?group_by=${encodeURIComponent(groupBy)}` : ''}`,
+    ),
+  getReview: (projectId: string) => request<ReviewWorkspace>(`/projects/${projectId}/review`),
 }

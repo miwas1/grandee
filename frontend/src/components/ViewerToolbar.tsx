@@ -1,7 +1,9 @@
 import { useMutation } from '@tanstack/react-query'
 import {
   AppWindow,
+  CheckCircle2,
   ChevronLeft,
+  Copy,
   ChevronRight,
   DoorOpen,
   Eye,
@@ -12,6 +14,7 @@ import {
   PenLine,
   MousePointer2,
   RotateCw,
+  ScanSearch,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react'
@@ -41,6 +44,15 @@ export function ViewerToolbar({
   gridsVisible,
   onToggleGridsVisible,
   gridAxisCount,
+  benchmarkPanelOpen,
+  onToggleBenchmarkPanel,
+  benchmarkCount,
+  detectorPanelOpen,
+  onToggleDetectorPanel,
+  detectorCount,
+  similarityPanelOpen,
+  onToggleSimilarityPanel,
+  similarityCount,
 }: {
   projectId: string
   sheet: Sheet
@@ -59,6 +71,15 @@ export function ViewerToolbar({
   gridsVisible: boolean
   onToggleGridsVisible: () => void
   gridAxisCount: number
+  benchmarkPanelOpen: boolean
+  onToggleBenchmarkPanel: () => void
+  benchmarkCount: number
+  detectorPanelOpen: boolean
+  onToggleDetectorPanel: () => void
+  detectorCount: number
+  similarityPanelOpen: boolean
+  onToggleSimilarityPanel: () => void
+  similarityCount: number
 }) {
   const invalidate = useInvalidateWorkspace(projectId)
   const index = sheets.findIndex((row) => row.id === sheet.id)
@@ -201,6 +222,39 @@ export function ViewerToolbar({
           title={`${gridsVisible ? 'Hide' : 'Show'} grids (G)`}
         >
           {gridsVisible ? <Eye size={13} /> : <EyeOff size={13} />}
+        </button>
+      </div>
+
+      <div className="tool-group" aria-label="Benchmark annotations">
+        <button
+          type="button"
+          className={`tool-btn${benchmarkPanelOpen ? ' active' : ''}`}
+          onClick={onToggleBenchmarkPanel}
+          aria-pressed={benchmarkPanelOpen}
+          title="Create and review benchmark ground-truth annotations"
+        >
+          <CheckCircle2 size={13} /> Benchmark{benchmarkCount ? ` ${benchmarkCount}` : ''}
+        </button>
+        <button
+          type="button"
+          className={`tool-btn${detectorPanelOpen ? ' active' : ''}`}
+          onClick={onToggleDetectorPanel}
+          aria-pressed={detectorPanelOpen}
+          title="Run detectors and inspect candidates, false positives and missed detections"
+        >
+          <ScanSearch size={13} /> Detectors{detectorCount ? ` ${detectorCount}` : ''}
+        </button>
+      </div>
+
+      <div className="tool-group" aria-label="Find similar">
+        <button
+          type="button"
+          className={`tool-btn${similarityPanelOpen ? ' active' : ''}`}
+          onClick={onToggleSimilarityPanel}
+          aria-pressed={similarityPanelOpen}
+          title="Select one symbol and find its other occurrences across the drawings"
+        >
+          <Copy size={13} /> Find similar{similarityCount ? ` ${similarityCount}` : ''}
         </button>
       </div>
 

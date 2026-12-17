@@ -9,7 +9,7 @@ import {
 import type { PDFPageProxy, RenderTask } from 'pdfjs-dist'
 import { AlertTriangle, MousePointerClick } from 'lucide-react'
 
-import type { Entity, FocusRequest, NormPoint, Sheet, Tool } from '../api/types'
+import type { AnnotationTool, Entity, FocusRequest, NormPoint, Sheet, Tool } from '../api/types'
 import {
   canvasPixelRatio,
   displayDimensions,
@@ -28,6 +28,11 @@ import { MIN_AXIS_DRAG_PX, snapAxis } from '../lib/grid'
 import { usePdfDocument } from '../lib/pdf'
 import { cleanTrace, focusTransform, traceHint, traceReady, type TraceKind } from '../lib/references'
 import { GridOverlay, type GridLayerProps } from './GridOverlay'
+import { BenchmarkOverlay, type BenchmarkDraft, type BenchmarkLayerProps } from './BenchmarkOverlay'
+import { DetectorOverlay, type DetectorLayerProps } from './DetectorOverlay'
+import { SimilarityOverlay, type SimilarityDraft, type SimilarityLayerProps } from './SimilarityOverlay'
+import { ReviewOverlay, type ReviewLayerProps } from './ReviewOverlay'
+import { DRAWING_TOOLS } from '../hooks/useSimilarityWorkspace'
 import { EmptyState } from './ui'
 
 type Viewport = ReturnType<PDFPageProxy['getViewport']>
@@ -59,6 +64,20 @@ interface CanvasStageProps {
   onCreateTraced: (kind: TraceKind, points: NormPoint[]) => void
   /** Zoom to part of this sheet (from a bill reference). */
   focus: FocusRequest | null
+  /** Benchmark annotation overlay and drawing tools (only while the panel is open). */
+  benchmarkLayer?: BenchmarkLayerProps | null
+  /** Detector lab overlay (only while the detector panel is open). */
+  detectorLayer?: DetectorLayerProps | null
+  /** Find Similar overlay and drawing tools (only while its panel is open). */
+  similarityLayer?: SimilarityLayerProps | null
+  /** Outline of the region or empty cell being reviewed (only while Review is open). */
+  reviewLayer?: ReviewLayerProps | null
+  /** Entities that contribute to the selected bill row (distinct from selection). */
+  highlightedEntityIds?: string[]
+  /** Highest-priority hint while a correction mode (e.g. merge pick) is active. */
+  correctionHint?: string | null
+  /** Disable marker dragging while picking a merge target. */
+  lockMarkers?: boolean
 }
 
 const MIN_ZOOM = 0.25
@@ -81,6 +100,13 @@ export const CanvasStage = forwardRef<StageHandle, CanvasStageProps>(function Ca
     onCreateAxis,
     onCreateTraced,
     focus,
+    benchmarkLayer,
+    detectorLayer,
+    similarityLayer,
+    reviewLayer,
+    highlightedEntityIds,
+    correctionHint,
+    lockMarkers,
   },
   ref,
 ) {
@@ -108,6 +134,11 @@ export const CanvasStage = forwardRef<StageHandle, CanvasStageProps>(function Ca
   const [dragging, setDragging] = useState(false)
   const [draftAxis, setDraftAxis] = useState<{ start: NormPoint; end: NormPoint } | null>(null)
   const draftRef = useRef<{ pointerId: number; start: NormPoint; startX: number; startY: number } | null>(null)
+  const [benchDraft, setBenchDraft] = useState<BenchmarkDraft | null>(null)
+  const benchDraftRef = useRef<{ pointerId: number; start: NormPoint; startX: number; startY: number } | null>(null)
+  const [simDraft, setSimDraft] = useState<SimilarityDraft | null>(null)
+  const simDraftRef = useRef<{ start: NormPoint; startX: number; startY: number } | null>(null)
+  const similarityDrawing = Boolean(similarityLayer && DRAWING_TOOLS.includes(similarityLayer.tool))
   const renderTaskRef = useRef<RenderTask | null>(null)
   // Latest rendered viewport, read by imperative helpers outside render.
   const renderedRef = useRef<{ sheetId: string; viewport: Viewport; box: PageBox } | null>(null)
@@ -318,6 +349,16 @@ export const CanvasStage = forwardRef<StageHandle, CanvasStageProps>(function Ca
     setHover(null)
   }, [tool, sheet.id])
 
+  useEffect(() => {
+    benchDraftRef.current = null
+    setBenchDraft(null)
+  }, [benchmarkLayer?.tool, sheet.id])
+
+  useEffect(() => {
+    simDraftRef.current = null
+    setSimDraft(null)
+  }, [similarityLayer?.tool, sheet.id])
+
   const finishTrace = useCallback(() => {
     if (!tracing) return
     const points = cleanTrace(trace)
@@ -387,6 +428,29 @@ export const CanvasStage = forwardRef<StageHandle, CanvasStageProps>(function Ca
 
   const onPointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
     if (event.button !== 0) return
+    if (similarityDrawing && similarityLayer) {
+      const point = toNormalised(event.clientX, event.clientY)
+      if (!point) return
+      const start: NormPoint = [point.x, point.y]
+      simDraftRef.current = { start, startX: event.clientX, startY: event.clientY }
+      setSimDraft({ start, end: start, tool: similarityLayer.tool })
+      event.currentTarget.setPointerCapture(event.pointerId)
+      return
+    }
+    if (benchmarkLayer && benchmarkLayer.tool !== 'select') {
+      const point = toNormalised(event.clientX, event.clientY)
+      if (!point) return
+      const start: NormPoint = [point.x, point.y]
+      benchDraftRef.current = {
+        pointerId: event.pointerId,
+        start,
+        startX: event.clientX,
+        startY: event.clientY,
+      }
+      setBenchDraft({ start, end: start, tool: benchmarkLayer.tool })
+      event.currentTarget.setPointerCapture(event.pointerId)
+      return
+    }
     if (tool === 'axis') {
       const point = toNormalised(event.clientX, event.clientY)
       if (!point) return
@@ -409,6 +473,24 @@ export const CanvasStage = forwardRef<StageHandle, CanvasStageProps>(function Ca
 
   const onPointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
     if (tracing && !dragRef.current?.moved) setHover(tracePoint(event))
+    const simActive = simDraftRef.current
+    if (simActive && similarityLayer) {
+      const point = toNormalised(event.clientX, event.clientY)
+      if (point) setSimDraft({ start: simActive.start, end: [point.x, point.y], tool: similarityLayer.tool })
+      return
+    }
+    const benchDraftActive = benchDraftRef.current
+    if (benchDraftActive) {
+      const point = toNormalised(event.clientX, event.clientY)
+      if (point) {
+        setBenchDraft({
+          start: benchDraftActive.start,
+          end: [point.x, point.y],
+          tool: benchmarkLayer?.tool ?? 'select',
+        })
+      }
+      return
+    }
     const draft = draftRef.current
     if (draft) {
       const end = draftEnd(event, draft.start)
@@ -426,6 +508,67 @@ export const CanvasStage = forwardRef<StageHandle, CanvasStageProps>(function Ca
   }
 
   const onPointerUp = (event: React.PointerEvent<HTMLDivElement>) => {
+    const simActive = simDraftRef.current
+    if (simActive) {
+      simDraftRef.current = null
+      setSimDraft(null)
+      const point = toNormalised(event.clientX, event.clientY)
+      const distance = Math.hypot(event.clientX - simActive.startX, event.clientY - simActive.startY)
+      if (!similarityLayer || !point || distance < 4) return
+      const bbox = [
+        Math.min(simActive.start[0], point.x),
+        Math.min(simActive.start[1], point.y),
+        Math.max(simActive.start[0], point.x),
+        Math.max(simActive.start[1], point.y),
+      ]
+      if (bbox[2] - bbox[0] > 0.002 && bbox[3] - bbox[1] > 0.002) similarityLayer.onDrawBox(similarityLayer.tool, bbox)
+      return
+    }
+    const benchDraftActive = benchDraftRef.current
+    if (benchDraftActive) {
+      benchDraftRef.current = null
+      setBenchDraft(null)
+      const activeTool = benchmarkLayer?.tool
+      const point = toNormalised(event.clientX, event.clientY)
+      const distance = Math.hypot(
+        event.clientX - benchDraftActive.startX,
+        event.clientY - benchDraftActive.startY,
+      )
+      if (!benchmarkLayer || !activeTool || activeTool === 'select' || !point || distance < 4) return
+      const start = benchDraftActive.start
+      const end: NormPoint = [point.x, point.y]
+      const bbox = [
+        Math.min(start[0], end[0]),
+        Math.min(start[1], end[1]),
+        Math.max(start[0], end[0]),
+        Math.max(start[1], end[1]),
+      ]
+      if (activeTool === 'door-bbox' || activeTool === 'window-bbox') {
+        if (bbox[2] - bbox[0] > 0.001 && bbox[3] - bbox[1] > 0.001) {
+          benchmarkLayer.onCreateBox(activeTool === 'door-bbox' ? 'door' : 'window', bbox)
+        }
+        return
+      }
+      if (activeTool === 'door-segment' || activeTool === 'window-segment') {
+        if (Math.hypot(end[0] - start[0], end[1] - start[1]) > 0.002) {
+          benchmarkLayer.onCreateSegment(
+            activeTool === 'door-segment' ? 'door' : 'window',
+            [
+              [start[0], start[1]],
+              [end[0], end[1]],
+            ],
+          )
+        }
+        return
+      }
+      if (activeTool === 'exclude') {
+        if (bbox[2] - bbox[0] > 0.001 && bbox[3] - bbox[1] > 0.001) {
+          benchmarkLayer.onCreateRegion(benchmarkLayer.excludeKind, bbox)
+        }
+        return
+      }
+      return
+    }
     const draft = draftRef.current
     if (draft) {
       draftRef.current = null
@@ -451,15 +594,60 @@ export const CanvasStage = forwardRef<StageHandle, CanvasStageProps>(function Ca
     }
     onSelectEntity(null)
     gridLayer.onSelectAxis(null)
+    benchmarkLayer?.onSelectObject(null)
+    detectorLayer?.onSelectCandidate(null)
+    similarityLayer?.onFocusMatch(null)
   }
 
   const traced = entities.filter(
     (entity) => (entity.category === 'wall' || entity.category === 'area') && entity.points.length > 1,
   )
 
-  const hint = tracing
+  const benchmarkHint = (() => {
+    const activeTool: AnnotationTool | undefined = benchmarkLayer?.tool
+    if (!activeTool || activeTool === 'select') return null
+    if (activeTool === 'door-bbox') return 'Drag a tight box around a door symbol · Esc cancels'
+    if (activeTool === 'window-bbox') return 'Drag a tight box around a window symbol · Esc cancels'
+    if (activeTool === 'door-segment') return 'Drag along a door opening to create an opening segment · Esc cancels'
+    if (activeTool === 'window-segment') return 'Drag along a window opening to create an opening segment · Esc cancels'
+    return 'Drag a rectangle over an excluded, legend, schedule or irrelevant region · Esc cancels'
+  })()
+
+  const detectorHint = detectorLayer
+    ? 'Click a candidate to inspect it · colours show matched / false positive / duplicate / missed reference'
+    : null
+
+  const similarityHint = (() => {
+    switch (similarityLayer?.tool) {
+      case 'draw':
+        return 'Drag a box around the whole symbol (leaf, swing and jambs) · Esc cancels'
+      case 'pick':
+        return 'Click a marker or a detected symbol to use it as the example · Esc cancels'
+      case 'region':
+        return 'Drag the part of the drawing to search · Esc cancels'
+      case 'positive':
+        return 'Drag a box around another occurrence to add a positive example · Esc cancels'
+      case 'negative':
+        return 'Drag a box around a recurring false match to add a negative example · Esc cancels'
+      default:
+        return similarityLayer ? 'Drag the boundary or its corners to adjust · click a result box to review it' : null
+    }
+  })()
+
+  const contributingIds = new Set(highlightedEntityIds ?? [])
+  const hint = correctionHint
+    ? correctionHint
+    : tracing
     ? traceHint(tracing, cleanTrace(trace).length)
-    : tool === 'axis'
+    : similarityLayer && similarityLayer.tool !== 'none'
+      ? similarityHint
+    : benchmarkHint
+      ? benchmarkHint
+      : detectorHint
+      ? detectorHint
+      : similarityHint
+      ? similarityHint
+      : tool === 'axis'
       ? 'Drag across the drawing to add a grid axis · Shift snaps to grid directions · Esc cancels'
       : tool === 'door' || tool === 'window'
       ? `Click the drawing to mark ${tool === 'door' ? 'a door' : 'a window'}${
@@ -472,7 +660,7 @@ export const CanvasStage = forwardRef<StageHandle, CanvasStageProps>(function Ca
   return (
     <div
       ref={stageRef}
-      className={`canvas-stage${tool !== 'select' ? ' annotating' : ''}${tool === 'axis' ? ' drawing-axis' : ''}${dragging ? ' panning' : ''}`}
+      className={`canvas-stage${tool !== 'select' || similarityDrawing ? ' annotating' : ''}${tool === 'axis' ? ' drawing-axis' : ''}${dragging ? ' panning' : ''}`}
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}
@@ -483,7 +671,11 @@ export const CanvasStage = forwardRef<StageHandle, CanvasStageProps>(function Ca
       onPointerCancel={() => {
         dragRef.current = null
         draftRef.current = null
+        benchDraftRef.current = null
+        simDraftRef.current = null
         setDraftAxis(null)
+        setBenchDraft(null)
+        setSimDraft(null)
         setDragging(false)
       }}
       role="application"
@@ -536,6 +728,14 @@ export const CanvasStage = forwardRef<StageHandle, CanvasStageProps>(function Ca
                 toNormalised={toNormalised}
                 scale={viewport.scale}
               />
+              {benchmarkLayer ? (
+                <BenchmarkOverlay layer={benchmarkLayer} draft={benchDraft} toScreen={toScreen} />
+              ) : null}
+              {detectorLayer ? <DetectorOverlay layer={detectorLayer} toScreen={toScreen} /> : null}
+              {similarityLayer ? (
+                <SimilarityOverlay layer={similarityLayer} draft={simDraft} toScreen={toScreen} toNormalised={toNormalised} />
+              ) : null}
+              {reviewLayer ? <ReviewOverlay layer={reviewLayer} toScreen={toScreen} /> : null}
               {traced.map((entity) => {
                 const points = entity.points
                   .map(([x, y]) => toScreen({ x, y }))
@@ -586,6 +786,7 @@ export const CanvasStage = forwardRef<StageHandle, CanvasStageProps>(function Ca
                   const position = toScreen({ x: entity.x, y: entity.y })
                   if (!position) return null
                   const linkedToActive = selectedItemId ? entity.boq_item_id === selectedItemId : false
+                  const contributing = contributingIds.has(entity.id)
                   return (
                     <Marker
                       key={entity.id}
@@ -593,8 +794,10 @@ export const CanvasStage = forwardRef<StageHandle, CanvasStageProps>(function Ca
                       position={position}
                       selected={entity.id === selectedEntityId}
                       highlighted={Boolean(selectedItemId && linkedToActive)}
-                      dimmed={Boolean(selectedItemId && !linkedToActive)}
+                      contributing={contributing}
+                      dimmed={Boolean(selectedItemId && !linkedToActive && !contributing)}
                       unlinked={!entity.boq_item_id}
+                      lockDrag={Boolean(lockMarkers)}
                       toNormalised={toNormalised}
                       toScreen={toScreen}
                       onSelect={onSelectEntity}
@@ -642,8 +845,10 @@ function Marker({
   position,
   selected,
   highlighted,
+  contributing,
   dimmed,
   unlinked,
+  lockDrag,
   toNormalised,
   toScreen,
   onSelect,
@@ -653,8 +858,10 @@ function Marker({
   position: Point
   selected: boolean
   highlighted: boolean
+  contributing: boolean
   dimmed: boolean
   unlinked: boolean
+  lockDrag: boolean
   toNormalised: (clientX: number, clientY: number) => Point | null
   toScreen: (point: Point) => Point | null
   onSelect: (entityId: string) => void
@@ -671,6 +878,7 @@ function Marker({
     `marker-${entity.category}`,
     selected ? 'selected' : '',
     highlighted ? 'highlighted' : '',
+    contributing ? 'contributing' : '',
     dimmed ? 'dimmed' : '',
     unlinked ? 'unlinked' : '',
   ]
@@ -691,7 +899,7 @@ function Marker({
         onSelect(entity.id)
       }}
       onPointerMove={(event) => {
-        if (!dragging.current) return
+        if (!dragging.current || lockDrag) return
         const point = toNormalised(event.clientX, event.clientY)
         if (!point) return
         const current = previewRef.current
@@ -707,7 +915,7 @@ function Marker({
         dragging.current = false
         setPreview(null)
         previewRef.current = null
-        if (moved.current && point) onMove(entity.id, point)
+        if (moved.current && point && !lockDrag) onMove(entity.id, point)
       }}
       onPointerCancel={() => {
         dragging.current = false
@@ -715,12 +923,13 @@ function Marker({
         previewRef.current = null
       }}
     >
+      {contributing ? <circle className="marker-contrib-ring" r={13} /> : null}
       {highlighted || selected ? <circle className="marker-ring" r={selected ? 16 : 14} /> : null}
       <circle className="marker-shape" r={8.5} />
       <text className="marker-label" y={0.5}>
         {entity.type_code.slice(0, 3)}
       </text>
-      {selected || highlighted ? (
+      {selected || highlighted || contributing ? (
         <text className="marker-caption" y={24}>
           {entity.reference}
         </text>

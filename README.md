@@ -2,7 +2,7 @@
 
 Grandee turns architectural drawings into an editable bill of quantities (BOQ) where every quantity stays traceable to the drawing, sheet and marker that produced it. Built for quantity surveyors in Nigeria, starting with manual takeoff of architectural PDFs.
 
-This repository is the Day 1 foundation, plus automatic architectural grid detection. It provides:
+This repository is the Day 1 foundation, Day 2 automatic architectural grid detection and reference grids, and the Day 3 dataset-discovery, benchmark-annotation and competing-detector infrastructure. It provides:
 
 - a working Django API and React workspace;
 - persistent projects and PDF pages;
@@ -10,7 +10,9 @@ This repository is the Day 1 foundation, plus automatic architectural grid detec
 - a spreadsheet-style bill, with highlighting between bill rows and markers;
 - undo/redo;
 - an editable Excel export;
-- detected, editable grids.
+- detected, editable grids;
+- benchmark ground-truth annotation versions for doors and windows, with JSON export/import and a one-to-one matching benchmark engine;
+- seven experimental competing detector strategies (geometric, vector template, raster CV, text-assisted, Claude-assisted, ensemble) with a detector lab for visual debugging.
 
 No runtime AI calls, cloud services, Docker, Redis or authentication are required. The app binds to loopback for a single user.
 
@@ -60,6 +62,31 @@ No runtime AI calls, cloud services, Docker, Redis or authentication are require
 - Moving or renaming an axis recomputes references, flags the changed ones for review and keeps the previous text in history. Quantities and coordinates are unchanged.
 - Numbered grid versions record every change. **Issue refs** freezes references for an issue.
 - Measured end to end: [docs/reference-evaluation.md](docs/reference-evaluation.md) (1,056 of 1,056 synthetic entities assigned correctly on held-out seeds).
+
+
+**Benchmark annotations and evaluation** (guides: [docs/day-3.md](docs/day-3.md), [docs/benchmark-methodology.md](docs/benchmark-methodology.md), [docs/detection-strategy.md](docs/detection-strategy.md))
+- Independent annotation versions per drawing, separate from takeoff markers. AI-generated sets can never be ground truth.
+- Draw door/window bounding boxes or opening segments, confirm classifications, add optional tags, mark ambiguous symbols, exclude legends/schedules/irrelevant regions, and mark a page fully annotated.
+- Export reference annotations to schema-versioned JSON; import validates the PDF SHA-256; compare two annotation versions.
+- Benchmark engine with one-to-one matching (IoU ≥ 0.50 for boxes, tolerance/overlap rules for opening segments), duplicate detection, precision/recall/F1, count error, processing time, AI cost and manual corrections, grouped by category, drawing, project, format and algorithm.
+- Dataset discovery command reuses the Day 2 extraction stack to inspect every private PDF, write a manifest with a family-safe development/evaluation split, and render local contact sheets and plan crops under git-ignored `private/` directories.
+
+
+**Competing detectors and detector lab** (report: [docs/detection-benchmark.md](docs/detection-benchmark.md))
+- Common detector interface with standardised candidates (ID, category, subtype, bounding geometry, centre, orientation, source document/page/region, supporting primitives, associated text, method, raw score, algorithm version, evidence).
+- **A** geometric vector doors (arcs/Bezier fits, leaf lines, hinges, wall gaps, double/mirrored/sliding); **B** geometric vector windows (parallel lines, frames, end caps, wall interruptions); **C** rotation/translation/reflection/scale-invariant vector symbol matching with a spatial hash grid; **D** raster CV with overlapping tiles, thresholding, morphology, LSD/Hough, circle/arc fitting and bounded multi-scale template matching; **E** text-assisted detection requiring geometry (never a label alone); **F** Claude-assisted candidate classification and independent visual detection (cache, spending limit, bounded concurrency, fast model first with escalation; disabled by default); **G** evidence-based ensemble fusion that merges duplicates without losing evidence and resolves class conflicts.
+- Detector lab in the viewer: run selected detectors, switch between runs, overlay candidates and missed references, filter by category/status and inspect supporting evidence.
+- `manage.py evaluate_detectors` runs detectors and ensemble combinations on a dataset split, writes private reports/predictions/crops and reports raw counts, duration, memory, AI calls/cost, internal duplicate proxy and accuracy status (accuracy is marked unmeasured until reference annotations exist).
+- No custom neural network; no runtime AI calls unless Detector F is explicitly authorised with an API key.
+
+**Find Similar** (guide and results: [docs/find-similar.md](docs/find-similar.md))
+- Select one symbol by drawing a box, picking a marker or using a detected candidate. Adjust its boundary, set the category, an optional type reference and an optional bill row.
+- Search a drawing region, a sheet, a floor, selected drawings or the whole project, with rotation (90° steps or any angle), mirroring and scale variation. Searches show live progress and can be cancelled or resumed.
+- Templates combine a raster stroke crop, vector geometry, relative arrangement, ORB descriptors and nearby tag text. Stage-1 proposals are cached, so changing the display threshold or adding a negative example never re-runs detection.
+- Review matches in a thumbnail gallery showing the drawing, floor, grid reference, score and existing classification or bill row. Accept or reject one, selected or all visible matches, with a quantity-impact preview computed on the server. Change the classification or bill row, or reopen a decision.
+- Add positive and negative examples to refine matching. Feedback stays in its project and is never used for training unless permission is enabled explicitly.
+- Duplicate protection keeps one stable entity per physical symbol across repeated searches and overlapping templates. Every decision is kept in history.
+- Selecting a door or window marker offers "Find similar … in this drawing / whole project".
 
 **Bill of quantities**
 - Sections and bill rows with editable number, description, unit, rate and amount.
@@ -161,18 +188,42 @@ Vite proxies `/api` to `http://127.0.0.1:8000`. If port 5175 is occupied, change
 
 ## Tests
 
-The backend has 128 tests:
+The backend has 223 tests:
 
 - `core` (58): API, BOQ, export, the full Day 1 acceptance run and review regressions;
-- `grids` (70): label rules, geometry, detection on synthetic sheets, coverage, reference-grid generation, entity-to-grid assignment, review flags, history, issues, export columns, and the HTTP workflows, including failure paths.
+- `grids` (70): label rules, geometry, detection on synthetic sheets, coverage, reference-grid generation, entity-to-grid assignment, review flags, history, issues, export columns, and the HTTP workflows, including failure paths;
+- `similarity` (37): the Find Similar engine on synthetic plans with exact ground truth (rotated, mirrored and scaled doors, other floors, nearby symbols, distractors, tags, negative examples), plus the API: progress, proposal caching, preview equals apply, duplicate protection, history and undo, scopes, failure paths and the training-consent gate;
+- `benchmarks` (58): matching geometry, one-to-one assignment and duplicate detection, metric grouping and metadata, AI/ground-truth safeguards, annotation version/export/import/compare API, discovery splits and rendering helpers, detectors A–G on synthetic fixtures, Claude client cache/budget/concurrency/escalation/validation, and the detector-lab API.
 
 Install the test-only extras first. `pycel` recalculates exported Excel formulas, so the workbook arithmetic is checked by an independent engine:
 
 ```bash
 cd backend
 uv pip install --python .venv/bin/python -r requirements-dev.txt   # or: .venv/bin/pip install -r requirements-dev.txt
-.venv/bin/python manage.py test core grids -v 2
+.venv/bin/python manage.py test core grids benchmarks similarity -v 2
 ```
+
+Dataset discovery (private PDFs in `private/`; writes `private/analysis/dataset_manifest.json` and local derivatives under `private/rendered/`):
+
+```bash
+.venv/bin/python manage.py inspect_dataset
+```
+
+Benchmark a predictions JSON file against an independent reference export or saved annotation set:
+
+```bash
+.venv/bin/python manage.py evaluate_benchmark --predictions predictions.json --references reference.json --name run-1
+```
+
+Both commands keep confidential outputs inside git-ignored `private/` directories.
+
+Detector evaluation on the development split (raw counts, timing, memory, duplicate proxy, AI stats; accuracy is unmeasured until reference annotations exist):
+
+```bash
+.venv/bin/python manage.py evaluate_detectors --split development
+```
+
+Reports and candidate crops are written under `private/benchmarks/`. Detector F requires `GRANDEE_ALLOW_CLAUDE_DETECTION=1` and an API key; it is disabled by default.
 
 Grid precision and recall against labelled sheets (about 4 minutes; writes `docs/grid-evaluation.md`):
 
@@ -186,16 +237,23 @@ Reference-grid generation and entity-to-grid assignment end to end. This takes a
 .venv/bin/python manage.py evaluate_references --seed 5050
 ```
 
+Find Similar against labelled references on the private drawings (speed, correct, incorrect and missed matches, duplicates, user actions). `--dump` writes overlay images for checking. Outputs go to `private/benchmarks/similarity/`:
+
+```bash
+.venv/bin/python manage.py evaluate_similarity [--dump]
+```
+
 Without `requirements-dev.txt` the suite still runs; only the Excel recalculation test is skipped.
 
-Frontend unit tests (41) cover:
+Frontend unit tests (55) cover:
 
 - coordinate round trips through real PDF.js viewports;
 - canvas limits;
 - editable-cell keyboard behaviour;
 - grid overlay alignment at every zoom and rotation;
 - snapping and nudging;
-- focus-to-entity zoom and pan, wall and area trace rules, and reference display.
+- focus-to-entity zoom and pan, wall and area trace rules, and reference display;
+- Find Similar review filtering, boundary editing, gallery keyboard navigation and impact formatting.
 
 Run them, and the production build, with:
 
@@ -225,6 +283,7 @@ backend/
   grandee/            Django settings, URLs, WSGI
   grids/              grid models, API, services, synthetic sheets, evaluation
     detection/        vector + raster extraction, lines, labels, OCR, scoring, systems
+  benchmarks/         dataset discovery, annotations, benchmark engine, detectors/ (A–G), detector lab API
   core/
     models.py         Project, Drawing, Sheet, EntityType, Entity,
                       BOQSection, BOQItem, QuantityAdjustment, HistoryEntry
@@ -287,6 +346,12 @@ None of these run today. The assisted-review endpoint exists but is disabled.
 | `GRANDEE_DB_ENGINE` | unset | Set `postgres` with the `GRANDEE_DB_*` variables for PostgreSQL |
 | `GRANDEE_TESSERACT_CMD` | `tesseract` on PATH | Optional OCR binary for scanned grid labels |
 | `GRANDEE_ALLOW_CLAUDE_LABEL_REVIEW` | `0` | Authorises the assisted label-review hook (no model client ships in this build) |
+| `GRANDEE_ALLOW_CLAUDE_DETECTION` | `0` | Authorises Detector F (Claude-assisted detection); off by default |
+| `GRANDEE_ANTHROPIC_API_KEY` / `ANTHROPIC_API_KEY` | unset | API key for Detector F; never stored in the repository |
+| `GRANDEE_CLAUDE_FAST_MODEL` / `GRANDEE_CLAUDE_REASONING_MODEL` | `claude-haiku-5-5` / `claude-opus-5-5` | Detector F fast and escalation models |
+| `GRANDEE_CLAUDE_CACHE_DIR` | `private/benchmarks/claude_cache` | Detector F request cache |
+| `GRANDEE_CLAUDE_PRICING_JSON` | built-in estimate | Overrides Detector F per-million-token pricing |
+| `GRANDEE_SIMILARITY_CACHE_DIR` | `MEDIA_ROOT/similarity-cache` | Private cache for Find Similar page renders and vector primitives |
 | `GRANDEE_WEB_PORT` / `GRANDEE_API_PORT` | `5175` / `8000` | Vite dev server port and API proxy target, if the defaults are taken |
 
 ---
@@ -337,6 +402,7 @@ Excel formulas were verified structurally by reopening the workbook with `openpy
 - Page dimensions come from the PDF MediaBox; unusual CropBox-based PDFs may need adjustment.
 - The workbook formulas were not evaluated by Excel/LibreOffice in this environment (see above).
 - No deployment, container, cloud account or CI is configured; the app is not published.
+- Experimental competing detectors exist in the detector lab but are not wired into takeoff or BOQ rows. Reference annotations have not been completed, so detection accuracy is unmeasured; Detector F is disabled without an API key and was not run on private drawings.
 
 ## Remaining Day 1 requirements
 

@@ -1,12 +1,17 @@
 import { useEffect, useRef, useState } from 'react'
 import {
   CheckCircle2,
+  Copy,
+  GitMerge,
   History,
   Info,
   Link2,
   MapPin,
+  RotateCcw,
+  Scissors,
   Trash2,
   Unlink,
+  XCircle,
 } from 'lucide-react'
 
 import type {
@@ -20,6 +25,15 @@ import type {
   Sheet,
 } from '../api/types'
 import { formatQuantity } from '../lib/coordinates'
+import {
+  assignmentLabel,
+  confirmedAttributesText,
+  knownAttributeRows,
+  setAttribute,
+  splitBoxesForEntity,
+  unknownAttributeRows,
+} from '../lib/takeoff'
+import { EvidenceList } from './CorrectionBar'
 import { EntityReferenceCard } from './EntityReferenceCard'
 import { EditableCell, VerificationBadge } from './ui'
 
@@ -36,6 +50,16 @@ interface EntityInspectorProps {
   onVerifyItem: (itemId: string) => void
   onOpenSheet: (sheetId: string) => void
   onSelectItem: (itemId: string | null) => void
+  /** Offer a search for other occurrences of the selected symbol. */
+  onFindSimilar?: (entity: Entity, scope: 'sheet' | 'project') => void
+  /** Day 3 corrections. */
+  onConfirm?: (entity: Entity) => void
+  onReject?: (entity: Entity, reason: string) => void
+  onRestore?: (entity: Entity) => void
+  onBeginMerge?: (entity: Entity) => void
+  onSplit?: (entity: Entity, body: { parts?: number; bboxes?: number[][] }) => void
+  busy?: boolean
+  mergePickActive?: boolean
 }
 
 export function EntityInspector({
@@ -51,13 +75,23 @@ export function EntityInspector({
   onVerifyItem,
   onOpenSheet,
   onSelectItem,
+  onFindSimilar,
+  onConfirm,
+  onReject,
+  onRestore,
+  onBeginMerge,
+  onSplit,
+  busy = false,
+  mergePickActive = false,
 }: EntityInspectorProps) {
   return (
     <aside className="inspector" aria-label="Selection properties">
       <div className="inspector-head">
         <span className="inspector-title">{entity ? 'Marker' : activeItem ? 'Bill row' : 'Properties'}</span>
         {entity ? (
-          <span className={`badge ${entity.category === 'door' ? 'badge-door' : entity.category === 'window' ? 'badge-window' : 'badge-type'}`}>
+          <span
+            className={`badge ${entity.category === 'door' ? 'badge-door' : entity.category === 'window' ? 'badge-window' : 'badge-type'}`}
+          >
             {entity.type_code}
           </span>
         ) : null}
@@ -66,6 +100,7 @@ export function EntityInspector({
       <div className="inspector-scroll">
         {entity ? (
           <EntityFields
+            key={entity.id}
             entity={entity}
             sheet={sheet}
             entityTypes={entityTypes}
@@ -73,7 +108,31 @@ export function EntityInspector({
             activeItem={activeItem}
             onUpdate={onUpdate}
             onRequestDelete={onRequestDelete}
+            onConfirm={onConfirm}
+            onReject={onReject}
+            onRestore={onRestore}
+            onBeginMerge={onBeginMerge}
+            onSplit={onSplit}
+            busy={busy}
+            mergePickActive={mergePickActive}
           />
+        ) : null}
+
+        {entity && onFindSimilar && ['door', 'window', 'other', 'opening'].includes(entity.category) ? (
+          <div className="inspector-section find-similar-suggestion" aria-label="Find similar occurrences">
+            <div className="entity-sub">
+              Find similar {entity.type_code} {entity.category === 'other' ? 'symbols' : `${entity.category}s`} — matches
+              are shown for review before anything is added.
+            </div>
+            <div className="benchmark-actions">
+              <button type="button" className="btn btn-sm" onClick={() => onFindSimilar(entity, 'sheet')}>
+                <Copy size={11} /> This drawing
+              </button>
+              <button type="button" className="btn btn-sm" onClick={() => onFindSimilar(entity, 'project')}>
+                Whole project
+              </button>
+            </div>
+          </div>
         ) : null}
 
         {activeItem ? (
@@ -100,7 +159,9 @@ export function EntityInspector({
         {!entity && !activeItem ? (
           <div className="inspector-section">
             <div className="empty-note">
-              <strong style={{ color: 'var(--ink)' }}>{drawing?.title || drawing?.original_filename || sheet.full_label}</strong>
+              <strong style={{ color: 'var(--ink)' }}>
+                {drawing?.title || drawing?.original_filename || sheet.full_label}
+              </strong>
               <br />
               {sheet.full_label}
               <br />
@@ -118,14 +179,20 @@ export function EntityInspector({
             <span>
               <kbd>V</kbd> select · <kbd>D</kbd> door · <kbd>W</kbd> window · <kbd>L</kbd> wall · <kbd>P</kbd> area
             </span>
-            <span>Walls and areas: click points, <kbd>Enter</kbd> or double-click finishes, <kbd>Backspace</kbd> removes a point</span>
+            <span>
+              Walls and areas: click points, <kbd>Enter</kbd> or double-click finishes, <kbd>Backspace</kbd> removes a
+              point
+            </span>
             <span>
               <kbd>Ctrl</kbd>+<kbd>Z</kbd> undo · <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd> redo
             </span>
             <span>
-              <kbd>Esc</kbd> cancel tool or selection · <kbd>Del</kbd> remove marker
+              <kbd>Esc</kbd> cancel tool, merge pick or selection · <kbd>Del</kbd> remove marker
             </span>
-            <span>Drag a marker to move it. Drag the sheet to pan; ctrl+wheel to zoom.</span>
+            <span>
+              Drag a marker to move it, or use the arrow keys to nudge (Shift = larger steps). Drag the sheet to pan;
+              ctrl+wheel to zoom.
+            </span>
           </div>
         </div>
       </div>
@@ -159,6 +226,13 @@ function EntityFields({
   activeItem,
   onUpdate,
   onRequestDelete,
+  onConfirm,
+  onReject,
+  onRestore,
+  onBeginMerge,
+  onSplit,
+  busy,
+  mergePickActive,
 }: {
   entity: Entity
   sheet: Sheet
@@ -167,18 +241,55 @@ function EntityFields({
   activeItem: BOQItem | null
   onUpdate: EntityInspectorProps['onUpdate']
   onRequestDelete: (entity: Entity) => void
+  onConfirm?: (entity: Entity) => void
+  onReject?: (entity: Entity, reason: string) => void
+  onRestore?: (entity: Entity) => void
+  onBeginMerge?: (entity: Entity) => void
+  onSplit?: (entity: Entity, body: { parts?: number; bboxes?: number[][] }) => void
+  busy: boolean
+  mergePickActive: boolean
 }) {
+  const isPoint = entity.points.length <= 1
+  const rejected = entity.verification === 'rejected'
+  const [rejecting, setRejecting] = useState(false)
+  const [reason, setReason] = useState('')
+  const [splitParts, setSplitParts] = useState(2)
+
+  const submitReject = () => {
+    onReject?.(entity, reason.trim())
+    setRejecting(false)
+    setReason('')
+  }
+
+  const boxSplit = splitBoxesForEntity(entity, 2)
+
   return (
     <>
       <div className="inspector-section">
         <div className="inspector-entity-title">
           <span className="entity-ref">{entity.reference}</span>
-          <span className={`badge ${entity.category === 'door' ? 'badge-door' : entity.category === 'window' ? 'badge-window' : 'badge-type'}`}>
+          <span
+            className={`badge ${entity.category === 'door' ? 'badge-door' : entity.category === 'window' ? 'badge-window' : 'badge-type'}`}
+          >
             {entity.type_name}
           </span>
+          {rejected ? (
+            <span className="badge badge-stale">Rejected</span>
+          ) : entity.verification === 'verified' ? (
+            <span className="badge badge-verified">Verified</span>
+          ) : (
+            <span className="badge badge-unverified">Unverified</span>
+          )}
         </div>
         <div className="entity-sub">
           {sheet.full_label} · page {sheet.page_number} · {entity.source}
+          {entity.confidence !== null ? ` · score ${entity.confidence.toFixed(2)}` : ''}
+        </div>
+        <div className="entity-sub" style={{ marginTop: 2 }}>
+          Classification: <strong style={{ color: 'var(--ink)' }}>{entity.category}</strong>
+          {entity.subtype ? ` · ${entity.subtype}` : ' · no subtype'}
+          {entity.tag ? ` · tag ${entity.tag}` : ' · no tag'}
+          {entity.boq_item_code ? ` · bill row ${entity.boq_item_code}` : ' · not on a bill row'}
         </div>
       </div>
 
@@ -196,14 +307,61 @@ function EntityFields({
             }
           >
             {entityTypes
-              .filter((type) => (entity.points.length > 1) === (type.category === 'wall' || type.category === 'area'))
+              .filter(
+                (type) => (entity.points.length > 1) === (type.category === 'wall' || type.category === 'area'),
+              )
               .map((type) => (
-              <option key={type.id} value={type.id}>
-                {type.code} · {type.name} ({type.default_unit})
-              </option>
-            ))}
+                <option key={type.id} value={type.id}>
+                  {type.code} · {type.name} ({type.default_unit})
+                </option>
+              ))}
           </select>
+          {entity.boq_assignment === 'auto' ? (
+            <div className="entity-sub" style={{ marginTop: 3 }}>
+              Auto-placed on {entity.boq_item_code || 'a generated row'}. Changing the class, tag, subtype or a
+              confirmed attribute re-groups it automatically.
+            </div>
+          ) : null}
         </div>
+
+        {isPoint ? (
+          <>
+            <div className="field">
+              <label className="field-label" htmlFor={`tag-${entity.id}`}>
+                Tag or mark
+              </label>
+              <CommitInput
+                id={`tag-${entity.id}`}
+                value={entity.tag}
+                ariaLabel="Occurrence tag or mark"
+                placeholder="e.g. D01 (not an ID)"
+                maxLength={40}
+                onCommit={(tag) => onUpdate(entity.id, { tag })}
+              />
+            </div>
+            <div className="field">
+              <label className="field-label" htmlFor={`subtype-${entity.id}`}>
+                Subtype
+              </label>
+              <CommitInput
+                id={`subtype-${entity.id}`}
+                value={entity.subtype}
+                ariaLabel="Occurrence subtype"
+                placeholder="e.g. single_swing"
+                maxLength={40}
+                list="grandee-subtypes"
+                onCommit={(subtype) => onUpdate(entity.id, { subtype })}
+              />
+              <datalist id="grandee-subtypes">
+                <option value="single_swing" />
+                <option value="double_swing" />
+                <option value="sliding" />
+                <option value="window_assembly" />
+                <option value="multi_panel" />
+              </datalist>
+            </div>
+          </>
+        ) : null}
 
         <div className="field">
           <label className="field-label" htmlFor={`label-${entity.id}`}>
@@ -239,11 +397,15 @@ function EntityFields({
         ) : null}
         <div className="readout-grid">
           <div className="readout">
-            <div className="readout-label">{entity.points.length > 1 ? 'Centre X (page fraction)' : 'X (page fraction)'}</div>
+            <div className="readout-label">
+              {entity.points.length > 1 ? 'Centre X (page fraction)' : 'X (page fraction)'}
+            </div>
             <div className="readout-value">{entity.x === null ? '—' : entity.x.toFixed(6)}</div>
           </div>
           <div className="readout">
-            <div className="readout-label">{entity.points.length > 1 ? 'Centre Y (page fraction)' : 'Y (page fraction)'}</div>
+            <div className="readout-label">
+              {entity.points.length > 1 ? 'Centre Y (page fraction)' : 'Y (page fraction)'}
+            </div>
             <div className="readout-value">{entity.y === null ? '—' : entity.y.toFixed(6)}</div>
           </div>
         </div>
@@ -255,7 +417,234 @@ function EntityFields({
 
       <EntityReferenceCard entityId={entity.id} />
 
-      <div className="inspector-section">
+      <div className="inspector-section" aria-label="Occurrence corrections">
+        <div className="inspector-title" style={{ marginBottom: 6 }}>
+          Verification
+        </div>
+        {rejected ? (
+          <>
+            <div className="empty-note" style={{ marginBottom: 6 }}>
+              Rejected{entity.rejection_reason ? `: ${entity.rejection_reason}` : ' — no reason recorded'}. It stays
+              linked as evidence and no longer counts.
+              {entity.duplicate_of_id ? ' Merged duplicate of another occurrence.' : ''}
+            </div>
+            {onRestore ? (
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={busy}
+                onClick={() => onRestore(entity)}
+              >
+                <RotateCcw size={11} /> Restore to unverified
+              </button>
+            ) : null}
+          </>
+        ) : (
+          <>
+            {entity.verification !== 'verified' && onConfirm ? (
+              <div className="verification-actions">
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  disabled={busy}
+                  onClick={() => onConfirm(entity)}
+                >
+                  <CheckCircle2 size={11} /> Confirm
+                </button>
+                {onReject ? (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={busy}
+                    onClick={() => setRejecting((value) => !value)}
+                  >
+                    <XCircle size={11} /> Reject…
+                  </button>
+                ) : null}
+              </div>
+            ) : (
+              <div className="verification-actions">
+                {onReject ? (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={busy}
+                    onClick={() => setRejecting((value) => !value)}
+                  >
+                    <XCircle size={11} /> Reject…
+                  </button>
+                ) : null}
+                <span className="entity-sub">
+                  Confirmed on the drawing{entity.verified_at ? ` · ${new Date(entity.verified_at).toLocaleString('en-GB')}` : ''}
+                </span>
+              </div>
+            )}
+            {rejecting && onReject ? (
+              <div className="reject-prompt" role="group" aria-label="Reject occurrence">
+                <label className="field-label" htmlFor={`reject-reason-${entity.id}`}>
+                  Rejection reason
+                </label>
+                <input
+                  id={`reject-reason-${entity.id}`}
+                  className="input"
+                  autoFocus
+                  maxLength={300}
+                  placeholder="e.g. not a door, duplicate of D-04"
+                  value={reason}
+                  onChange={(event) => setReason(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Escape') {
+                      event.preventDefault()
+                      event.stopPropagation()
+                      setRejecting(false)
+                      setReason('')
+                    } else if (event.key === 'Enter') {
+                      event.preventDefault()
+                      submitReject()
+                    }
+                  }}
+                />
+                <div className="verification-actions" style={{ marginTop: 5 }}>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-danger"
+                    disabled={busy}
+                    onClick={submitReject}
+                  >
+                    Reject occurrence
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => {
+                      setRejecting(false)
+                      setReason('')
+                    }}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            ) : null}
+          </>
+        )}
+      </div>
+
+      {isPoint ? (
+        <div className="inspector-section" aria-label="Specification attributes">
+          <div className="inspector-title" style={{ marginBottom: 5 }}>
+            Specification attributes
+          </div>
+          <div className="entity-sub" style={{ marginBottom: 6 }}>
+            Only confirmed attributes feed generated descriptions and grouping. Unknown attributes are preserved.
+          </div>
+          <div className="attr-grid">
+            {knownAttributeRows(entity.attributes).map((row) => {
+              const value = row.attribute?.value ?? ''
+              const confirmed = Boolean(row.attribute?.confirmed)
+              return (
+                <div className="attr-row" key={row.name}>
+                  <label className="field-label" htmlFor={`attr-${row.name}-${entity.id}`}>
+                    {row.label}
+                  </label>
+                  <div className="attr-controls">
+                    <CommitInput
+                      id={`attr-${row.name}-${entity.id}`}
+                      value={value}
+                      ariaLabel={`${row.label} value`}
+                      placeholder={row.placeholder}
+                      maxLength={300}
+                      onCommit={(next) =>
+                        onUpdate(entity.id, {
+                          attributes: setAttribute(entity.attributes, row.name, next, confirmed),
+                        })
+                      }
+                    />
+                    <label
+                      className="attr-confirm"
+                      title={
+                        value.trim() === ''
+                          ? 'Enter a value before confirming it'
+                          : `Source: ${row.attribute?.source ?? 'user'}`
+                      }
+                    >
+                      <input
+                        type="checkbox"
+                        aria-label={`Confirm ${row.label}`}
+                        checked={confirmed}
+                        disabled={busy || value.trim() === ''}
+                        onChange={(event) =>
+                          onUpdate(entity.id, {
+                            attributes: setAttribute(
+                              entity.attributes,
+                              row.name,
+                              value,
+                              event.target.checked,
+                            ),
+                          })
+                        }
+                      />
+                      <span>Confirmed</span>
+                    </label>
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+          {unknownAttributeRows(entity.attributes).length > 0 ? (
+            <div className="attr-unknown">
+              <div className="field-label">Other recorded attributes</div>
+              {unknownAttributeRows(entity.attributes).map((row) => (
+                <div className="attr-unknown-row" key={row.name}>
+                  <span className="attr-unknown-name">{row.label}</span>
+                  <span className="attr-unknown-value" title={row.attribute.value}>
+                    {row.attribute.value}
+                  </span>
+                  <span className="badge badge-type" title={`Source: ${row.attribute.source}`}>
+                    {row.attribute.confirmed ? 'confirmed' : 'unconfirmed'}
+                  </span>
+                </div>
+              ))}
+            </div>
+          ) : null}
+          {confirmedAttributesText(entity.attributes) ? (
+            <div className="entity-sub" style={{ marginTop: 6 }}>
+              Grouping uses: {confirmedAttributesText(entity.attributes)}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
+      <div className="inspector-section" aria-label="Detection evidence">
+        <div className="inspector-title" style={{ marginBottom: 5 }}>
+          Detection evidence
+        </div>
+        <EvidenceList evidence={entity.evidence} />
+        <div className="readout-grid" style={{ marginTop: 7 }}>
+          <div className="readout">
+            <div className="readout-label">Source</div>
+            <div className="readout-value">{entity.source}</div>
+          </div>
+          <div className="readout">
+            <div className="readout-label">Confidence</div>
+            <div className="readout-value">
+              {entity.confidence === null ? '—' : entity.confidence.toFixed(2)}
+            </div>
+          </div>
+          <div className="readout">
+            <div className="readout-label">Bill assignment</div>
+            <div className="readout-value">{assignmentLabel(entity.boq_assignment)}</div>
+          </div>
+          <div className="readout">
+            <div className="readout-label">Detection key</div>
+            <div className="readout-value" title={entity.detection_key}>
+              {entity.detection_key ? entity.detection_key.slice(0, 12) : '—'}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div className="inspector-section" aria-label="Bill row evidence">
         <div className="field">
           <label className="field-label" htmlFor={`link-${entity.id}`}>
             Bill row evidence
@@ -265,7 +654,9 @@ function EntityFields({
             className="select"
             value={entity.boq_item_id ?? ''}
             onChange={(event) =>
-              selectChange(event, entity.boq_item_id ?? '', (value) => onUpdate(entity.id, { boq_item_id: value || null }))
+              selectChange(event, entity.boq_item_id ?? '', (value) =>
+                onUpdate(entity.id, { boq_item_id: value || null }),
+              )
             }
           >
             <option value="">Not linked</option>
@@ -273,7 +664,8 @@ function EntityFields({
               <optgroup key={section.id} label={section.title}>
                 {section.items.map((item) => (
                   <option key={item.id} value={item.id}>
-                    {item.code} · {item.description || 'Untitled row'} ({formatQuantity(item.effective_quantity)} {item.unit})
+                    {item.code} · {item.description || 'Untitled row'} ({formatQuantity(item.effective_quantity)}{' '}
+                    {item.unit})
                   </option>
                 ))}
               </optgroup>
@@ -295,25 +687,81 @@ function EntityFields({
               : 'This marker is not counted. Select a bill row, then link it here.'}
           </div>
         )}
-
-        <div className="field" style={{ marginTop: 8 }}>
-          <label className="field-label" htmlFor={`verify-${entity.id}`}>
-            Marker verification
-          </label>
-          <select
-            id={`verify-${entity.id}`}
-            className="select"
-            value={entity.verification}
-            onChange={(event) =>
-              selectChange(event, entity.verification, (value) => onUpdate(entity.id, { verification: value }))
-            }
-          >
-            <option value="unverified">Unverified</option>
-            <option value="verified">Verified on drawing</option>
-            <option value="rejected">Rejected</option>
-          </select>
-        </div>
       </div>
+
+      {isPoint && !rejected && (onBeginMerge || onSplit) ? (
+        <div className="inspector-section" aria-label="Merge and split">
+          <div className="inspector-title" style={{ marginBottom: 6 }}>
+            Duplicates and splits
+          </div>
+          {onBeginMerge ? (
+            <>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={busy || mergePickActive}
+                onClick={() => onBeginMerge(entity)}
+              >
+                <GitMerge size={11} /> Merge with another occurrence…
+              </button>
+              <div className="entity-sub" style={{ marginTop: 4, marginBottom: 8 }}>
+                {mergePickActive
+                  ? 'Pick a second occurrence on the drawing · Esc cancels'
+                  : 'Pick a second occurrence on the drawing. It becomes a rejected duplicate kept as evidence.'}
+              </div>
+            </>
+          ) : null}
+          {onSplit ? (
+            <>
+              <div className="split-row">
+                <label className="field-label" htmlFor={`split-parts-${entity.id}`}>
+                  Split into parts
+                </label>
+                <select
+                  id={`split-parts-${entity.id}`}
+                  className="select"
+                  value={splitParts}
+                  onChange={(event) => setSplitParts(Number(event.target.value))}
+                >
+                  {[2, 3, 4].map((parts) => (
+                    <option key={parts} value={parts}>
+                      {parts} parts
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={busy}
+                  onClick={() => onSplit(entity, { parts: splitParts })}
+                >
+                  <Scissors size={11} /> Split
+                </button>
+              </div>
+              <div className="split-row">
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={busy || !boxSplit}
+                  title="Split the symbol's bounding box into two along its longer side"
+                  onClick={() => boxSplit && onSplit(entity, { bboxes: boxSplit })}
+                >
+                  <Scissors size={11} /> Split bbox in 2
+                </button>
+                <span className="entity-sub">
+                  {entity.bbox && entity.bbox.length === 4
+                    ? `bbox [${entity.bbox.map((value) => value.toFixed(3)).join(', ')}]`
+                    : 'Uses the default box around the marker'}
+                </span>
+              </div>
+              <div className="entity-sub" style={{ marginTop: 5 }}>
+                Splitting adds {splitParts - 1} new occurrence{splitParts - 1 === 1 ? '' : 's'} copying class, tag
+                and assignment; the bill row quantity grows.
+              </div>
+            </>
+          ) : null}
+        </div>
+      ) : null}
 
       <div className="inspector-section">
         <button type="button" className="btn btn-danger" onClick={() => onRequestDelete(entity)}>
@@ -321,6 +769,100 @@ function EntityFields({
         </button>
       </div>
     </>
+  )
+}
+
+/**
+ * Text input that commits on blur / Enter and reverts on Escape. Used for
+ * tags, subtypes and attribute values that are not part of the bill grid.
+ */
+function CommitInput({
+  id,
+  value,
+  onCommit,
+  ariaLabel,
+  placeholder,
+  maxLength,
+  list,
+}: {
+  id?: string
+  value: string
+  onCommit: (value: string) => unknown
+  ariaLabel: string
+  placeholder?: string
+  maxLength?: number
+  list?: string
+}) {
+  const [draft, setDraft] = useState(value)
+  const latestValue = useRef(value)
+  const pending = useRef<string | null>(null)
+  const cancelling = useRef(false)
+
+  // A new server value replaces the draft. Adjusting state during render
+  // avoids a second paint with stale text; the refs sync in the effect below.
+  const [lastValue, setLastValue] = useState(value)
+  if (lastValue !== value) {
+    setLastValue(value)
+    setDraft(value)
+  }
+  useEffect(() => {
+    latestValue.current = value
+    pending.current = null
+  }, [value])
+
+  const commit = () => {
+    if (cancelling.current) {
+      cancelling.current = false
+      return
+    }
+    if (draft === value || draft === pending.current) return
+    pending.current = draft
+    const result = onCommit(draft)
+    if (result && typeof (result as Promise<unknown>).then === 'function') {
+      ;(result as Promise<unknown>).then(
+        () => {
+          window.setTimeout(() => {
+            if (pending.current === draft && latestValue.current !== draft) {
+              pending.current = null
+              setDraft(latestValue.current)
+            }
+          }, 1500)
+        },
+        () => {
+          pending.current = null
+          setDraft(latestValue.current)
+        },
+      )
+    }
+  }
+
+  return (
+    <input
+      id={id}
+      type="text"
+      className="input"
+      value={draft}
+      placeholder={placeholder}
+      maxLength={maxLength}
+      list={list}
+      aria-label={ariaLabel}
+      onChange={(event) => setDraft(event.target.value)}
+      onBlur={commit}
+      onKeyDown={(event) => {
+        if (event.key === 'Enter') {
+          event.preventDefault()
+          commit()
+          event.currentTarget.blur()
+        } else if (event.key === 'Escape') {
+          event.preventDefault()
+          event.stopPropagation()
+          cancelling.current = true
+          setDraft(value)
+          event.currentTarget.blur()
+          cancelling.current = false
+        }
+      }}
+    />
   )
 }
 
@@ -422,6 +964,13 @@ function ItemCard({
           <div className="readout-value">{item.amount ?? '—'}</div>
         </div>
       </div>
+
+      {item.confirmed_count > 0 || item.pending_count > 0 || item.rejected_count > 0 ? (
+        <div className="entity-sub" style={{ marginTop: 6 }}>
+          {item.confirmed_count} confirmed · {item.pending_count} pending
+          {item.rejected_count > 0 ? ` · ${item.rejected_count} rejected` : ''}
+        </div>
+      ) : null}
 
       {item.override_quantity !== null ? (
         <div className="badge badge-stale" style={{ marginTop: 7, height: 'auto', padding: '3px 6px' }}>

@@ -8,6 +8,7 @@ import type {
   EntityPatch,
   EntityType,
   FocusRequest,
+  ItemBreakdown,
   ItemSummary,
   NormPoint,
   Project,
@@ -16,14 +17,32 @@ import type {
 } from '../api/types'
 import { useEntityReferences, useItemReferences } from '../api/queries'
 import { useGridWorkspace } from '../hooks/useGridWorkspace'
+import { useBenchmarkWorkspace } from '../hooks/useBenchmarkWorkspace'
+import { useDetectorWorkspace } from '../hooks/useDetectorWorkspace'
+import { useSimilarityWorkspace } from '../hooks/useSimilarityWorkspace'
+import type { TakeoffWorkspace } from '../hooks/useTakeoffWorkspace'
+import { nudgeBox, visibleMatches } from '../lib/similarity'
 import { highlightAxes, type TraceKind } from '../lib/references'
+import { nudgePoint } from '../lib/takeoff'
+import type {
+  ReviewLocateTarget,
+  ReviewOverlayTarget,
+  SimilarityOpenRequest,
+} from '../lib/review'
 import type { Point } from '../lib/coordinates'
+import { BenchmarkPanel } from './BenchmarkPanel'
+import { DetectorPanel } from './DetectorPanel'
+import { ReviewPanel } from './ReviewPanel'
+import { SimilarityPanel } from './SimilarityPanel'
 import { CanvasStage, type StageHandle } from './CanvasStage'
+import { CorrectionBar } from './CorrectionBar'
 import { EntityInspector } from './EntityInspector'
 import { GridPanel } from './GridPanel'
 import { SheetRail } from './SheetRail'
-import { ErrorBanner, type ToastKind } from './ui'
+import { ConfirmDialog, ErrorBanner, type ToastKind } from './ui'
 import { ViewerToolbar } from './ViewerToolbar'
+
+const EMPTY_AXIS_IDS: string[] = []
 
 export function DrawingViewer({
   project,
@@ -52,6 +71,21 @@ export function DrawingViewer({
   notify,
   onCreateTraced,
   focus,
+  onFocusBox,
+  takeoff,
+  breakdown,
+  highlightedEntityIds,
+  extraHighlightAxisIds,
+  reviewOpen,
+  onCloseReview,
+  onReviewLocate,
+  onReviewFindSimilar,
+  onUndo,
+  onRedo,
+  undoAvailable,
+  redoAvailable,
+  findSimilarRequest,
+  modalOpen,
 }: {
   project: Project
   sheet: Sheet
@@ -79,9 +113,34 @@ export function DrawingViewer({
   notify: (message: string, kind?: ToastKind) => void
   onCreateTraced: (kind: TraceKind, points: NormPoint[]) => void
   focus: FocusRequest | null
+  /** Open a sheet (if needed) and zoom to a normalised box on it. */
+  onFocusBox: (sheetId: string, box: number[]) => void
+  /** Day 3 takeoff workspace: corrections, merge and split. */
+  takeoff: TakeoffWorkspace
+  /** Breakdown of the selected bill row (contributing sheets and navigation). */
+  breakdown: ItemBreakdown | undefined
+  /** Entities that contribute to the selected bill row (distinct highlight). */
+  highlightedEntityIds?: string[]
+  /** Extra grid axes to highlight from a breakdown grid-location click. */
+  extraHighlightAxisIds?: string[]
+  /** Day 3 Review workspace: shown in the side panel slot. */
+  reviewOpen: boolean
+  onCloseReview: () => void
+  onReviewLocate: (target: ReviewLocateTarget) => void
+  onReviewFindSimilar: (entityId: string, sheetId: string) => void
+  onUndo: () => void
+  onRedo: () => void
+  undoAvailable: boolean
+  redoAvailable: boolean
+  /** Review "Find similar" (F): open Find Similar on this occurrence once its sheet loads. */
+  findSimilarRequest: SimilarityOpenRequest | null
+  /** A modal dialog (Analyse Drawings) is open; close competing side panels. */
+  modalOpen?: boolean
 }) {
   const stageRef = useRef<StageHandle>(null)
   const [zoom, setZoom] = useState(1)
+  // Outline of the region / empty cell being reviewed (Review panel overlay).
+  const [reviewLayer, setReviewLayer] = useState<ReviewOverlayTarget | null>(null)
   const handleZoom = useCallback((value: number) => setZoom(value), [])
   const sheets = drawings.flatMap((drawing) => drawing.sheets)
   const drawing = drawings.find((row) => row.id === sheet.drawing_id) ?? null
@@ -89,44 +148,368 @@ export function DrawingViewer({
   const activeItemLabel = activeItem ? `${activeItem.code} ${activeItem.description || 'row'}`.trim() : null
   const grid = useGridWorkspace(sheet.id, notify)
   const { panelOpen, setPanelOpen, selectAxis } = grid
+  const benchmark = useBenchmarkWorkspace(sheet.drawing_id, sheet.id, notify)
+  const detector = useDetectorWorkspace(sheet.id, notify)
+  const similarity = useSimilarityWorkspace(project.id, sheet.id, notify)
+  const setGridVisible = grid.setVisible
+  // Merge pick mode: the kept occurrence waits for a second marker click.
+  const [mergePick, setMergePick] = useState<
+    { sheetId: string; keepId: string; absorbId: string | null } | null
+  >(null)
+  // A sheet change cancels merge pick (adjust state during render, no effect).
+  const [mergePickSheet, setMergePickSheet] = useState(sheet.id)
+  if (mergePickSheet !== sheet.id) {
+    setMergePickSheet(sheet.id)
+    if (mergePick) setMergePick(null)
+  }
+  // Review or a modal (Analyse Drawings) also cancels an unfinished merge pick.
+  const coveredByPanel = reviewOpen || Boolean(modalOpen)
+  const [wasCoveredByPanel, setWasCoveredByPanel] = useState(coveredByPanel)
+  if (wasCoveredByPanel !== coveredByPanel) {
+    setWasCoveredByPanel(coveredByPanel)
+    if (coveredByPanel && mergePick) setMergePick(null)
+  }
+  const sheetMergePick = mergePick && mergePick.sheetId === sheet.id ? mergePick : null
+  const mergeKeep = sheetMergePick
+    ? (entities.find((row) => row.id === sheetMergePick.keepId) ?? null)
+    : null
+  const mergeAbsorb =
+    sheetMergePick?.absorbId
+      ? (entities.find((row) => row.id === sheetMergePick.absorbId) ?? null)
+      : null
+  const activeMerge = mergeKeep ? { keep: mergeKeep, absorb: mergeAbsorb } : null
   // Axes behind the selected bill row's (or marker's) references on this sheet.
   const itemReferences = useItemReferences(selectedItemId)
   const entityReferences = useEntityReferences(selectedEntityId)
+  const extraAxisIds = extraHighlightAxisIds ?? EMPTY_AXIS_IDS
   const highlightAxisIds = useMemo(() => {
     const rows = [...(itemReferences.data?.entities ?? [])]
     if (entityReferences.data) rows.push(entityReferences.data)
-    return highlightAxes(rows, sheet.id)
-  }, [itemReferences.data, entityReferences.data, sheet.id])
+    const ids = highlightAxes(rows, sheet.id)
+    for (const id of extraAxisIds) if (!ids.includes(id)) ids.push(id)
+    return ids
+  }, [itemReferences.data, entityReferences.data, sheet.id, extraAxisIds])
   const snapAngles = useMemo(() => grid.systems.flatMap((system) => system.family_angles), [grid.systems])
 
-  // Marker tools and grid editing are separate modes.
+  // A grid-location click from the breakdown asks for specific axes; show the layer.
+  useEffect(() => {
+    if (extraAxisIds.length > 0) setGridVisible(true)
+  }, [extraAxisIds, setGridVisible])
+
+  // Escape cancels merge pick before the global Escape clears the selection.
+  useEffect(() => {
+    if (!mergePick) return
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        event.stopImmediatePropagation()
+        setMergePick(null)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown, true)
+    return () => window.removeEventListener('keydown', onKeyDown, true)
+  }, [mergePick])
+
+  // Marker tools, grid editing and benchmark annotation are separate modes.
   useEffect(() => {
     if (panelOpen && (tool === 'door' || tool === 'window' || tool === 'wall' || tool === 'area')) setPanelOpen(false)
   }, [panelOpen, setPanelOpen, tool])
   useEffect(() => {
     if (!panelOpen && tool === 'axis') onToolChange('select')
   }, [panelOpen, tool, onToolChange])
+  useEffect(() => {
+    if (benchmark.panelOpen && tool !== 'select') benchmark.setPanelOpen(false)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tool, benchmark.panelOpen])
+  useEffect(() => {
+    if (detector.panelOpen && tool !== 'select') detector.setPanelOpen(false)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tool, detector.panelOpen])
+  useEffect(() => {
+    if (similarity.panelOpen && tool !== 'select') similarity.setPanelOpen(false)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tool, similarity.panelOpen])
+
+  // Review and the drawing-side panels (Grid, Benchmark, Detector, Find
+  // Similar) share one side-panel slot: opening Review closes the others.
+  // (The merge pick is cancelled by the render-time reset above.)
+  useEffect(() => {
+    if (!reviewOpen) return
+    setPanelOpen(false)
+    benchmark.setPanelOpen(false)
+    detector.setPanelOpen(false)
+    similarity.setPanelOpen(false)
+    selectAxis(null)
+    if (tool !== 'select') onToolChange('select')
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [reviewOpen])
+
+  // Opening a modal (Analyse Drawings) also closes the drawing-side panels so
+  // nothing is left competing behind the dialog.
+  useEffect(() => {
+    if (!modalOpen) return
+    setPanelOpen(false)
+    benchmark.setPanelOpen(false)
+    detector.setPanelOpen(false)
+    similarity.setPanelOpen(false)
+    selectAxis(null)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [modalOpen])
+
+  // Find Similar keyboard: Esc cancels the drawing tool (then clears focus),
+  // B / P choose how to select the symbol, arrows nudge the boundary and
+  // Shift+arrows resize it. The review gallery handles its own keys.
+  useEffect(() => {
+    if (!similarity.panelOpen) return
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (document.querySelector('[role="dialog"]')) return
+      const target = event.target as HTMLElement | null
+      const typing =
+        Boolean(target) && (['INPUT', 'TEXTAREA', 'SELECT'].includes(target!.tagName) || target!.isContentEditable)
+      if (typing || event.ctrlKey || event.metaKey || event.altKey) return
+      if (target?.closest('.similarity-gallery')) return
+      const key = event.key
+      if (key === 'Escape') {
+        if (similarity.tool !== 'none') similarity.setTool('none')
+        else if (similarity.focusedId) similarity.setFocusedId(null)
+        else return
+        event.preventDefault()
+        event.stopImmediatePropagation()
+        return
+      }
+      if (key.toLowerCase() === 'b' || key.toLowerCase() === 'p') {
+        event.preventDefault()
+        event.stopImmediatePropagation()
+        const next = key.toLowerCase() === 'b' ? 'draw' : 'pick'
+        similarity.setTool(similarity.tool === next ? 'none' : next)
+        return
+      }
+      const arrows: Record<string, [number, number]> = {
+        ArrowLeft: [-1, 0],
+        ArrowRight: [1, 0],
+        ArrowUp: [0, -1],
+        ArrowDown: [0, 1],
+      }
+      const selection = similarity.selection
+      if (arrows[key] && selection && selection.sheet_id === sheet.id && !similarity.running) {
+        const vector = stageRef.current?.screenVectorToNormalised(arrows[key][0] * 2, arrows[key][1] * 2)
+        if (!vector) return
+        event.preventDefault()
+        event.stopImmediatePropagation()
+        similarity.adjustSelection(nudgeBox(selection.bbox, vector[0], vector[1], event.shiftKey))
+      }
+    }
+    window.addEventListener('keydown', onKeyDown, true)
+    return () => window.removeEventListener('keydown', onKeyDown, true)
+  }, [similarity, sheet.id])
+
+  const viewMatch = useCallback(
+    (match: { sheet_id: string; bbox: number[]; id: string }) => {
+      similarity.setFocusedId(match.id)
+      const [x0, y0, x1, y1] = match.bbox
+      const pad = Math.max(x1 - x0, y1 - y0) * 2.5
+      onFocusBox(match.sheet_id, [x0 - pad, y0 - pad, x1 + pad, y1 + pad])
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [onFocusBox, similarity.setFocusedId],
+  )
+  useEffect(() => {
+    if (!detector.panelOpen) return
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') detector.selectCandidate(null)
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [detector])
+
+  // Benchmark annotation keyboard shortcuts (only while the panel is open).
+  useEffect(() => {
+    if (!benchmark.panelOpen) return
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (document.querySelector('[role="dialog"]')) return
+      const target = event.target as HTMLElement | null
+      const typing =
+        Boolean(target) && (['INPUT', 'TEXTAREA', 'SELECT'].includes(target!.tagName) || target!.isContentEditable)
+      const mod = event.ctrlKey || event.metaKey
+      if (typing || mod || event.altKey) return
+      const key = event.key.toLowerCase()
+      if (event.key === 'Escape') {
+        if (benchmark.tool !== 'select') benchmark.setTool('select')
+        else benchmark.selectObject(null)
+        return
+      }
+      if ((event.key === 'Delete' || event.key === 'Backspace') && benchmark.selectedObjectId) {
+        if (benchmark.frozen) return
+        event.preventDefault()
+        event.stopImmediatePropagation()
+        void benchmark.deleteObject(benchmark.selectedObjectId).catch(() => undefined)
+        return
+      }
+      const shortcuts: Record<string, typeof benchmark.tool> = {
+        v: 'select',
+        b: 'door-bbox',
+        n: 'window-bbox',
+        s: 'door-segment',
+        m: 'window-segment',
+        e: 'exclude',
+      }
+      if (shortcuts[key]) {
+        event.preventDefault()
+        benchmark.setTool(shortcuts[key])
+      }
+    }
+    window.addEventListener('keydown', onKeyDown, true)
+    return () => window.removeEventListener('keydown', onKeyDown, true)
+  }, [benchmark])
 
   const handleSelectEntity = useCallback(
     (entityId: string | null) => {
+      if (entityId && sheetMergePick) {
+        if (entityId !== sheetMergePick.keepId) {
+          setMergePick({ sheetId: sheet.id, keepId: sheetMergePick.keepId, absorbId: entityId })
+        }
+        return
+      }
+      if (entityId && similarity.panelOpen && similarity.tool === 'pick') {
+        const entity = entities.find((row) => row.id === entityId)
+        if (entity) void similarity.selectEntity(entity)
+        return
+      }
       if (entityId) {
         setPanelOpen(false)
         selectAxis(null)
       }
       onSelectEntity(entityId)
     },
-    [onSelectEntity, selectAxis, setPanelOpen],
+    [entities, sheetMergePick, sheet.id, onSelectEntity, selectAxis, setPanelOpen, similarity],
+  )
+
+  const beginMerge = useCallback(
+    (entity: Entity) => {
+      setMergePick({ sheetId: sheet.id, keepId: entity.id, absorbId: null })
+      setPanelOpen(false)
+      grid.setPanelOpen(false)
+      benchmark.setPanelOpen(false)
+      detector.setPanelOpen(false)
+      similarity.setPanelOpen(false)
+      selectAxis(null)
+      if (tool !== 'select') onToolChange('select')
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [benchmark.setPanelOpen, detector.setPanelOpen, grid.setPanelOpen, onToolChange, selectAxis, setPanelOpen, sheet.id, similarity.setPanelOpen, tool],
+  )
+
+  // Arrow keys nudge the selected occurrence (Shift moves further). Ignored
+  // while typing, in a dialog, or while another panel owns the keyboard.
+  useEffect(() => {
+    if (
+      !selectedEntity ||
+      tool !== 'select' ||
+      sheetMergePick ||
+      similarity.panelOpen ||
+      benchmark.panelOpen ||
+      grid.panelOpen ||
+      detector.panelOpen ||
+      reviewOpen
+    ) {
+      return
+    }
+    const arrows: Record<string, [number, number]> = {
+      ArrowLeft: [-1, 0],
+      ArrowRight: [1, 0],
+      ArrowUp: [0, -1],
+      ArrowDown: [0, 1],
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (document.querySelector('[role="dialog"]')) return
+      const target = event.target as HTMLElement | null
+      if (
+        target &&
+        (['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName) || target.isContentEditable)
+      ) {
+        return
+      }
+      if (event.ctrlKey || event.metaKey || event.altKey) return
+      const delta = arrows[event.key]
+      if (!delta) return
+      if (selectedEntity.x === null || selectedEntity.y === null) return
+      event.preventDefault()
+      event.stopPropagation()
+      const step = event.shiftKey ? 0.01 : 0.002
+      const next = nudgePoint(selectedEntity.x, selectedEntity.y, delta[0] * step, delta[1] * step)
+      onMoveEntity(selectedEntity.id, { x: next.x, y: next.y })
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [
+    selectedEntity,
+    tool,
+    sheetMergePick,
+    similarity.panelOpen,
+    benchmark.panelOpen,
+    grid.panelOpen,
+    detector.panelOpen,
+    reviewOpen,
+    onMoveEntity,
+  ])
+
+  const openSimilarity = useCallback(
+    (open: boolean) => {
+      similarity.setPanelOpen(open)
+      if (open) {
+        onCloseReview()
+        setMergePick(null)
+        grid.setPanelOpen(false)
+        benchmark.setPanelOpen(false)
+        detector.setPanelOpen(false)
+        selectAxis(null)
+        if (tool !== 'select') onToolChange('select')
+      }
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [similarity.setPanelOpen, onCloseReview, tool, onToolChange, selectAxis],
+  )
+
+  // "Find similar" (F) from the Review panel: once the entity's sheet and
+  // markers are loaded, open Find Similar on that occurrence.
+  const appliedFindSimilar = useRef(0)
+  useEffect(() => {
+    const request = findSimilarRequest
+    if (!request || request.nonce === appliedFindSimilar.current) return
+    if (sheet.id !== request.sheetId) return
+    const entity = entities.find((row) => row.id === request.entityId)
+    if (!entity) return
+    appliedFindSimilar.current = request.nonce
+    // The request arrives before the target sheet's markers have loaded, so
+    // the search starts here once the entity is available.
+    // eslint-disable-next-line react/set-state-in-effect
+    openSimilarity(true)
+    void similarity.startFromEntity(entity, 'sheet')
+  }, [findSimilarRequest, sheet.id, entities, openSimilarity, similarity])
+
+  const similarityMatchesHere = useMemo(
+    () =>
+      similarity.panelOpen
+        ? visibleMatches(similarity.matches, {
+            threshold: similarity.threshold,
+            filter: 'all',
+            hideConfirmed: similarity.hideConfirmed,
+            sheetId: sheet.id,
+          })
+        : [],
+    [similarity.panelOpen, similarity.matches, similarity.threshold, similarity.hideConfirmed, sheet.id],
   )
 
   const handleSelectAxis = useCallback(
     (axisId: string | null) => {
       selectAxis(axisId)
       if (axisId) {
+        onCloseReview()
         setPanelOpen(true)
         onSelectEntity(null)
       }
     },
-    [onSelectEntity, selectAxis, setPanelOpen],
+    [onCloseReview, onSelectEntity, selectAxis, setPanelOpen],
   )
 
   // Grid keyboard shortcuts. Registered in the capture phase so that, while
@@ -240,6 +623,10 @@ export function DrawingViewer({
           const next = !grid.panelOpen
           grid.setPanelOpen(next)
           if (next) {
+            onCloseReview()
+            benchmark.setPanelOpen(false)
+            detector.setPanelOpen(false)
+            similarity.setPanelOpen(false)
             grid.setVisible(true)
             onSelectEntity(null)
             if (tool !== 'select' && tool !== 'axis') onToolChange('select')
@@ -248,9 +635,65 @@ export function DrawingViewer({
         gridsVisible={grid.visible}
         onToggleGridsVisible={() => grid.setVisible(!grid.visible)}
         gridAxisCount={grid.systems.reduce((total, system) => total + system.counts.axes, 0)}
+        benchmarkPanelOpen={benchmark.panelOpen}
+        onToggleBenchmarkPanel={() => {
+          const next = !benchmark.panelOpen
+          benchmark.setPanelOpen(next)
+          if (next) {
+            onCloseReview()
+            grid.setPanelOpen(false)
+            detector.setPanelOpen(false)
+            similarity.setPanelOpen(false)
+            selectAxis(null)
+            onSelectEntity(null)
+            onToolChange('select')
+          }
+        }}
+        benchmarkCount={benchmark.objects.length}
+        detectorPanelOpen={detector.panelOpen}
+        onToggleDetectorPanel={() => {
+          const next = !detector.panelOpen
+          detector.setPanelOpen(next)
+          if (next) {
+            onCloseReview()
+            grid.setPanelOpen(false)
+            benchmark.setPanelOpen(false)
+            similarity.setPanelOpen(false)
+            selectAxis(null)
+            onSelectEntity(null)
+            onToolChange('select')
+          }
+        }}
+        detectorCount={detector.allCandidates.length}
+        similarityPanelOpen={similarity.panelOpen}
+        onToggleSimilarityPanel={() => openSimilarity(!similarity.panelOpen)}
+        similarityCount={
+          similarity.matches.filter(
+            (row) => row.status === 'proposed' && row.score >= similarity.threshold && !(similarity.hideConfirmed && row.kind === 'confirmed'),
+          ).length
+        }
       />
       <div className="viewer-body">
         <SheetRail drawings={drawings} activeSheetId={sheet.id} onSelect={onOpenSheet} />
+        <div className="viewer-main">
+          <CorrectionBar
+            item={activeItem}
+            breakdown={breakdown}
+            sheetId={sheet.id}
+            selectedEntity={selectedEntity}
+            mergePick={activeMerge}
+            busy={takeoff.busy}
+            onOpenSheet={onOpenSheet}
+            onConfirm={(row) => void takeoff.confirmEntity(row.id).catch(() => undefined)}
+            onReject={(row, reason) => void takeoff.rejectEntity(row.id, reason).catch(() => undefined)}
+            onRestore={(row) => void takeoff.restoreEntity(row.id).catch(() => undefined)}
+            onCancelMerge={() => setMergePick(null)}
+            onClearSelection={() => {
+              onSelectEntity(null)
+              onSelectItem(null)
+            }}
+          />
+          <div className="viewer-row">
         <div style={{ position: 'relative', flex: 1, minWidth: 0, display: 'flex' }}>
           <CanvasStage
             ref={stageRef}
@@ -278,10 +721,76 @@ export function DrawingViewer({
             onCreateTraced={onCreateTraced}
             focus={focus}
             snapAngles={snapAngles}
+            benchmarkLayer={
+              benchmark.panelOpen
+                ? {
+                    objects: benchmark.objects,
+                    regions: benchmark.regions,
+                    selectedObjectId: benchmark.selectedObjectId,
+                    tool: benchmark.tool,
+                    excludeKind: benchmark.excludeKind,
+                    onSelectObject: benchmark.selectObject,
+                    onCreateBox: benchmark.createObjectFromBox,
+                    onCreateSegment: benchmark.createObjectFromSegment,
+                    onCreateRegion: benchmark.createRegionFromBox,
+                  }
+                : null
+            }
+            detectorLayer={
+              detector.panelOpen
+                ? {
+                    candidates: detector.candidates,
+                    selectedCandidateId: detector.selectedCandidateId,
+                    statusFor: detector.statusFor,
+                    missed: detector.missedReferences,
+                    showOverlay: detector.showOverlay,
+                    showMissed: detector.showMissed,
+                    onSelectCandidate: detector.selectCandidate,
+                  }
+                : null
+            }
+            similarityLayer={
+              similarity.panelOpen
+                ? {
+                    tool: similarity.tool,
+                    selectionBox: similarity.selection?.sheet_id === sheet.id ? similarity.selection.bbox : null,
+                    selectionEditable: !similarity.running && similarity.tool === 'none',
+                    regionBox: similarity.region?.sheet_id === sheet.id && similarity.scope === 'region' ? similarity.region.bbox : null,
+                    examples: (similarity.template?.examples ?? []).filter((row) => row.sheet_id === sheet.id),
+                    matches: similarityMatchesHere,
+                    focusedId: similarity.focusedId,
+                    selectedIds: similarity.selectedIds,
+                    candidates: detector.activeRunId ? detector.allCandidates : [],
+                    onDrawBox: (activeTool, bbox) => {
+                      if (activeTool === 'draw') similarity.selectBox(sheet.id, bbox)
+                      else if (activeTool === 'region') {
+                        similarity.setRegion({ sheet_id: sheet.id, bbox })
+                        similarity.setScope('region')
+                        similarity.setTool('none')
+                      } else if (activeTool === 'positive' || activeTool === 'negative') {
+                        void similarity.addExample(activeTool, { source_kind: 'rectangle', sheet_id: sheet.id, bbox })
+                      }
+                    },
+                    onAdjustSelection: similarity.adjustSelection,
+                    onFocusMatch: similarity.setFocusedId,
+                    onPickCandidate: (candidate) => {
+                      if (detector.activeRunId) similarity.selectCandidate(detector.activeRunId, sheet.id, candidate)
+                    },
+                  }
+                : null
+            }
             onCreateAxis={(start, end) => {
               grid.createAxis(start, end)
               onToolChange('select')
             }}
+            reviewLayer={reviewOpen ? reviewLayer : null}
+            highlightedEntityIds={highlightedEntityIds}
+            lockMarkers={Boolean(activeMerge)}
+            correctionHint={
+              activeMerge
+                ? `Click the occurrence to merge into ${activeMerge.keep.reference} · Esc cancels`
+                : null
+            }
           />
           {entitiesError ? (
             <div style={{ position: 'absolute', top: 8, left: 8, right: 8, zIndex: 6 }}>
@@ -309,6 +818,43 @@ export function DrawingViewer({
         </div>
         {grid.panelOpen ? (
           <GridPanel grid={grid} tool={tool} onToolChange={onToolChange} />
+        ) : benchmark.panelOpen ? (
+          <BenchmarkPanel workspace={benchmark} sheet={sheet} />
+        ) : detector.panelOpen ? (
+          <DetectorPanel
+            workspace={detector}
+            sheet={sheet}
+            onFindSimilar={(candidate) => {
+              if (!detector.activeRunId) return
+              openSimilarity(true)
+              similarity.startFromCandidate(detector.activeRunId, sheet.id, candidate)
+            }}
+          />
+        ) : similarity.panelOpen ? (
+          <SimilarityPanel
+            workspace={similarity}
+            sheet={sheet}
+            drawings={drawings}
+            entityTypes={entityTypes}
+            sections={sections}
+            currency={project.currency}
+            onView={viewMatch}
+          />
+        ) : reviewOpen ? (
+          <ReviewPanel
+            projectId={project.id}
+            sheets={sheets}
+            entityTypes={entityTypes}
+            notify={notify}
+            onClose={onCloseReview}
+            onLocate={onReviewLocate}
+            onFindSimilar={onReviewFindSimilar}
+            onUndo={onUndo}
+            onRedo={onRedo}
+            undoAvailable={undoAvailable}
+            redoAvailable={redoAvailable}
+            onRegionOverlayChange={setReviewLayer}
+          />
         ) : (
         <EntityInspector
           entity={selectedEntity}
@@ -323,9 +869,44 @@ export function DrawingViewer({
           onVerifyItem={onVerifyItem}
           onOpenSheet={onOpenSheet}
           onSelectItem={onSelectItem}
+          onFindSimilar={(entity, scope) => {
+            openSimilarity(true)
+            void similarity.startFromEntity(entity, scope)
+          }}
+          onConfirm={(row) => void takeoff.confirmEntity(row.id).catch(() => undefined)}
+          onReject={(row, reason) => void takeoff.rejectEntity(row.id, reason).catch(() => undefined)}
+          onRestore={(row) => void takeoff.restoreEntity(row.id).catch(() => undefined)}
+          onBeginMerge={beginMerge}
+          onSplit={(row, body) => void takeoff.splitEntity(row.id, body).catch(() => undefined)}
+          busy={takeoff.busy}
+          mergePickActive={Boolean(activeMerge)}
         />
         )}
+          </div>
+        </div>
       </div>
+
+      {activeMerge && activeMerge.absorb ? (
+        <ConfirmDialog
+          title="Merge these occurrences?"
+          description={`${activeMerge.absorb.reference} (${activeMerge.absorb.type_code}) will be marked as a rejected duplicate of ${activeMerge.keep.reference} and kept as evidence. The bill quantity drops by one. You can undo this.`}
+          confirmLabel="Merge occurrences"
+          busy={takeoff.busy}
+          onCancel={() =>
+            setMergePick({ sheetId: sheet.id, keepId: activeMerge.keep.id, absorbId: null })
+          }
+          onConfirm={() => {
+            const keepId = activeMerge.keep.id
+            const absorbId = activeMerge.absorb?.id
+            if (!absorbId) return
+            setMergePick(null)
+            void takeoff
+              .mergeEntities(keepId, [absorbId])
+              .then(() => onSelectEntity(keepId))
+              .catch(() => undefined)
+          }}
+        />
+      ) : null}
     </section>
   )
 }
