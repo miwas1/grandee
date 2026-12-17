@@ -11,11 +11,12 @@ from django.shortcuts import get_object_or_404
 from ninja import Router, Schema
 from ninja.errors import HttpError
 
-from core.models import BOQItem, Entity, HostSuggestionRun, Project, RoomPlanVersion, RoomTopologyRun, Sheet, WallRun, WallSuggestionRun
+from core.models import BOQItem, Entity, HostSuggestionRun, Project, RoomPlanVersion, RoomTopologyRun, ScheduleExtractionRun, ScheduleRecord, Sheet, WallRun, WallSuggestionRun
 from core.services import host_suggestions
 from core.services import measurements
 from core.services import room_proposals
 from core.services import room_topology
+from core.services import schedule_service
 from core.services import wall_geometry
 from core.services import wall_suggestions
 
@@ -140,6 +141,43 @@ class RoomApproveIn(Schema):
     note: str = ""
 
 
+class ScheduleExtractIn(Schema):
+    region: list[float] | None = None
+    settings: dict | None = None
+    strategy: str = "auto"
+    refresh: bool = False
+
+
+class ScheduleGuidesIn(Schema):
+    table_index: int = 0
+    row_guides: list[float] | None = None
+    column_guides: list[float] | None = None
+
+
+class ScheduleMappingIn(Schema):
+    column_mapping: dict = {}
+
+
+class ScheduleRecordIn(Schema):
+    original_mark: str | None = None
+    proposed_mark: str | None = None
+    mark: str | None = None
+    qty: Any = None
+    qty_raw: Any = None
+    width_raw: Any = None
+    width: Any = None
+    height_raw: Any = None
+    height: Any = None
+    units: str | None = None
+    material: str | None = None
+    floor_scope: str | None = None
+    schedule_type: str | None = None
+    region: list[float] | None = None
+    page_number: Any = None
+    sheet_revision: str | None = None
+    floor: str | None = None
+
+
 def _handle(fn):
     try:
         return fn()
@@ -150,6 +188,7 @@ def _handle(fn):
         host_suggestions.HostSuggestionError,
         room_proposals.RoomProposalError,
         room_topology.RoomTopologyError,
+        schedule_service.ScheduleError,
     ) as exc:
         raise HttpError(exc.status, str(exc))
 
@@ -161,6 +200,7 @@ def day4_status(request):
         "wall_suggestions_enabled": wall_suggestions.suggestions_enabled(),
         "host_suggestions_enabled": host_suggestions.suggestions_enabled(),
         "room_suggestions_enabled": room_proposals.rooms_enabled(),
+        "schedule_extraction_enabled": schedule_service.schedules_enabled(),
         "typed_boq_links_enabled": measurements.typed_links_enabled(),
         "pdfium_vector_extractor_enabled": bool(
             getattr(settings, "GRANDEE_PDFIUM_VECTOR_EXTRACTOR", False)
@@ -552,3 +592,78 @@ def approve_room_version(request, run_id: UUID, payload: RoomApproveIn | None = 
 def get_room_version(request, version_id: UUID):
     version = get_object_or_404(RoomPlanVersion.objects.select_related("sheet"), id=version_id)
     return _handle(lambda: room_proposals.version_payload_for(version))
+
+
+# ---------------------------------------------------------------------------
+# Stage 4D: schedule extraction, guides, corrections and manual records
+# ---------------------------------------------------------------------------
+@router.post("/sheets/{sheet_id}/schedule-extractions")
+def extract_schedule(request, sheet_id: UUID, payload: ScheduleExtractIn):
+    sheet = get_object_or_404(Sheet.objects.select_related("drawing__project"), id=sheet_id)
+    return _handle(
+        lambda: schedule_service.extract_schedule(
+            sheet,
+            region=payload.region,
+            settings=payload.settings,
+            strategy=payload.strategy,
+            refresh=payload.refresh,
+        )[1]
+    )
+
+
+@router.get("/schedule-extractions/{run_id}")
+def get_schedule_extraction(request, run_id: UUID):
+    run = get_object_or_404(
+        ScheduleExtractionRun.objects.select_related("sheet__drawing"), id=run_id
+    )
+    return _handle(lambda: schedule_service.run_payload(run))
+
+
+@router.patch("/schedule-extractions/{run_id}/guides")
+def update_schedule_guides(request, run_id: UUID, payload: ScheduleGuidesIn):
+    run = get_object_or_404(
+        ScheduleExtractionRun.objects.select_related("sheet__drawing"), id=run_id
+    )
+    return _handle(
+        lambda: schedule_service.update_guides(
+            run,
+            table_index=payload.table_index,
+            row_guides=payload.row_guides,
+            column_guides=payload.column_guides,
+        )
+    )
+
+
+@router.patch("/schedule-extractions/{run_id}/mapping")
+def update_schedule_mapping(request, run_id: UUID, payload: ScheduleMappingIn):
+    run = get_object_or_404(
+        ScheduleExtractionRun.objects.select_related("sheet__drawing"), id=run_id
+    )
+    return _handle(lambda: schedule_service.update_mapping(run, payload.column_mapping))
+
+
+@router.get("/sheets/{sheet_id}/schedule-records")
+def list_schedule_records(request, sheet_id: UUID, run_id: str | None = None):
+    sheet = get_object_or_404(Sheet.objects.select_related("drawing__project"), id=sheet_id)
+    return _handle(
+        lambda: {
+            "sheet_id": str(sheet.id),
+            "records": schedule_service.list_records(sheet, run_id=run_id or None),
+        }
+    )
+
+
+@router.patch("/schedule-records/{record_id}")
+def patch_schedule_record(request, record_id: UUID, payload: ScheduleRecordIn):
+    record = get_object_or_404(
+        ScheduleRecord.objects.select_related("sheet__drawing", "run"), id=record_id
+    )
+    data = payload.model_dump(exclude_unset=True)
+    return _handle(lambda: schedule_service.patch_record(record, data))
+
+
+@router.post("/sheets/{sheet_id}/schedule-records")
+def create_manual_schedule_record(request, sheet_id: UUID, payload: ScheduleRecordIn):
+    sheet = get_object_or_404(Sheet.objects.select_related("drawing__project"), id=sheet_id)
+    data = payload.model_dump(exclude_unset=True)
+    return _handle(lambda: schedule_service.create_manual_record(sheet, data))

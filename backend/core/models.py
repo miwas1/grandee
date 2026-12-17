@@ -857,3 +857,114 @@ class RoomPlanVersion(TimeStampedModel):
                 name="unique_room_plan_version_per_sheet",
             )
         ]
+
+
+class ScheduleExtractionRun(TimeStampedModel):
+    """Cached schedule-region extraction (ruled/text strategies, guides, diagnostics)."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    sheet = models.ForeignKey(Sheet, on_delete=models.CASCADE, related_name="schedule_extraction_runs")
+    drawing_sha256 = models.CharField(max_length=64, blank=True, default="")
+    page_number = models.PositiveIntegerField(default=1)
+    sheet_revision = models.CharField(max_length=50, blank=True, default="")
+    floor = models.CharField(max_length=100, blank=True, default="")
+    region = models.JSONField(default=list, blank=True)
+    region_key = models.CharField(max_length=80, blank=True, default="")
+    settings = models.JSONField(default=dict, blank=True)
+    settings_key = models.CharField(max_length=40, blank=True, default="")
+    detector_version = models.CharField(max_length=40, blank=True, default="")
+    strategy = models.CharField(max_length=30, blank=True, default="auto")
+    result = models.JSONField(default=dict, blank=True)
+
+    class Meta:
+        ordering = ["created_at", "id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=[
+                    "sheet",
+                    "drawing_sha256",
+                    "page_number",
+                    "sheet_revision",
+                    "floor",
+                    "region_key",
+                    "settings_key",
+                ],
+                name="unique_schedule_extraction_cache",
+            )
+        ]
+        indexes = [models.Index(fields=["sheet", "detector_version"])]
+
+
+class ScheduleRecord(TimeStampedModel):
+    """One extracted or manually entered door/window schedule row.
+
+    Stores source revision/page/region/table/row/cell boxes, original text,
+    proposed normalised mark, explicit quantity or null (blank preserved
+    separately from explicit zero), dimensions, units, material, floor scope
+    and review/correction state. Never infers a count from rows.
+    """
+
+    class ScheduleType(models.TextChoices):
+        COUNTED = "counted", "Counted schedule"
+        TYPE_ONLY = "type_only", "Type-only schedule"
+        UNSUPPORTED = "unsupported", "Unsupported layout"
+
+    class Status(models.TextChoices):
+        PROPOSED = "proposed", "Proposed"
+        CORRECTED = "corrected", "Corrected"
+        MANUAL = "manual", "Manual entry"
+        UNSUPPORTED = "unsupported", "Needs review"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    sheet = models.ForeignKey(Sheet, on_delete=models.CASCADE, related_name="schedule_records")
+    run = models.ForeignKey(
+        ScheduleExtractionRun,
+        null=True,
+        blank=True,
+        on_delete=models.CASCADE,
+        related_name="records",
+    )
+    source = models.CharField(max_length=20, blank=True, default="extracted")
+    drawing_sha256 = models.CharField(max_length=64, blank=True, default="")
+    page_number = models.PositiveIntegerField(default=1)
+    sheet_revision = models.CharField(max_length=50, blank=True, default="")
+    floor = models.CharField(max_length=100, blank=True, default="")
+    region = models.JSONField(default=list, blank=True)
+    region_key = models.CharField(max_length=80, blank=True, default="")
+    table_index = models.PositiveIntegerField(default=0)
+    row_index = models.PositiveIntegerField(default=0)
+    table_box = models.JSONField(default=list, blank=True)
+    row_box = models.JSONField(default=list, blank=True)
+    cell_boxes = models.JSONField(default=dict, blank=True)
+    source_text = models.JSONField(default=dict, blank=True)
+    original_text = models.CharField(max_length=500, blank=True, default="")
+    original_mark = models.CharField(max_length=120, blank=True, default="")
+    proposed_mark = models.CharField(max_length=120, blank=True, default="")
+    normalised_mark = models.CharField(max_length=120, blank=True, default="")
+    mark_key = models.CharField(max_length=120, blank=True, default="")
+    mark_collision = models.BooleanField(default=False)
+    collision_with = models.JSONField(default=list, blank=True)
+    qty = models.IntegerField(null=True, blank=True)
+    qty_raw = models.CharField(max_length=60, blank=True, default="")
+    qty_explicit = models.BooleanField(default=False)
+    width_raw = models.CharField(max_length=60, blank=True, default="")
+    height_raw = models.CharField(max_length=60, blank=True, default="")
+    width_value = models.CharField(max_length=60, blank=True, default="")
+    height_value = models.CharField(max_length=60, blank=True, default="")
+    units = models.CharField(max_length=40, blank=True, default="")
+    material = models.CharField(max_length=200, blank=True, default="")
+    floor_scope = models.CharField(max_length=120, blank=True, default="")
+    schedule_type = models.CharField(
+        max_length=20, choices=ScheduleType.choices, default=ScheduleType.TYPE_ONLY
+    )
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.PROPOSED)
+    issues = models.JSONField(default=list, blank=True)
+    manual_corrections = models.JSONField(default=list, blank=True)
+    column_mapping = models.JSONField(default=dict, blank=True)
+
+    class Meta:
+        ordering = ["table_index", "row_index", "created_at", "id"]
+        indexes = [
+            models.Index(fields=["sheet", "run"]),
+            models.Index(fields=["sheet", "mark_key"]),
+        ]

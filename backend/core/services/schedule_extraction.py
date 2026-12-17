@@ -1,0 +1,1362 @@
+"""Stage 4D: door/window schedule extraction from a selected PDF region.
+
+Pure extraction helpers reuse the cached pdfminer vector page (embedded
+characters, words and ruled lines) and never send sheets externally. Two
+strategies are compared on the same cached primitives: ruled-line grids and
+text-alignment rows/columns. PDFplumber is used only if it is importable; the
+installed environment lacks it, so the compatibility result is recorded and the
+internal strategies are used. Local OCR is attempted only for empty/unreadable
+cells when a local Tesseract binary is available.
+"""
+from __future__ import annotations
+
+import io
+import math
+import re
+import time
+from collections import defaultdict
+
+from core.services import opening_geometry
+
+DETECTOR_VERSION = "schedule-extract-1"
+
+DEFAULT_SETTINGS: dict = {
+    "version": DETECTOR_VERSION,
+    "rule_axis_tolerance_deg": 2.0,
+    "rule_cluster_tolerance_pt": 2.0,
+    "min_rule_length_pt": 8.0,
+    "row_tolerance_pt": 4.0,
+    "column_gap_pt": 5.0,
+    "header_scan_rows": 8,
+    "min_cell_area_pt2": 4.0,
+    "ocr_min_cell_pt2": 24.0,
+}
+
+HEADER_ALIASES = {
+    "mark": (
+        "mark",
+        "type",
+        "code",
+        "ref",
+        "reference",
+        "symbol",
+        "tag",
+        "doortype",
+        "windowtype",
+        "typemark",
+        "scheduremark",
+        "doorno",
+        "windowno",
+        "dcode",
+        "wcode",
+        "d mark",
+        "w mark",
+        "door",
+        "window",
+    ),
+    "qty": (
+        "qty",
+        "quantity",
+        "count",
+        "total",
+        "totalqty",
+        "totalquantity",
+        "nos",
+        "numberrequired",
+        "norequired",
+        "no required",
+        "number",
+        "nooff",
+        "no of",
+    ),
+    "width": ("width", "wide", "w", "widthmm", "wmm", "openingwidth", "width mm", "width (mm)", "width (m)"),
+    "height": ("height", "high", "h", "heightmm", "hmm", "openingheight", "height mm", "height (mm)", "height (m)"),
+    "units": ("units", "unit", "uom", "unitofmeasure", "unit of measure", "units of measure", "measurementunits", "dimensionunits"),
+    "material": (
+        "material",
+        "materials",
+        "finish",
+        "finishes",
+        "frame",
+        "doorframe",
+        "windowframe",
+        "doormaterial",
+        "windowmaterial",
+        "construction",
+        "type of material",
+    ),
+    "floor_scope": (
+        "floor",
+        "floors",
+        "level",
+        "storey",
+        "story",
+        "building",
+        "location",
+        "scope",
+        "area",
+        "floorlevel",
+        "floor level",
+    ),
+}
+
+MARK_VALUE = re.compile(r"^[A-Za-z]{0,4}[\s._/-]?\d{1,4}[A-Za-z]?$")
+NUMBER_VALUE = re.compile(r"^[+-]?\d+(?:[.,]\d+)?$")
+CONTINUATION_TEXT = re.compile(r"(continued|cont\.?d|cont'd|continuation|sheet\s+\d+\s+of\s+\d+)", re.IGNORECASE)
+
+
+def resolve_settings(overrides: dict | None) -> dict:
+    merged = dict(DEFAULT_SETTINGS)
+    if overrides:
+        for key, value in overrides.items():
+            if key == "version" or key not in merged:
+                continue
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                continue
+            if not math.isfinite(float(value)) or float(value) <= 0:
+                continue
+            merged[key] = float(value)
+    return merged
+
+
+def _round(value: float, places: int = 6) -> float:
+    return round(float(value), places)
+
+
+def _norm_box(box_pt, width, height) -> list[float]:
+    x0, y0, x1, y1 = box_pt
+    return [
+        _round(min(x0, x1) / width),
+        _round(min(y0, y1) / height),
+        _round(max(x0, x1) / width),
+        _round(max(y0, y1) / height),
+    ]
+
+
+def _norm_point(point, width, height) -> list[float]:
+    return [_round(point[0] / width), _round(point[1] / height)]
+
+
+def _page_box(region, width, height):
+    return (
+        float(region[0]) * width,
+        float(region[1]) * height,
+        float(region[2]) * width,
+        float(region[3]) * height,
+    )
+
+
+def normalize_header(text: str) -> str:
+    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9]+", " ", (text or "").lower())).strip()
+
+
+def _compact(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", (text or "").lower())
+
+
+def map_header_phrase(text: str) -> str | None:
+    normalized = normalize_header(text)
+    compact = _compact(text)
+    if not compact:
+        return None
+    for field, aliases in HEADER_ALIASES.items():
+        for alias in aliases:
+            alias_norm = normalize_header(alias)
+            alias_compact = _compact(alias)
+            if compact == alias_compact or normalized == alias_norm:
+                return field
+            if alias_compact and len(alias_compact) >= 3 and alias_compact in compact:
+                return field
+    return None
+
+
+def normalize_mark(raw: str) -> tuple[str, str]:
+    """Return (display proposed mark, canonical key) from raw mark text."""
+    cleaned = re.sub(r"\s+", " ", (raw or "").strip()).upper()
+    canonical = re.sub(r"[^A-Z0-9]+", "", cleaned)
+    return cleaned, canonical
+
+
+def _chars_in_region(vector_data, region_box_pt, width, height) -> list[dict]:
+    x0, y0, x1, y1 = region_box_pt
+    rows = []
+    for char in getattr(vector_data, "chars", []) or []:
+        if not char.text or not char.text.strip():
+            continue
+        if not (x0 - 2 <= char.cx <= x1 + 2 and y0 - 2 <= char.cy <= y1 + 2):
+            continue
+        rows.append(
+            {
+                "text": char.text,
+                "cx": float(char.cx),
+                "cy": float(char.cy),
+                "width": float(char.width or 0),
+                "height": float(char.height or 0),
+                "x0": float(char.cx - (char.width or 0) / 2),
+                "x1": float(char.cx + (char.width or 0) / 2),
+                "y0": float(char.cy - (char.height or 0) / 2),
+                "y1": float(char.cy + (char.height or 0) / 2),
+            }
+        )
+    return rows
+
+
+def _words_in_region(vector_data, region_box_pt, chars) -> list[dict]:
+    x0, y0, x1, y1 = region_box_pt
+    words = []
+    for item in getattr(vector_data, "texts", []) or []:
+        text = (item.text or "").strip()
+        if not text:
+            continue
+        if not (x0 - 2 <= item.cx <= x1 + 2 and y0 - 2 <= item.cy <= y1 + 2):
+            continue
+        words.append(
+            {
+                "text": text,
+                "cx": float(item.cx),
+                "cy": float(item.cy),
+                "width": float(item.width or 0),
+                "height": float(item.height or 0),
+                "x0": float(item.cx - (item.width or 0) / 2),
+                "x1": float(item.cx + (item.width or 0) / 2),
+                "y0": float(item.cy - (item.height or 0) / 2),
+                "y1": float(item.cy + (item.height or 0) / 2),
+                "source": item.source,
+            }
+        )
+    if len(words) >= 2:
+        return words
+    # Fallback: build words from embedded characters when word grouping is poor.
+    if not chars:
+        return words
+    ordered = sorted(chars, key=lambda c: (-c["cy"], c["cx"]))
+    groups: list[list[dict]] = []
+    for char in ordered:
+        placed = False
+        for group in groups:
+            ref = group[-1]
+            tolerance = max(3.0, 0.5 * max(ref["height"], char["height"], 1.0))
+            if abs(char["cy"] - ref["cy"]) <= tolerance:
+                gap = char["x0"] - ref["x1"]
+                if -1.0 <= gap <= max(4.0, 0.9 * max(ref["height"], char["height"], 1.0)):
+                    group.append(char)
+                    placed = True
+                    break
+        if not placed:
+            groups.append([char])
+    built = []
+    for group in groups:
+        group.sort(key=lambda c: c["x0"])
+        text = "".join(c["text"] for c in group)
+        if not text.strip():
+            continue
+        bx0 = min(c["x0"] for c in group)
+        bx1 = max(c["x1"] for c in group)
+        by0 = min(c["y0"] for c in group)
+        by1 = max(c["y1"] for c in group)
+        built.append(
+            {
+                "text": text.strip(),
+                "cx": (bx0 + bx1) / 2,
+                "cy": (by0 + by1) / 2,
+                "width": bx1 - bx0,
+                "height": by1 - by0,
+                "x0": bx0,
+                "x1": bx1,
+                "y0": by0,
+                "y1": by1,
+                "source": "embedded_chars",
+            }
+        )
+    return built
+
+
+def _chars_to_text(chars: list[dict]) -> str:
+    if not chars:
+        return ""
+    ordered = sorted(chars, key=lambda c: (-c["cy"], c["cx"]))
+    lines: list[list[dict]] = []
+    for char in ordered:
+        if not lines:
+            lines.append([char])
+            continue
+        ref = lines[-1][-1]
+        tolerance = max(2.5, 0.45 * max(ref["height"], char["height"], 1.0))
+        if abs(char["cy"] - ref["cy"]) <= tolerance:
+            lines[-1].append(char)
+        else:
+            lines.append([char])
+    parts = []
+    for line in lines:
+        line.sort(key=lambda c: c["cx"])
+        text = ""
+        prev = None
+        for char in line:
+            if prev is not None:
+                gap = char["x0"] - prev["x1"]
+                if gap > max(1.0, 0.35 * max(char["height"], prev["height"], 1.0)):
+                    text += " "
+            text += char["text"]
+            prev = char
+        if text.strip():
+            parts.append(text.strip())
+    return " ".join(parts).strip()
+
+
+def _text_in_box(box_pt, chars, words) -> tuple[str, str]:
+    x0, y0, x1, y1 = box_pt
+    inside_chars = [
+        c
+        for c in chars
+        if x0 - 0.5 <= c["cx"] <= x1 + 0.5 and y0 - 0.5 <= c["cy"] <= y1 + 0.5
+    ]
+    if inside_chars:
+        return _chars_to_text(inside_chars), "embedded_chars"
+    inside_words = [
+        w
+        for w in words
+        if x0 - 0.5 <= w["cx"] <= x1 + 0.5 and y0 - 0.5 <= w["cy"] <= y1 + 0.5
+    ]
+    if inside_words:
+        inside_words.sort(key=lambda w: (-w["cy"], w["cx"]))
+        return " ".join(w["text"] for w in inside_words).strip(), "embedded_words"
+    return "", "empty"
+
+
+def _rules_in_region(vector_data, region_box_pt, settings: dict) -> tuple[list[dict], list[dict]]:
+    x0, y0, x1, y1 = region_box_pt
+    axis_tol = math.radians(settings["rule_axis_tolerance_deg"])
+    min_len = settings["min_rule_length_pt"]
+    horizontals = []
+    verticals = []
+    for line in getattr(vector_data, "lines", []) or []:
+        lx0, lx1 = sorted((float(line.x0), float(line.x1)))
+        ly0, ly1 = sorted((float(line.y0), float(line.y1)))
+        if lx1 < x0 - 2 or lx0 > x1 + 2 or ly1 < y0 - 2 or ly0 > y1 + 2:
+            continue
+        dx, dy = float(line.x1 - line.x0), float(line.y1 - line.y0)
+        length = math.hypot(dx, dy)
+        if length < min_len:
+            continue
+        if abs(dy) <= abs(dx) * math.tan(axis_tol):
+            cy = (float(line.y0) + float(line.y1)) / 2
+            if not (y0 - 2 <= cy <= y1 + 2):
+                continue
+            horizontals.append({"y": cy, "x0": max(x0, lx0), "x1": min(x1, lx1), "length": length})
+        elif abs(dx) <= abs(dy) * math.tan(axis_tol):
+            cx = (float(line.x0) + float(line.x1)) / 2
+            if not (x0 - 2 <= cx <= x1 + 2):
+                continue
+            verticals.append({"x": cx, "y0": max(y0, ly0), "y1": min(y1, ly1), "length": length})
+    cluster_tol = settings["rule_cluster_tolerance_pt"]
+    return _cluster_rules(horizontals, "y", cluster_tol), _cluster_rules(verticals, "x", cluster_tol)
+
+
+def _cluster_rules(rules: list[dict], axis: str, tolerance: float) -> list[dict]:
+    if not rules:
+        return []
+    rules = sorted(rules, key=lambda row: row[axis])
+    clusters = []
+    for rule in rules:
+        if clusters and abs(rule[axis] - clusters[-1]["pos"]) <= tolerance:
+            cluster = clusters[-1]
+            weight = cluster["weight"] + rule["length"]
+            cluster["pos"] = (cluster["pos"] * cluster["weight"] + rule[axis] * rule["length"]) / max(weight, 1e-9)
+            cluster["weight"] = weight
+            if axis == "y":
+                cluster["lo"] = min(cluster["lo"], rule["x0"])
+                cluster["hi"] = max(cluster["hi"], rule["x1"])
+            else:
+                cluster["lo"] = min(cluster["lo"], rule["y0"])
+                cluster["hi"] = max(cluster["hi"], rule["y1"])
+            cluster["count"] += 1
+        else:
+            clusters.append(
+                {
+                    "pos": rule[axis],
+                    "weight": rule["length"],
+                    "lo": rule["x0"] if axis == "y" else rule["y0"],
+                    "hi": rule["x1"] if axis == "y" else rule["y1"],
+                    "count": 1,
+                }
+            )
+    return clusters
+
+
+def _make_cell_text(box_pt, chars, words, ocr_fn=None, image_coverage=0.0, settings=None):
+    text, source = _text_in_box(box_pt, chars, words)
+    if text:
+        return text, source, None
+    width = max(box_pt[2] - box_pt[0], 0.0)
+    height = max(box_pt[3] - box_pt[1], 0.0)
+    area = width * height
+    if ocr_fn is not None and area >= (settings or DEFAULT_SETTINGS)["ocr_min_cell_pt2"] and image_coverage >= 0.35:
+        result = ocr_fn(box_pt)
+        if result and (result.get("text") or "").strip():
+            return result["text"].strip(), "ocr", None
+        return "", "ocr_unreadable", "ocr_unreadable_cell"
+    if image_coverage >= 0.35 and area >= DEFAULT_SETTINGS["ocr_min_cell_pt2"]:
+        return "", "empty_image_cell", "image_only_cell_ocr_unavailable"
+    return "", "empty", None
+
+
+def _grid_table(
+    strategy: str,
+    row_guides_pt: list[float],
+    col_guides_pt: list[float],
+    chars,
+    words,
+    sheet,
+    region_box_pt,
+    image_coverage,
+    ocr_fn,
+    settings,
+):
+    width = max(float(sheet.width_pt), 1.0)
+    height = max(float(sheet.height_pt), 1.0)
+    rows_sorted = sorted(set(round(v, 3) for v in row_guides_pt))
+    cols_sorted = sorted(set(round(v, 3) for v in col_guides_pt))
+    if len(rows_sorted) < 2 or len(cols_sorted) < 2:
+        return None
+    # Rows run top to bottom (descending y in PDF user space).
+    row_bands = [(rows_sorted[index], rows_sorted[index + 1]) for index in range(len(rows_sorted) - 1)][::-1]
+    col_bands = [(cols_sorted[index], cols_sorted[index + 1]) for index in range(len(cols_sorted) - 1)]
+    grid = []
+    cell_issues = []
+    for row_index, (y_bottom, y_top) in enumerate(row_bands):
+        cells = []
+        for col_index, (x_left, x_right) in enumerate(col_bands):
+            box_pt = (x_left, y_bottom, x_right, y_top)
+            text, source, issue = _make_cell_text(
+                box_pt, chars, words, ocr_fn=ocr_fn, image_coverage=image_coverage, settings=settings
+            )
+            cell = {
+                "row_index": row_index,
+                "column_index": col_index,
+                "box": _norm_box(box_pt, width, height),
+                "box_pt": [_round(v, 3) for v in box_pt],
+                "text": text,
+                "source": source,
+            }
+            cells.append(cell)
+            if issue:
+                cell_issues.append(
+                    {
+                        "kind": issue,
+                        "row_index": row_index,
+                        "column_index": col_index,
+                        "box": cell["box"],
+                        "message": "Cell has no readable embedded text; OCR is unavailable or failed.",
+                    }
+                )
+        grid.append({"row_index": row_index, "box": _norm_box((col_bands[0][0], y_bottom, col_bands[-1][1], y_top), width, height), "cells": cells})
+    table_box = _norm_box((cols_sorted[0], rows_sorted[0], cols_sorted[-1], rows_sorted[-1]), width, height)
+    return {
+        "strategy": strategy,
+        "box": table_box,
+        "row_guides": [_round(v / height) for v in rows_sorted],
+        "column_guides": [_round(v / width) for v in cols_sorted],
+        "row_guides_pt": [_round(v, 3) for v in rows_sorted],
+        "column_guides_pt": [_round(v, 3) for v in cols_sorted],
+        "grid": grid,
+        "cell_issues": cell_issues,
+    }
+
+
+def _detect_header(grid: list[dict], settings: dict) -> tuple[list[int], dict[int, str]]:
+    scan_limit = min(len(grid), int(settings["header_scan_rows"]))
+    best_index = None
+    best_score = 0
+    for index in range(scan_limit):
+        cells = [cell["text"].strip() for cell in grid[index]["cells"] if cell["text"].strip()]
+        mapped = [map_header_phrase(text) for text in cells]
+        score = sum(1 for field in mapped if field)
+        if score > best_score:
+            best_score = score
+            best_index = index
+    if best_index is None or best_score < 2:
+        # Fallback: first non-empty row with at least two cells.
+        for index in range(scan_limit):
+            non_empty = [cell for cell in grid[index]["cells"] if cell["text"].strip()]
+            if len(non_empty) >= 2:
+                best_index = index
+                break
+    if best_index is None:
+        return [], {}
+    header_rows = [best_index]
+    for index in range(best_index + 1, min(len(grid), best_index + 4)):
+        cells = [cell["text"].strip() for cell in grid[index]["cells"] if cell["text"].strip()]
+        if not cells:
+            continue
+        mapped = [map_header_phrase(text) for text in cells]
+        keyword_count = sum(1 for field in mapped if field)
+        looks_like_mark = any(MARK_VALUE.match(text) for text in cells)
+        if keyword_count >= 1 and not looks_like_mark:
+            header_rows.append(index)
+        else:
+            break
+    return header_rows, {"best_index": best_index, "score": best_score}
+
+
+def _map_columns(grid: list[dict], header_rows: list[int]) -> tuple[dict[int, str], dict[int, str]]:
+    column_count = len(grid[0]["cells"]) if grid else 0
+    column_labels = {}
+    for col_index in range(column_count):
+        labels = []
+        for row_index in header_rows:
+            if row_index < len(grid):
+                text = grid[row_index]["cells"][col_index]["text"].strip()
+                if text and text not in labels:
+                    labels.append(text)
+        column_labels[col_index] = " ".join(labels).strip()
+    mapping: dict[int, str] = {}
+    for col_index, label in column_labels.items():
+        field = map_header_phrase(label)
+        if field and field not in mapping.values():
+            mapping[col_index] = field
+    # Fallback mark column: first column whose data values look like marks.
+    if "mark" not in mapping.values():
+        for col_index in range(column_count):
+            if col_index in mapping:
+                continue
+            values = []
+            for row_index in range((max(header_rows) + 1) if header_rows else 0, len(grid)):
+                text = grid[row_index]["cells"][col_index]["text"].strip()
+                if text:
+                    values.append(text)
+            if values and sum(1 for value in values if MARK_VALUE.match(value)) >= max(1, len(values) // 2):
+                mapping[col_index] = "mark"
+                break
+    return mapping, column_labels
+
+
+def _parse_qty(raw: str) -> tuple[int | None, bool, str | None]:
+    text = (raw or "").strip()
+    if not text:
+        return None, False, None
+    compact = text.replace(",", "")
+    if re.fullmatch(r"\d+", compact):
+        return int(compact), True, None
+    if re.fullmatch(r"\d+\.0+", compact):
+        return int(float(compact)), True, None
+    return None, False, "qty_not_numeric"
+
+
+def _numeric_value(raw: str) -> str:
+    match = re.search(r"[+-]?\d+(?:[.,]\d+)?", (raw or "").strip())
+    if not match:
+        return ""
+    value = match.group(0).replace(",", ".")
+    try:
+        number = float(value)
+    except ValueError:
+        return ""
+    if number == int(number):
+        return str(int(number))
+    return f"{number:.3f}".rstrip("0").rstrip(".")
+
+
+def _infer_units(column_labels: dict[int, str], mapping: dict[int, str], rows_raw: list[dict]) -> str:
+    for col_index, field in mapping.items():
+        if field == "units":
+            values = [row["cells"][col_index]["text"].strip() for row in rows_raw]
+            values = [value for value in values if value]
+            if values:
+                return values[0]
+    for col_index, label in column_labels.items():
+        lower = label.lower()
+        if mapping.get(col_index) in ("width", "height"):
+            if "mm" in lower:
+                return "mm"
+            if "(m)" in lower or lower.endswith(" m") or " m " in lower:
+                return "m"
+    return ""
+
+
+def _merged_cell_candidates(grid: list[dict], words, sheet) -> list[dict]:
+    width = max(float(sheet.width_pt), 1.0)
+    height = max(float(sheet.height_pt), 1.0)
+    if not grid:
+        return []
+    col_guides = []
+    for cell in grid[0]["cells"]:
+        col_guides.append(cell["box"][0] * width)
+    if grid[0]["cells"]:
+        col_guides.append(grid[0]["cells"][-1]["box"][2] * width)
+    candidates = []
+    for word in words:
+        spanned = []
+        for col_index in range(len(col_guides) - 1):
+            left, right = col_guides[col_index], col_guides[col_index + 1]
+            overlap = max(0.0, min(word["x1"], right) - max(word["x0"], left))
+            if overlap > 0.25 * max(word["width"], 1e-6):
+                spanned.append(col_index)
+        if len(spanned) > 1:
+            candidates.append(
+                {
+                    "text": word["text"],
+                    "columns": spanned,
+                    "box": _norm_box((word["x0"], word["y0"], word["x1"], word["y1"]), width, height),
+                    "reason": "text crosses column guides",
+                }
+            )
+    return candidates
+
+
+def _table_from_grid(
+    strategy: str,
+    grid_table: dict,
+    sheet,
+    words,
+    settings: dict,
+    source_revision: str,
+    floor: str,
+) -> dict:
+    width = max(float(sheet.width_pt), 1.0)
+    height = max(float(sheet.height_pt), 1.0)
+    grid = grid_table["grid"]
+    header_rows, header_diag = _detect_header(grid, settings)
+    mapping, column_labels = _map_columns(grid, header_rows)
+    field_to_col = {field: col for col, field in mapping.items()}
+    header_texts = {normalize_header(text) for text in column_labels.values() if text.strip()}
+    repeated_headings = []
+    diagrams_ignored = []
+    data_rows = []
+    for row_index, row in enumerate(grid):
+        if row_index in header_rows:
+            continue
+        cells = row["cells"]
+        texts = [cell["text"].strip() for cell in cells]
+        non_empty = [(index, text) for index, text in enumerate(texts) if text]
+        if not non_empty:
+            continue
+        if row_index < (min(header_rows) if header_rows else 0):
+            diagrams_ignored.append({"row_index": row_index, "texts": [text for _, text in non_empty]})
+            continue
+        keyword_hits = sum(1 for _, text in non_empty if map_header_phrase(text))
+        normalized_texts = {normalize_header(text) for _, text in non_empty}
+        if keyword_hits >= 2 or (header_texts and len(normalized_texts & header_texts) >= 2):
+            repeated_headings.append({"row_index": row_index, "texts": [text for _, text in non_empty]})
+            continue
+        data_rows.append((row_index, row))
+    merged_cells = _merged_cell_candidates(grid, words, sheet)
+    # Continuation marker detection in all region text.
+    continuation = any(
+        CONTINUATION_TEXT.search(word["text"]) for word in words
+    ) or any(
+        CONTINUATION_TEXT.search(cell["text"])
+        for row in grid
+        for cell in row["cells"]
+    )
+    units_inferred = _infer_units(column_labels, mapping, [row for _, row in data_rows])
+    records = []
+    for data_index, (row_index, row) in enumerate(data_rows):
+        cells = row["cells"]
+
+        def cell_text(field: str) -> str:
+            col = field_to_col.get(field)
+            if col is None or col >= len(cells):
+                return ""
+            return cells[col]["text"].strip()
+
+        mark_raw = cell_text("mark")
+        proposed_mark, mark_key = normalize_mark(mark_raw)
+        qty_raw = cell_text("qty")
+        qty, qty_explicit, qty_issue = _parse_qty(qty_raw)
+        width_raw = cell_text("width")
+        height_raw = cell_text("height")
+        units = cell_text("units") or units_inferred
+        material = cell_text("material")
+        # Never inherit the schedule sheet's own floor: blank means the row is
+        # unscoped and applies to the explicit pairing scope.
+        floor_scope = cell_text("floor_scope")
+        issues = []
+        if not mark_raw:
+            issues.append({"kind": "missing_mark", "message": "Row has no mark/type value."})
+        if qty_issue:
+            issues.append({"kind": qty_issue, "message": f"Quantity cell {qty_raw!r} is not an explicit integer."})
+        source_text = {
+            "mark": mark_raw,
+            "qty": qty_raw,
+            "width": width_raw,
+            "height": height_raw,
+            "units": cell_text("units"),
+            "material": material,
+            "floor_scope": cell_text("floor_scope"),
+            "all": [cell["text"] for cell in cells],
+        }
+        cell_boxes = {
+            "mark": cells[field_to_col["mark"]]["box"] if "mark" in field_to_col else [],
+            "qty": cells[field_to_col["qty"]]["box"] if "qty" in field_to_col else [],
+            "width": cells[field_to_col["width"]]["box"] if "width" in field_to_col else [],
+            "height": cells[field_to_col["height"]]["box"] if "height" in field_to_col else [],
+            "units": cells[field_to_col["units"]]["box"] if "units" in field_to_col else [],
+            "material": cells[field_to_col["material"]]["box"] if "material" in field_to_col else [],
+            "floor_scope": cells[field_to_col["floor_scope"]]["box"] if "floor_scope" in field_to_col else [],
+        }
+        records.append(
+            {
+                "table_index": 0,
+                "row_index": data_index,
+                "source_row_index": row_index,
+                "row_box": row["box"],
+                "cell_boxes": cell_boxes,
+                "source_text": source_text,
+                "original_text": " | ".join(text for text in [mark_raw, cell_text("qty"), width_raw, height_raw] if text),
+                "original_mark": mark_raw,
+                "proposed_mark": proposed_mark,
+                "normalised_mark": mark_key,
+                "mark_key": mark_key,
+                "qty": qty,
+                "qty_raw": qty_raw,
+                "qty_explicit": qty_explicit,
+                "width_raw": width_raw,
+                "height_raw": height_raw,
+                "width_value": _numeric_value(width_raw),
+                "height_value": _numeric_value(height_raw),
+                "units": units,
+                "material": material,
+                "floor_scope": floor_scope,
+                "issues": issues,
+                "column_mapping": {field: col for col, field in mapping.items()},
+                "source_revision": source_revision,
+                "page_number": sheet.page_number,
+                "floor": floor,
+                "cells": [cell["text"] for cell in cells],
+            }
+        )
+    # Mark collisions: same canonical key with differing proposed/original marks or duplicate rows.
+    by_key: dict[str, list[dict]] = defaultdict(list)
+    for record in records:
+        if record["mark_key"]:
+            by_key[record["mark_key"]].append(record)
+    collisions = []
+    for key, group in by_key.items():
+        if len(group) > 1:
+            distinct = {row["proposed_mark"] for row in group}
+            if len(distinct) > 1 or len(group) > 1:
+                collisions.append({"mark_key": key, "rows": [row["row_index"] for row in group], "marks": sorted({row["original_mark"] for row in group})})
+                for row in group:
+                    row["mark_collision"] = True
+                    row["collision_with"] = sorted(
+                        {
+                            other["original_mark"]
+                            for other in group
+                            if other is not row and other["original_mark"] != row["original_mark"]
+                        }
+                    ) or sorted({other["original_mark"] for other in group if other is not row})
+                    row["issues"] = [
+                        *row["issues"],
+                        {
+                            "kind": "mark_collision",
+                            "message": f"Normalised mark {key} collides with other rows: {', '.join(sorted({r['original_mark'] for r in group}))}.",
+                        },
+                    ]
+    for record in records:
+        record.setdefault("mark_collision", False)
+        record.setdefault("collision_with", [])
+    schedule_type = "counted" if ("qty" in field_to_col or any(row["qty_explicit"] for row in records)) else "type_only"
+    unsupported_features = []
+    if continuation:
+        unsupported_features.append("continuation_page")
+    issues = []
+    if header_rows and len(header_rows) > 1:
+        issues.append({"kind": "multi_row_header_supported", "message": f"Combined {len(header_rows)} header rows."})
+    if diagrams_ignored:
+        issues.append({"kind": "diagrams_above_columns_ignored", "message": f"Ignored {len(diagrams_ignored)} row(s) above the header."})
+    if repeated_headings:
+        issues.append({"kind": "repeated_headings_skipped", "message": f"Skipped {len(repeated_headings)} repeated heading row(s)."})
+    if merged_cells:
+        issues.append({"kind": "merged_cells_detected", "message": f"{len(merged_cells)} cell(s) cross column guides; adjust guides or map manually."})
+    if continuation:
+        issues.append({"kind": "continuation_page_unsupported", "message": "Continuation marker detected; this page is extracted alone and continuation rows need manual review."})
+    issues.extend(grid_table.get("cell_issues", []))
+    if not records:
+        issues.append({"kind": "no_data_rows", "message": "No data rows were detected below the header."})
+    return {
+        "table_index": 0,
+        "strategy": strategy,
+        "box": grid_table["box"],
+        "row_guides": grid_table["row_guides"],
+        "column_guides": grid_table["column_guides"],
+        "header_rows": header_rows,
+        "header_labels": [column_labels[index] for index in sorted(column_labels)],
+        "column_mapping": {field: col for col, field in mapping.items()},
+        "column_labels": {str(col): label for col, label in column_labels.items()},
+        "schedule_type": schedule_type,
+        "unsupported_features": unsupported_features,
+        "issues": issues,
+        "merged_cells": merged_cells,
+        "repeated_headings": repeated_headings,
+        "diagrams_above_columns_ignored": diagrams_ignored,
+        "collisions": collisions,
+        "units": units_inferred,
+        "rows": records,
+        "header_diagnostics": header_diag,
+    }
+
+
+def _ruled_candidate(vector_data, sheet, region_box_pt, chars, words, image_coverage, ocr_fn, settings):
+    start = time.perf_counter()
+    width = max(float(sheet.width_pt), 1.0)
+    height = max(float(sheet.height_pt), 1.0)
+    horizontals, verticals = _rules_in_region(vector_data, region_box_pt, settings)
+    diagnostics = {
+        "horizontal_rules": [
+            {"y": _round(rule["pos"], 3), "x0": _round(rule["lo"], 3), "x1": _round(rule["hi"], 3), "count": rule["count"]}
+            for rule in horizontals
+        ],
+        "vertical_rules": [
+            {"x": _round(rule["pos"], 3), "y0": _round(rule["lo"], 3), "y1": _round(rule["hi"], 3), "count": rule["count"]}
+            for rule in verticals
+        ],
+    }
+    if len(horizontals) < 2 or len(verticals) < 2:
+        diagnostics["error"] = "insufficient_rules"
+        return None, diagnostics, (time.perf_counter() - start) * 1000.0
+    row_guides = [rule["pos"] for rule in horizontals]
+    col_guides = [rule["pos"] for rule in verticals]
+    # Keep only guides spanning a meaningful part of the table region.
+    region_width = max(region_box_pt[2] - region_box_pt[0], 1.0)
+    region_height = max(region_box_pt[3] - region_box_pt[1], 1.0)
+    row_guides = [
+        rule["pos"] for rule in horizontals if (rule["hi"] - rule["lo"]) >= max(settings["min_rule_length_pt"], 0.15 * region_width)
+    ] or row_guides
+    col_guides = [
+        rule["pos"] for rule in verticals if (rule["hi"] - rule["lo"]) >= max(settings["min_rule_length_pt"], 0.08 * region_height)
+    ] or col_guides
+    grid_table = _grid_table(
+        "ruled",
+        row_guides,
+        col_guides,
+        chars,
+        words,
+        sheet,
+        region_box_pt,
+        image_coverage,
+        ocr_fn,
+        settings,
+    )
+    if grid_table is None:
+        diagnostics["error"] = "empty_grid"
+        return None, diagnostics, (time.perf_counter() - start) * 1000.0
+    table = _table_from_grid(
+        "ruled", grid_table, sheet, words, settings, sheet.revision, sheet.floor
+    )
+    table["diagnostics"] = {**diagnostics, "row_guides": grid_table["row_guides_pt"], "column_guides": grid_table["column_guides_pt"]}
+    return table, diagnostics, (time.perf_counter() - start) * 1000.0
+
+
+def _group_rows(words: list[dict], tolerance: float) -> list[dict]:
+    ordered = sorted(words, key=lambda w: -w["cy"])
+    bands = []
+    for word in ordered:
+        placed = False
+        for band in bands:
+            if abs(word["cy"] - band["cy"]) <= max(tolerance, 0.55 * max(word["height"], band["height"], 1.0)):
+                band["words"].append(word)
+                band["cy"] = sum(w["cy"] for w in band["words"]) / len(band["words"])
+                band["y0"] = min(band["y0"], word["y0"])
+                band["y1"] = max(band["y1"], word["y1"])
+                band["height"] = max(band["height"], word["height"])
+                placed = True
+                break
+        if not placed:
+            bands.append(
+                {
+                    "cy": word["cy"],
+                    "y0": word["y0"],
+                    "y1": word["y1"],
+                    "height": word["height"],
+                    "words": [word],
+                }
+            )
+    for band in bands:
+        band["words"].sort(key=lambda w: w["x0"])
+    bands.sort(key=lambda band: -band["cy"])
+    return bands
+
+
+def _phrases_in_band(band: dict, gap_pt: float) -> list[dict]:
+    phrases = []
+    for word in band["words"]:
+        if phrases:
+            prev = phrases[-1]
+            gap = word["x0"] - prev["x1"]
+            if gap <= max(gap_pt, 0.75 * max(word["height"], prev["height"], 1.0)):
+                prev["words"].append(word)
+                prev["text"] = f"{prev['text']} {word['text']}".strip()
+                prev["x1"] = max(prev["x1"], word["x1"])
+                prev["x0"] = min(prev["x0"], word["x0"])
+                prev["cx"] = (prev["x0"] + prev["x1"]) / 2
+                prev["height"] = max(prev["height"], word["height"])
+                continue
+        phrases.append(
+            {
+                "text": word["text"],
+                "words": [word],
+                "x0": word["x0"],
+                "x1": word["x1"],
+                "cx": word["cx"],
+                "height": word["height"],
+            }
+        )
+    return phrases
+
+
+def _text_alignment_candidate(vector_data, sheet, region_box_pt, chars, words, image_coverage, ocr_fn, settings):
+    start = time.perf_counter()
+    width = max(float(sheet.width_pt), 1.0)
+    height = max(float(sheet.height_pt), 1.0)
+    diagnostics = {"word_count": len(words)}
+    if len(words) < 2:
+        diagnostics["error"] = "insufficient_text"
+        return None, diagnostics, (time.perf_counter() - start) * 1000.0
+    bands = _group_rows(words, settings["row_tolerance_pt"])
+    if len(bands) < 2:
+        diagnostics["error"] = "insufficient_rows"
+        return None, diagnostics, (time.perf_counter() - start) * 1000.0
+    band_phrases = [_phrases_in_band(band, settings["column_gap_pt"]) for band in bands]
+    # Primary header row: row with most mapped header phrases (scan early rows).
+    scan_limit = min(len(bands), int(settings["header_scan_rows"]))
+    best_row = None
+    best_score = 0
+    for index in range(scan_limit):
+        score = sum(1 for phrase in band_phrases[index] if map_header_phrase(phrase["text"]))
+        if score > best_score:
+            best_score = score
+            best_row = index
+    if best_row is None or best_score < 2:
+        best_row = max(range(scan_limit), key=lambda index: len(band_phrases[index]))
+    header_phrases = band_phrases[best_row]
+    diagnostics["header_row_index"] = best_row
+    diagnostics["header_phrases"] = [phrase["text"] for phrase in header_phrases]
+    diagnostics["row_bands"] = [
+        {"y0": _round(band["y0"], 3), "y1": _round(band["y1"], 3), "words": [w["text"] for w in band["words"]]}
+        for band in bands
+    ]
+    if len(header_phrases) < 2:
+        diagnostics["error"] = "insufficient_columns"
+        return None, diagnostics, (time.perf_counter() - start) * 1000.0
+    xs = [phrase["x0"] for phrase in header_phrases] + [phrase["x1"] for phrase in header_phrases]
+    table_x0 = min(xs) - 2.0
+    table_x1 = max(xs) + 2.0
+    # Expand to all word extents so wide data cells remain inside the table.
+    for word in words:
+        table_x0 = min(table_x0, word["x0"] - 1.0)
+        table_x1 = max(table_x1, word["x1"] + 1.0)
+    col_guides = [table_x0]
+    for index in range(len(header_phrases) - 1):
+        prev, nxt = header_phrases[index], header_phrases[index + 1]
+        boundary = (prev["x1"] + nxt["x0"]) / 2.0
+        if boundary <= col_guides[-1] + 1.0:
+            boundary = (prev["cx"] + nxt["cx"]) / 2.0
+        col_guides.append(boundary)
+    col_guides.append(table_x1)
+    # Row guides: midpoints between band extents plus top/bottom.
+    row_guides = []
+    band_tops = [band["y1"] for band in bands]
+    band_bottoms = [band["y0"] for band in bands]
+    row_guides.append(band_bottoms[-1] - 1.0)
+    for index in range(len(bands) - 1):
+        lower = band_tops[index + 1]
+        upper = band_bottoms[index]
+        row_guides.append((lower + upper) / 2.0)
+    row_guides.append(band_tops[0] + 1.0)
+    row_guides = sorted(row_guides)
+    grid_table = _grid_table(
+        "text_alignment",
+        row_guides,
+        col_guides,
+        chars,
+        words,
+        sheet,
+        region_box_pt,
+        image_coverage,
+        ocr_fn,
+        settings,
+    )
+    if grid_table is None:
+        diagnostics["error"] = "empty_grid"
+        return None, diagnostics, (time.perf_counter() - start) * 1000.0
+    table = _table_from_grid(
+        "text_alignment", grid_table, sheet, words, settings, sheet.revision, sheet.floor
+    )
+    table["diagnostics"] = {
+        **diagnostics,
+        "row_guides": grid_table["row_guides_pt"],
+        "column_guides": grid_table["column_guides_pt"],
+    }
+    return table, diagnostics, (time.perf_counter() - start) * 1000.0
+
+
+def _score_table(table: dict | None) -> int:
+    if not table:
+        return -1000
+    rows = table.get("rows", [])
+    mapping = table.get("column_mapping", {})
+    mapped = len(mapping)
+    mark_rows = sum(1 for row in rows if (row.get("original_mark") or "").strip())
+    empty_mark_rows = len(rows) - mark_rows
+    explicit_rows = sum(1 for row in rows if row.get("qty_explicit"))
+    score = mapped * 15 + min(mark_rows, 60) * 2 + min(explicit_rows, 60) * 2
+    if "mark" in mapping:
+        score += 10
+    if "qty" in mapping:
+        score += 5
+    score -= empty_mark_rows
+    score -= len(table.get("issues", [])) * 3
+    return score
+
+
+def extract_schedule_region(
+    vector_data,
+    sheet,
+    region,
+    *,
+    settings: dict | None = None,
+    strategy: str = "auto",
+    ocr_fn=None,
+    pdfplumber_info: dict | None = None,
+    guides: dict | None = None,
+) -> dict:
+    """Extract one schedule table from a selected region.
+
+    ``vector_data`` is the cached ``PageVectorData`` for the sheet page.
+    ``region`` is a normalised ``[x0, y0, x1, y1]`` box. Both strategies run on
+    the same cached primitives unless ``guides`` supplies manual row/column
+    guides (normalised page coordinates).
+    """
+    cfg = resolve_settings(settings)
+    width = max(float(sheet.width_pt), 1.0)
+    height = max(float(sheet.height_pt), 1.0)
+    region_box_pt = _page_box(region, width, height)
+    chars = _chars_in_region(vector_data, region_box_pt, width, height)
+    words = _words_in_region(vector_data, region_box_pt, chars)
+    image_coverage = float(getattr(vector_data, "image_coverage", 0.0) or 0.0)
+    diagnostics_common = {
+        "detector_version": cfg["version"],
+        "region": region,
+        "chars_in_region": len(chars),
+        "words_in_region": len(words),
+        "image_coverage": round(image_coverage, 4),
+        "pdfplumber": pdfplumber_info
+        or {"available": False, "tested": True, "error": "not attempted"},
+    }
+    if guides and guides.get("row_guides") and guides.get("column_guides"):
+        row_guides = [float(value) * height for value in guides["row_guides"]]
+        col_guides = [float(value) * width for value in guides["column_guides"]]
+        grid_table = _grid_table(
+            "manual_guides",
+            row_guides,
+            col_guides,
+            chars,
+            words,
+            sheet,
+            region_box_pt,
+            image_coverage,
+            ocr_fn,
+            cfg,
+        )
+        if grid_table is None:
+            return {
+                "detector_version": cfg["version"],
+                "status": "no_table",
+                "strategy": "manual_guides",
+                "table": None,
+                "tables": [],
+                "strategy_comparison": [],
+                "diagnostics": {**diagnostics_common, "error": "invalid_guides"},
+                "warnings": ["Row and column guides need at least two positions each."],
+                "note": "No schedule table was extracted.",
+            }
+        table = _table_from_grid(
+            "manual_guides", grid_table, sheet, words, cfg, sheet.revision, sheet.floor
+        )
+        table["diagnostics"] = {
+            "row_guides": grid_table["row_guides_pt"],
+            "column_guides": grid_table["column_guides_pt"],
+            "manual_guides": True,
+        }
+        return {
+            "detector_version": cfg["version"],
+            "status": "ok" if table["rows"] else "no_rows",
+            "strategy": "manual_guides",
+            "table": table,
+            "tables": [table],
+            "strategy_comparison": [
+                {
+                    "strategy": "manual_guides",
+                    "ok": True,
+                    "rows": len(table["rows"]),
+                    "columns": len(table["column_labels"]),
+                    "mapped_columns": list(table["column_mapping"]),
+                    "score": _score_table(table),
+                    "issues": len(table["issues"]),
+                }
+            ],
+            "diagnostics": {**diagnostics_common, "manual_guides": True},
+            "warnings": [],
+            "note": "Cells rebuilt from editable row/column guides.",
+        }
+    ruled_table, ruled_diag, ruled_ms = _ruled_candidate(
+        vector_data, sheet, region_box_pt, chars, words, image_coverage, ocr_fn, cfg
+    )
+    text_table, text_diag, text_ms = _text_alignment_candidate(
+        vector_data, sheet, region_box_pt, chars, words, image_coverage, ocr_fn, cfg
+    )
+    comparison = [
+        {
+            "strategy": "ruled",
+            "ok": ruled_table is not None,
+            "rows": len(ruled_table["rows"]) if ruled_table else 0,
+            "columns": len(ruled_table["column_labels"]) if ruled_table else 0,
+            "mapped_columns": list(ruled_table["column_mapping"]) if ruled_table else [],
+            "score": _score_table(ruled_table),
+            "issues": len(ruled_table["issues"]) if ruled_table else 0,
+            "elapsed_ms": round(ruled_ms, 2),
+            "error": ruled_diag.get("error"),
+        },
+        {
+            "strategy": "text_alignment",
+            "ok": text_table is not None,
+            "rows": len(text_table["rows"]) if text_table else 0,
+            "columns": len(text_table["column_labels"]) if text_table else 0,
+            "mapped_columns": list(text_table["column_mapping"]) if text_table else [],
+            "score": _score_table(text_table),
+            "issues": len(text_table["issues"]) if text_table else 0,
+            "elapsed_ms": round(text_ms, 2),
+            "error": text_diag.get("error"),
+        },
+    ]
+    requested = (strategy or "auto").lower()
+    if requested not in ("auto", "ruled", "text_alignment"):
+        requested = "auto"
+    if requested == "ruled":
+        chosen = ruled_table
+        chosen_strategy = "ruled"
+    elif requested == "text_alignment":
+        chosen = text_table
+        chosen_strategy = "text_alignment"
+    else:
+        if ruled_table is not None and (text_table is None or _score_table(ruled_table) >= _score_table(text_table)):
+            chosen = ruled_table
+            chosen_strategy = "ruled"
+        elif text_table is not None:
+            chosen = text_table
+            chosen_strategy = "text_alignment"
+        else:
+            chosen = None
+            chosen_strategy = "none"
+    for row in comparison:
+        row["chosen"] = row["strategy"] == chosen_strategy
+    warnings = []
+    if chosen is None:
+        warnings.append("No schedule table could be extracted with ruled or text-alignment strategies. Use manual row/column guides or manual entry.")
+    elif chosen_strategy != "ruled" and ruled_table is None:
+        warnings.append(f"Ruled-line strategy unavailable ({ruled_diag.get('error', 'no rules')}); using text alignment.")
+    if image_coverage >= 0.35:
+        warnings.append("This region is image-heavy; embedded text may be missing and OCR is used only for empty cells when locally available.")
+    if chosen and chosen.get("unsupported_features"):
+        warnings.append("Unsupported layout features detected: " + ", ".join(chosen["unsupported_features"]))
+    diagnostics = {
+        **diagnostics_common,
+        "ruled": ruled_diag,
+        "text_alignment": text_diag,
+        "chosen_strategy": chosen_strategy,
+    }
+    return {
+        "detector_version": cfg["version"],
+        "status": ("ok" if chosen["rows"] else "no_rows") if chosen else "no_table",
+        "strategy": chosen_strategy,
+        "table": chosen,
+        "tables": [chosen] if chosen else [],
+        "strategy_comparison": comparison,
+        "diagnostics": diagnostics,
+        "warnings": warnings,
+        "note": (
+            "Schedule extraction only. Quantities are explicit cells or null (blank is never zero; zero is explicit). "
+            "Rows are never counted as quantities; type-only schedules remain type-only. No plan reconciliation is performed here."
+        ),
+    }
+
+
+def pdfplumber_diagnostics(pdf_bytes: bytes, sheet, region) -> dict:
+    """Report pdfplumber compatibility and crop debug info when installed."""
+    try:
+        import pdfplumber  # type: ignore
+    except Exception as exc:  # ModuleNotFoundError on the installed environment
+        return {
+            "available": False,
+            "tested": True,
+            "error": f"{type(exc).__name__}: {exc}",
+            "note": "pdfplumber is not installed; internal ruled-line and text-alignment strategies are used.",
+        }
+    try:
+        width = max(float(sheet.width_pt), 1.0)
+        height = max(float(sheet.height_pt), 1.0)
+        x0, y0, x1, y1 = _page_box(region, width, height)
+        with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
+            page = pdf.pages[sheet.page_number - 1]
+            crop = page.crop((x0, height - y1, x1, height - y0))
+            finder = crop.debug_tablefinder()
+            return {
+                "available": True,
+                "tested": True,
+                "page": sheet.page_number,
+                "crop_bbox": [round(x0, 3), round(height - y1, 3), round(x1, 3), round(height - y0, 3)],
+                "edges": len(getattr(finder, "edges", []) or []),
+                "tables": len(getattr(finder, "tables", []) or []),
+                "settings": getattr(finder, "settings", None).__dict__ if hasattr(getattr(finder, "settings", None), "__dict__") else {},
+            }
+    except Exception as exc:
+        return {"available": True, "tested": True, "error": f"{type(exc).__name__}: {exc}"}
+
+
+def rebuild_table_with_mapping(table: dict, mapping_override: dict, sheet, settings: dict) -> dict:
+    """Rebuild schedule records from existing row cells with a manual column mapping.
+
+    ``mapping_override`` maps field names (mark, qty, width, height, units,
+    material, floor_scope) to zero-based column indices. Cell boxes are
+    recomputed from the row box and column guides so source highlighting stays
+    exact after remapping.
+    """
+    if not table:
+        raise ValueError("No schedule table is available for remapping.")
+    allowed = ("mark", "qty", "width", "height", "units", "material", "floor_scope")
+    column_labels = {int(k): v for k, v in (table.get("column_labels") or {}).items()}
+    rows = table.get("rows") or []
+    column_count = len(column_labels)
+    if column_count == 0 and rows:
+        column_count = len(rows[0].get("cells") or [])
+    field_to_col: dict[str, int] = {}
+    for field, col in (mapping_override or {}).items():
+        if field not in allowed:
+            raise ValueError(f"Unknown mapping field {field!r}.")
+        if col is None or col == "":
+            continue
+        try:
+            index = int(col)
+        except (TypeError, ValueError):
+            raise ValueError(f"Mapping for {field} must be a column index.")
+        if index < 0 or index >= column_count:
+            raise ValueError(f"Mapping for {field} is outside the table columns.")
+        field_to_col[field] = index
+    col_guides = table.get("column_guides") or []
+    rows_raw = [{"cells": [{"text": text} for text in (row.get("cells") or [])]} for row in rows]
+    units_inferred = _infer_units(column_labels, {col: field for field, col in field_to_col.items()}, rows_raw)
+    new_rows = []
+    for row_index, row in enumerate(rows):
+        cells = list(row.get("cells") or [])
+        row_box = row.get("row_box") or []
+
+        def cell_text(field: str) -> str:
+            col = field_to_col.get(field)
+            if col is None or col >= len(cells):
+                return ""
+            return (cells[col] or "").strip()
+
+        def cell_box(field: str):
+            col = field_to_col.get(field)
+            if col is None or not row_box or len(col_guides) <= col + 1:
+                return []
+            return [col_guides[col], row_box[1], col_guides[col + 1], row_box[3]]
+
+        mark_raw = cell_text("mark")
+        proposed_mark, mark_key = normalize_mark(mark_raw)
+        qty_raw = cell_text("qty")
+        qty, qty_explicit, qty_issue = _parse_qty(qty_raw)
+        width_raw = cell_text("width")
+        height_raw = cell_text("height")
+        units = cell_text("units") or units_inferred
+        material = cell_text("material")
+        # Never inherit the schedule sheet's own floor: blank means the row is
+        # unscoped and applies to the explicit pairing scope.
+        floor_scope = cell_text("floor_scope")
+        issues = [
+            issue
+            for issue in (row.get("issues") or [])
+            if issue.get("kind") not in ("missing_mark", "qty_not_numeric", "mark_collision")
+        ]
+        if not mark_raw:
+            issues.append({"kind": "missing_mark", "message": "Row has no mark/type value."})
+        if qty_issue:
+            issues.append({"kind": qty_issue, "message": f"Quantity cell {qty_raw!r} is not an explicit integer."})
+        new_rows.append(
+            {
+                **row,
+                "row_index": row_index,
+                "cell_boxes": {field: cell_box(field) for field in allowed},
+                "source_text": {
+                    "mark": mark_raw,
+                    "qty": qty_raw,
+                    "width": width_raw,
+                    "height": height_raw,
+                    "units": cell_text("units"),
+                    "material": material,
+                    "floor_scope": cell_text("floor_scope"),
+                    "all": cells,
+                },
+                "original_text": " | ".join(
+                    text for text in [mark_raw, qty_raw, width_raw, height_raw] if text
+                ),
+                "original_mark": mark_raw,
+                "proposed_mark": proposed_mark,
+                "normalised_mark": mark_key,
+                "mark_key": mark_key,
+                "qty": qty,
+                "qty_raw": qty_raw,
+                "qty_explicit": qty_explicit,
+                "width_raw": width_raw,
+                "height_raw": height_raw,
+                "width_value": _numeric_value(width_raw),
+                "height_value": _numeric_value(height_raw),
+                "units": units,
+                "material": material,
+                "floor_scope": floor_scope,
+                "issues": issues,
+                "column_mapping": {field: col for field, col in field_to_col.items()},
+                "mark_collision": False,
+                "collision_with": [],
+                "source_revision": sheet.revision,
+                "page_number": sheet.page_number,
+                "floor": sheet.floor,
+            }
+        )
+    by_key: dict[str, list[dict]] = defaultdict(list)
+    for record in new_rows:
+        if record["mark_key"]:
+            by_key[record["mark_key"]].append(record)
+    for key, group in by_key.items():
+        if len(group) > 1:
+            for record in group:
+                record["mark_collision"] = True
+                record["collision_with"] = sorted(
+                    {
+                        other["original_mark"]
+                        for other in group
+                        if other is not record
+                    }
+                )
+                record["issues"] = [
+                    *record["issues"],
+                    {
+                        "kind": "mark_collision",
+                        "message": f"Normalised mark {key} collides with other rows: {', '.join(sorted({r['original_mark'] for r in group}))}.",
+                    },
+                ]
+    schedule_type = "counted" if ("qty" in field_to_col or any(row["qty_explicit"] for row in new_rows)) else "type_only"
+    issues = [
+        issue
+        for issue in (table.get("issues") or [])
+        if issue.get("kind") != "no_data_rows"
+    ]
+    if not new_rows:
+        issues.append({"kind": "no_data_rows", "message": "No data rows were detected below the header."})
+    return {
+        **table,
+        "column_mapping": {field: col for field, col in field_to_col.items()},
+        "schedule_type": schedule_type,
+        "rows": new_rows,
+        "issues": issues,
+    }
