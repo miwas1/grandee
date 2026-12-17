@@ -317,6 +317,17 @@ def update_entity(
     previous_item_id = entity.boq_item_id
     old_x, old_y = entity.x, entity.y
     changed = False
+    from core.services import opening_geometry as _opening_geometry
+
+    _opening_categories = (
+        EntityType.Category.DOOR,
+        EntityType.Category.WINDOW,
+        EntityType.Category.OPENING,
+    )
+    _was_opening = entity.entity_type.category in _opening_categories
+    _before_opening_snapshot = (
+        _opening_geometry.opening_geometry_snapshot(entity, entity.sheet) if _was_opening else None
+    )
 
     if entity_type is not None and entity_type.id != entity.entity_type_id:
         if _is_wall(entity_type) != _is_wall(entity.entity_type):
@@ -448,6 +459,28 @@ def update_entity(
     linked = bool(entity.boq_item_id or previous_item_id)
     with (history.group() if linked else nullcontext()):
         entity.save()
+        _is_opening = entity.entity_type.category in _opening_categories
+        if _was_opening or _is_opening:
+            _after_opening_snapshot = (
+                _opening_geometry.opening_geometry_snapshot(entity, entity.sheet)
+                if _is_opening
+                else None
+            )
+            if _after_opening_snapshot != _before_opening_snapshot:
+                from core.services import host_suggestions as _host_suggestions
+
+                _location_keys = ("x", "y", "bbox", "points")
+                _moved = (
+                    _after_opening_snapshot is None
+                    or _before_opening_snapshot is None
+                    or any(
+                        _after_opening_snapshot.get(key) != _before_opening_snapshot.get(key)
+                        for key in _location_keys
+                    )
+                )
+                _host_suggestions.invalidate_hosts_for_entity(
+                    entity, "opening_moved" if _moved else "opening_geometry_changed"
+                )
         history.record(
             project,
             "entity.update",
@@ -512,6 +545,14 @@ def delete_entity(entity: Entity) -> dict:
     project = entity.sheet.drawing.project
     before = history.entity_snapshot(entity)
     item_id = entity.boq_item_id
+    if entity.entity_type.category in (
+        EntityType.Category.DOOR,
+        EntityType.Category.WINDOW,
+        EntityType.Category.OPENING,
+    ):
+        from core.services import host_suggestions as _host_suggestions
+
+        _host_suggestions.invalidate_hosts_for_entity(entity, "opening_deleted")
     entity.delete()
     if item_id:
         from core.services import boq as boq_service

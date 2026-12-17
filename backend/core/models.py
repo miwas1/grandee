@@ -537,8 +537,15 @@ class OpeningHost(TimeStampedModel):
 
     Hosting is a relationship only: it never creates another occurrence and
     never increases the door/window count. The occurrence UUID is kept both as
-    a live FK and as an immutable ``occurrence_id`` snapshot.
+    a live FK and as an immutable ``occurrence_id`` snapshot. Geometry snapshots
+    and evidence versions detect stale hosting after an opening moves or is
+    deleted; stale hosts invalidate their draft deductions and approvals.
     """
+
+    class Status(models.TextChoices):
+        ACTIVE = "active", "Active"
+        STALE = "stale", "Stale geometry"
+        DETACHED = "detached", "Detached"
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     wall_run = models.ForeignKey(WallRun, on_delete=models.CASCADE, related_name="opening_hosts")
@@ -555,6 +562,13 @@ class OpeningHost(TimeStampedModel):
     sheet_revision = models.CharField(max_length=50, blank=True, default="")
     location_evidence = models.JSONField(default=dict, blank=True)
     affects_faces = models.JSONField(default=list, blank=True)
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.ACTIVE)
+    evidence_version = models.CharField(max_length=64, blank=True, default="")
+    geometry_snapshot = models.JSONField(default=dict, blank=True)
+    stale_reason = models.CharField(max_length=200, blank=True, default="")
+    # Placeholder for an explicit draft deduction approval (Day 5); moving or
+    # deleting the opening clears it and records the invalidation reason.
+    approval = models.JSONField(default=dict, blank=True)
 
     class Meta:
         ordering = ["created_at", "id"]
@@ -622,4 +636,156 @@ class BOQEntityLink(TimeStampedModel):
         indexes = [
             models.Index(fields=["item", "role"]),
             models.Index(fields=["occurrence", "role"]),
+        ]
+
+
+class WallSuggestionRun(TimeStampedModel):
+    """Cached vector wall-suggestion proposals for one sheet region/settings.
+
+    Proposals are provisional and editable; accepting one creates a
+    :class:`WallRun`. The cache key is drawing hash + page + sheet revision +
+    region + detector settings, so reanalysis is deterministic and never
+    overwrites a different revision or region.
+    """
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    sheet = models.ForeignKey(Sheet, on_delete=models.CASCADE, related_name="wall_suggestion_runs")
+    drawing_sha256 = models.CharField(max_length=64, blank=True, default="")
+    page_number = models.PositiveIntegerField(default=1)
+    sheet_revision = models.CharField(max_length=50, blank=True, default="")
+    region = models.JSONField(default=list, blank=True)
+    region_key = models.CharField(max_length=80, blank=True, default="")
+    settings = models.JSONField(default=dict, blank=True)
+    settings_key = models.CharField(max_length=40, blank=True, default="")
+    detector_version = models.CharField(max_length=40, blank=True, default="")
+    result = models.JSONField(default=dict, blank=True)
+    history = models.JSONField(default=list, blank=True)
+
+    class Meta:
+        ordering = ["created_at", "id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=[
+                    "sheet",
+                    "drawing_sha256",
+                    "page_number",
+                    "sheet_revision",
+                    "region_key",
+                    "settings_key",
+                ],
+                name="unique_wall_suggestion_cache",
+            )
+        ]
+        indexes = [models.Index(fields=["sheet", "detector_version"])]
+
+
+class WallSuggestionDecision(TimeStampedModel):
+    """Reviewer decision (accept or reject) on one proposed wall candidate.
+
+    Decisions are keyed by the candidate's stable geometry key, so rejected
+    proposals stay rejected after reanalysis and an accepted proposal points
+    to the persisted :class:`WallRun` created on acceptance.
+    """
+
+    class Decision(models.TextChoices):
+        ACCEPTED = "accepted", "Accepted"
+        REJECTED = "rejected", "Rejected"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    sheet = models.ForeignKey(Sheet, on_delete=models.CASCADE, related_name="wall_suggestion_decisions")
+    drawing_sha256 = models.CharField(max_length=64, blank=True, default="")
+    candidate_key = models.CharField(max_length=80)
+    decision = models.CharField(max_length=20, choices=Decision.choices)
+    wall_run = models.ForeignKey(
+        WallRun, null=True, blank=True, on_delete=models.SET_NULL, related_name="suggestion_decisions"
+    )
+    evidence = models.JSONField(default=dict, blank=True)
+
+    class Meta:
+        ordering = ["created_at", "id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["sheet", "drawing_sha256", "candidate_key"],
+                name="unique_wall_suggestion_decision",
+            )
+        ]
+        indexes = [models.Index(fields=["sheet", "decision"])]
+
+
+class HostSuggestionRun(TimeStampedModel):
+    """Cached opening-to-wall host suggestions for one sheet revision/region.
+
+    Proposals are derived from confirmed wall runs and physical opening IDs.
+    Confirming a proposal creates or updates an :class:`OpeningHost`; rejecting
+    it is preserved across reanalysis. The history stack supports undo.
+    """
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    sheet = models.ForeignKey(Sheet, on_delete=models.CASCADE, related_name="host_suggestion_runs")
+    drawing_sha256 = models.CharField(max_length=64, blank=True, default="")
+    page_number = models.PositiveIntegerField(default=1)
+    sheet_revision = models.CharField(max_length=50, blank=True, default="")
+    floor = models.CharField(max_length=100, blank=True, default="")
+    region = models.JSONField(default=list, blank=True)
+    region_key = models.CharField(max_length=80, blank=True, default="")
+    settings = models.JSONField(default=dict, blank=True)
+    settings_key = models.CharField(max_length=40, blank=True, default="")
+    detector_version = models.CharField(max_length=40, blank=True, default="")
+    result = models.JSONField(default=dict, blank=True)
+    history = models.JSONField(default=list, blank=True)
+
+    class Meta:
+        ordering = ["created_at", "id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=[
+                    "sheet",
+                    "drawing_sha256",
+                    "page_number",
+                    "sheet_revision",
+                    "floor",
+                    "region_key",
+                    "settings_key",
+                ],
+                name="unique_host_suggestion_cache",
+            )
+        ]
+        indexes = [models.Index(fields=["sheet", "detector_version"])]
+
+
+class OpeningHostDecision(TimeStampedModel):
+    """Reviewer decision/audit record for an opening host proposal.
+
+    ``action`` is confirmed, changed, detached or rejected. Decisions carry the
+    geometry evidence version they were made against, so stale evidence is
+    detectable and auditable. Rejected candidates are excluded on reanalysis.
+    """
+
+    class Action(models.TextChoices):
+        CONFIRMED = "confirmed", "Confirmed"
+        CHANGED = "changed", "Changed host"
+        DETACHED = "detached", "Detached"
+        REJECTED = "rejected", "Rejected proposal"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    sheet = models.ForeignKey(Sheet, on_delete=models.CASCADE, related_name="host_decisions")
+    drawing_sha256 = models.CharField(max_length=64, blank=True, default="")
+    sheet_revision = models.CharField(max_length=50, blank=True, default="")
+    floor = models.CharField(max_length=100, blank=True, default="")
+    opening_occurrence_id = models.UUIDField(db_index=True)
+    candidate_key = models.CharField(max_length=80, blank=True, default="")
+    wall_run = models.ForeignKey(
+        WallRun, null=True, blank=True, on_delete=models.SET_NULL, related_name="host_decisions"
+    )
+    action = models.CharField(max_length=20, choices=Action.choices)
+    evidence_version = models.CharField(max_length=64, blank=True, default="")
+    geometry_snapshot = models.JSONField(default=dict, blank=True)
+    evidence = models.JSONField(default=dict, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["created_at", "id"]
+        indexes = [
+            models.Index(fields=["sheet", "opening_occurrence_id", "action"]),
+            models.Index(fields=["opening_occurrence_id", "candidate_key"]),
         ]

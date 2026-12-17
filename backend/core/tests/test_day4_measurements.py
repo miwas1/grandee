@@ -178,6 +178,66 @@ class WallTraceTests(Day4Base):
         ]
         self.assertEqual(sum(counts), 2)
 
+    def test_split_three_hosts_away_from_all_retains_each_exactly_once(self):
+        wall = self.trace_wall([(246, 274), (246, 466)], label="Wall B/2-4")
+        openings = [
+            self.mark_pt("D01", 246, 300, tag="D01", bbox=[0.2, 0.35, 0.212, 0.362]),
+            self.mark_pt("W01", 246, 350, tag="W01", bbox=[0.2, 0.41, 0.212, 0.422]),
+            self.mark_pt("W01", 246, 430, tag="W02", bbox=[0.2, 0.505, 0.212, 0.517]),
+        ]
+        wall_run = self.create_wall_run(wall)
+        self.confirm(wall_run)
+        for opening in openings:
+            self.assertEqual(
+                self.json_post(
+                    f"/api/wall-runs/{wall_run['id']}/openings",
+                    {"opening_entity_id": opening["id"]},
+                ).status_code,
+                200,
+            )
+        before_entities = Entity.objects.count()
+        response = self.json_post(f"/api/wall-runs/{wall_run['id']}/split", {"fraction": 0.5})
+        self.assertEqual(response.status_code, 200, response.content)
+        parts = response.json()["parts"]
+        hosts = list(OpeningHost.objects.filter(wall_run_id__in=[part["id"] for part in parts]))
+        self.assertEqual(len(hosts), 3)
+        self.assertEqual({str(host.occurrence_id) for host in hosts}, {op["id"] for op in openings})
+        self.assertEqual(Entity.objects.count(), before_entities)
+        # The split point (y=370 pt) lies away from all three opening boxes.
+        self.assertTrue(all("split_resolution" not in (host.location_evidence or {}) for host in hosts))
+        counts = [
+            self.client.get(f"/api/wall-runs/{part['id']}/breakdown").json()["opening_counts"]["total_distinct"]
+            for part in parts
+        ]
+        self.assertEqual(sum(counts), 3)
+        self.assertEqual(sum(Decimal(part["length_m"]) for part in parts), Decimal("6.000"))
+
+    def test_split_intersecting_opening_queues_relationship_for_resolution(self):
+        wall = self.trace_wall([(246, 274), (246, 466)], label="Wall B/2-4")
+        opening = self.mark_pt("D01", 246, 370, tag="D01", bbox=[0.2, 0.43, 0.212, 0.45])
+        wall_run = self.create_wall_run(wall)
+        self.confirm(wall_run)
+        self.assertEqual(
+            self.json_post(
+                f"/api/wall-runs/{wall_run['id']}/openings",
+                {"opening_entity_id": opening["id"]},
+            ).status_code,
+            200,
+        )
+        response = self.json_post(f"/api/wall-runs/{wall_run['id']}/split", {"fraction": 0.5})
+        self.assertEqual(response.status_code, 200, response.content)
+        parts = response.json()["parts"]
+        hosts = list(OpeningHost.objects.filter(wall_run_id__in=[part["id"] for part in parts]))
+        self.assertEqual(len(hosts), 1)
+        resolution = hosts[0].location_evidence.get("split_resolution")
+        self.assertIsNotNone(resolution)
+        self.assertEqual(resolution["status"], "pending")
+        self.assertEqual(resolution["reason"], "split_intersects_opening")
+        self.assertEqual(set(resolution["candidate_part_ids"]), {part["id"] for part in parts})
+        breakdown = self.client.get(f"/api/wall-runs/{hosts[0].wall_run_id}/breakdown").json()
+        self.assertEqual(breakdown["opening_counts"]["total_distinct"], 1)
+        self.assertEqual(breakdown["host_openings"][0]["resolution_status"], "pending_split_resolution")
+
     def test_parallel_walls_and_ambiguous_corner(self):
         # Two parallel walls: no ambiguous corner and they stay distinct.
         parallel = [

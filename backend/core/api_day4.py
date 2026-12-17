@@ -11,9 +11,11 @@ from django.shortcuts import get_object_or_404
 from ninja import Router, Schema
 from ninja.errors import HttpError
 
-from core.models import BOQItem, Entity, Project, Sheet, WallRun
+from core.models import BOQItem, Entity, HostSuggestionRun, Project, Sheet, WallRun, WallSuggestionRun
+from core.services import host_suggestions
 from core.services import measurements
 from core.services import wall_geometry
+from core.services import wall_suggestions
 
 router = Router(tags=["day4"])
 
@@ -56,12 +58,63 @@ class PolygonizeIn(Schema):
     closures: list[Any] = []
 
 
+class SuggestIn(Schema):
+    region: list[float] | None = None
+    settings: dict | None = None
+    refresh: bool = False
+
+
+class AcceptIn(Schema):
+    label: str = ""
+    length_m: Any = None
+    height_m: Any = None
+    thickness_m: Any = None
+    confirmed_by: str = ""
+
+
+class RejectIn(Schema):
+    reason: str = ""
+
+
+class EditIn(Schema):
+    operation: str
+    params: dict | None = None
+
+
+class HostSuggestIn(Schema):
+    region: list[float] | None = None
+    settings: dict | None = None
+    refresh: bool = False
+
+
+class HostConfirmIn(Schema):
+    wall_run_id: Any = None
+    candidate_key: str | None = None
+    affects_faces: list[str] | None = None
+    confirmed_by: str = ""
+    override_reason: str = ""
+    evidence_version: str | None = None
+
+
+class HostRejectIn(Schema):
+    candidate_key: str | None = None
+    wall_run_id: Any = None
+    reason: str = ""
+
+
+class HostDetachIn(Schema):
+    reason: str = ""
+
+
 def _handle(fn):
     try:
         return fn()
-    except measurements.FeatureDisabled as exc:
-        raise HttpError(exc.status, str(exc))
-    except measurements.MeasurementError as exc:
+    except (
+        measurements.FeatureDisabled,
+        measurements.MeasurementError,
+        wall_suggestions.SuggestionError,
+        host_suggestions.HostSuggestionError,
+    ) as exc:
         raise HttpError(exc.status, str(exc))
 
 
@@ -69,6 +122,8 @@ def _handle(fn):
 def day4_status(request):
     return {
         "wall_measurements_enabled": measurements.wall_measurements_enabled(),
+        "wall_suggestions_enabled": wall_suggestions.suggestions_enabled(),
+        "host_suggestions_enabled": host_suggestions.suggestions_enabled(),
         "typed_boq_links_enabled": measurements.typed_links_enabled(),
         "pdfium_vector_extractor_enabled": bool(
             getattr(settings, "GRANDEE_PDFIUM_VECTOR_EXTRACTOR", False)
@@ -217,3 +272,150 @@ def polygonize(request, payload: PolygonizeIn):
     return _handle(
         lambda: wall_geometry.polygonize_room_topology(payload.segments, closures=payload.closures)
     )
+
+
+# ---------------------------------------------------------------------------
+# Stage 4A: user-triggered vector wall suggestions
+# ---------------------------------------------------------------------------
+@router.post("/sheets/{sheet_id}/wall-suggestions")
+def suggest_walls(request, sheet_id: UUID, payload: SuggestIn):
+    sheet = get_object_or_404(Sheet.objects.select_related("drawing__project"), id=sheet_id)
+    return _handle(
+        lambda: wall_suggestions.suggest_walls(
+            sheet,
+            region=payload.region,
+            settings=payload.settings,
+            refresh=payload.refresh,
+        )[1]
+    )
+
+
+@router.get("/wall-suggestions/{run_id}")
+def get_wall_suggestions(request, run_id: UUID):
+    run = get_object_or_404(
+        WallSuggestionRun.objects.select_related("sheet__drawing"), id=run_id
+    )
+    return _handle(lambda: wall_suggestions.run_payload(run))
+
+
+@router.post("/wall-suggestions/{run_id}/candidates/{candidate_id}/accept")
+def accept_wall_candidate(request, run_id: UUID, candidate_id: str, payload: AcceptIn | None = None):
+    run = get_object_or_404(
+        WallSuggestionRun.objects.select_related("sheet__drawing"), id=run_id
+    )
+    data = payload or AcceptIn()
+    return _handle(
+        lambda: wall_suggestions.accept_candidate(
+            run,
+            candidate_id,
+            label=data.label,
+            length_m=data.length_m,
+            height_m=data.height_m,
+            thickness_m=data.thickness_m,
+            confirmed_by=data.confirmed_by,
+        )
+    )
+
+
+@router.post("/wall-suggestions/{run_id}/candidates/{candidate_id}/reject")
+def reject_wall_candidate(request, run_id: UUID, candidate_id: str, payload: RejectIn | None = None):
+    run = get_object_or_404(
+        WallSuggestionRun.objects.select_related("sheet__drawing"), id=run_id
+    )
+    data = payload or RejectIn()
+    return _handle(lambda: wall_suggestions.reject_candidate(run, candidate_id, reason=data.reason))
+
+
+@router.post("/wall-suggestions/{run_id}/candidates/{candidate_id}/edit")
+def edit_wall_candidate(request, run_id: UUID, candidate_id: str, payload: EditIn):
+    run = get_object_or_404(
+        WallSuggestionRun.objects.select_related("sheet__drawing"), id=run_id
+    )
+    return _handle(
+        lambda: wall_suggestions.edit_candidate(run, candidate_id, payload.operation, payload.params)
+    )
+
+
+@router.post("/wall-suggestions/{run_id}/undo")
+def undo_wall_suggestions(request, run_id: UUID):
+    run = get_object_or_404(
+        WallSuggestionRun.objects.select_related("sheet__drawing"), id=run_id
+    )
+    return _handle(lambda: wall_suggestions.undo_last_edit(run))
+
+
+# ---------------------------------------------------------------------------
+# Stage 4B: opening host suggestions, confirmation, detach and undo
+# ---------------------------------------------------------------------------
+@router.post("/sheets/{sheet_id}/host-suggestions")
+def suggest_hosts(request, sheet_id: UUID, payload: HostSuggestIn):
+    sheet = get_object_or_404(Sheet.objects.select_related("drawing__project"), id=sheet_id)
+    return _handle(
+        lambda: host_suggestions.suggest_hosts(
+            sheet,
+            region=payload.region,
+            settings=payload.settings,
+            refresh=payload.refresh,
+        )[1]
+    )
+
+
+@router.get("/host-suggestions/{run_id}")
+def get_host_suggestions(request, run_id: UUID):
+    run = get_object_or_404(
+        HostSuggestionRun.objects.select_related("sheet__drawing"), id=run_id
+    )
+    return _handle(lambda: host_suggestions.run_payload(run))
+
+
+@router.post("/host-suggestions/{run_id}/openings/{occurrence_id}/confirm")
+def confirm_host_suggestion(request, run_id: UUID, occurrence_id: UUID, payload: HostConfirmIn):
+    run = get_object_or_404(
+        HostSuggestionRun.objects.select_related("sheet__drawing"), id=run_id
+    )
+    return _handle(
+        lambda: host_suggestions.confirm_host(
+            run,
+            occurrence_id,
+            payload.wall_run_id,
+            candidate_key=payload.candidate_key,
+            affects_faces=payload.affects_faces,
+            confirmed_by=payload.confirmed_by,
+            override_reason=payload.override_reason,
+            evidence_version=payload.evidence_version,
+        )
+    )
+
+
+@router.post("/host-suggestions/{run_id}/openings/{occurrence_id}/reject")
+def reject_host_suggestion(request, run_id: UUID, occurrence_id: UUID, payload: HostRejectIn | None = None):
+    run = get_object_or_404(
+        HostSuggestionRun.objects.select_related("sheet__drawing"), id=run_id
+    )
+    data = payload or HostRejectIn()
+    return _handle(
+        lambda: host_suggestions.reject_candidate(
+            run,
+            occurrence_id,
+            candidate_key=data.candidate_key,
+            wall_run_id=data.wall_run_id,
+            reason=data.reason,
+        )
+    )
+
+
+@router.post("/host-suggestions/{run_id}/openings/{occurrence_id}/detach")
+def detach_host(request, run_id: UUID, occurrence_id: UUID, payload: HostDetachIn | None = None):
+    run = get_object_or_404(
+        HostSuggestionRun.objects.select_related("sheet__drawing"), id=run_id
+    )
+    data = payload or HostDetachIn()
+    return _handle(lambda: host_suggestions.detach_host(run, occurrence_id, reason=data.reason))
+
+
+@router.post("/host-suggestions/{run_id}/undo")
+def undo_host_suggestions(request, run_id: UUID):
+    run = get_object_or_404(
+        HostSuggestionRun.objects.select_related("sheet__drawing"), id=run_id
+    )
+    return _handle(lambda: host_suggestions.undo_last(run))

@@ -27,7 +27,7 @@ from core.models import (
     WallRun,
     is_counted_entity,
 )
-from core.services import wall_geometry
+from core.services import opening_geometry, wall_geometry
 from core.services.boq import annotated_items
 
 QTY = Decimal("0.001")
@@ -232,6 +232,52 @@ def create_wall_run(
 
 
 @transaction.atomic
+def create_wall_run_from_points(
+    sheet: Sheet,
+    points,
+    *,
+    label: str = "",
+    length_m=None,
+    height_m=None,
+    thickness_m=None,
+    confirmed: bool = True,
+    confirmed_by: str = "",
+    location_evidence: dict | None = None,
+    metadata: dict | None = None,
+) -> WallRun:
+    """Create a wall run from confirmed proposal points (no occurrence created).
+
+    Reuses the same validation and confirmation path as a manually traced
+    wall. The caller supplies location evidence (for example a vector
+    proposal snapshot); no live bill row is written.
+    """
+    require_wall_measurements()
+    parsed = _parse_points(points)
+    length = _parse_dimension(length_m, "length_m")
+    height = _parse_dimension(height_m, "height_m")
+    thickness = _parse_dimension(thickness_m, "thickness_m")
+    if thickness is None:
+        thickness = Decimal("0.100")
+    wall_run = WallRun.objects.create(
+        sheet=sheet,
+        source_entity=None,
+        label=(label or "").strip()[:100],
+        points=parsed,
+        sheet_revision=sheet.revision,
+        drawing_sha256=sheet.drawing.sha256,
+        location_evidence=dict(location_evidence or {}),
+        length_m=length,
+        height_m=height,
+        thickness_m=thickness,
+        status=WallRun.Status.DRAFT,
+        metadata=dict(metadata or {}),
+    )
+    if confirmed:
+        return confirm_wall_run(wall_run, confirmed_by=confirmed_by)
+    return wall_run
+
+
+@transaction.atomic
 def confirm_wall_run(wall_run: WallRun, *, confirmed_by: str = "") -> WallRun:
     require_wall_measurements()
     if wall_run.status == WallRun.Status.CONFIRMED:
@@ -249,7 +295,14 @@ def confirm_wall_run(wall_run: WallRun, *, confirmed_by: str = "") -> WallRun:
     grid_rows = _grid_rows([entity] if entity is not None else [])
     wall_run.sheet_revision = sheet.revision
     wall_run.drawing_sha256 = sheet.drawing.sha256
-    wall_run.location_evidence = _location_evidence(sheet, entity, points, grid_rows)
+    base_evidence = _location_evidence(sheet, entity, points, grid_rows)
+    if entity is None and isinstance(wall_run.location_evidence, dict) and wall_run.location_evidence:
+        # Preserve proposal evidence (primitive ids, gaps, grid/sheet refs).
+        merged = {**base_evidence, **wall_run.location_evidence}
+        merged["points"] = points
+        wall_run.location_evidence = merged
+    else:
+        wall_run.location_evidence = base_evidence
     wall_run.status = WallRun.Status.CONFIRMED
     wall_run.confirmed_at = timezone.now()
     wall_run.confirmed_by = (confirmed_by or "").strip()[:120]
@@ -294,25 +347,36 @@ def _nearest_on_polyline(points, width_pt, height_pt, x_pt, y_pt):
 
 
 @transaction.atomic
-def host_opening(
+def upsert_opening_host(
     wall_run: WallRun,
-    opening_entity_id,
+    entity: Entity,
     *,
     affects_faces=None,
+    extra_evidence: dict | None = None,
 ) -> OpeningHost:
+    """Create or update the host relationship for one opening and wall run.
+
+    Reused by the manual hosting endpoint and Stage 4B suggestion
+    confirmation. Hosting never creates an occurrence or writes a bill row.
+    Geometry snapshots and evidence versions are stored for stale detection.
+    """
     require_wall_measurements()
     if wall_run.status != WallRun.Status.CONFIRMED:
         raise MeasurementError("Confirm the wall run before hosting openings.")
     sheet = wall_run.sheet
-    entity = (
-        Entity.objects.select_related("entity_type", "sheet__drawing__project")
-        .filter(id=opening_entity_id)
-        .first()
-    )
-    if entity is None:
-        raise MeasurementError("The opening occurrence was not found.", status=404)
     if entity.sheet_id != wall_run.sheet_id:
         raise MeasurementError("An opening must be on the same sheet as its wall run.")
+    if entity.sheet.drawing.project_id != sheet.drawing.project_id:
+        raise MeasurementError("The opening and wall run belong to different projects.")
+    if wall_run.sheet_revision != sheet.revision:
+        raise MeasurementError(
+            "The wall run was confirmed against a different sheet revision. Reconfirm it before hosting.",
+            status=409,
+        )
+    if wall_run.sheet.floor != sheet.floor:
+        raise MeasurementError("The wall run and opening are on different floors.")
+    if isinstance(wall_run.metadata, dict) and wall_run.metadata.get("superseded_by_split"):
+        raise MeasurementError("This wall run was superseded by a split.", status=409)
     if entity.entity_type.category not in (
         EntityType.Category.DOOR,
         EntityType.Category.WINDOW,
@@ -332,6 +396,12 @@ def host_opening(
         raise MeasurementError("The opening has no location on the sheet.")
     nearest = _nearest_on_polyline(wall_run.points, width_pt, height_pt, cx, cy)
     grid_rows = _grid_rows([entity])
+    snapshot = opening_geometry.opening_geometry_snapshot(entity, sheet)
+    fingerprint = opening_geometry.opening_geometry_fingerprint(entity, sheet)
+    wall_fingerprint = opening_geometry.wall_geometry_fingerprint(wall_run)
+    version = opening_geometry.evidence_version(
+        fingerprint, wall_fingerprint, opening_geometry.EVIDENCE_VERSION
+    )
     evidence = {
         "sheet_id": str(sheet.id),
         "drawing_sha256": sheet.drawing.sha256,
@@ -349,24 +419,61 @@ def host_opening(
         "nearest_on_wall": nearest,
         "grid_reference": (grid_rows.get(str(entity.id)) or {}).get("grid_text", ""),
         "attributes_snapshot": entity.attributes or {},
+        "geometry_fingerprint": fingerprint,
+        "wall_geometry_fingerprint": wall_fingerprint,
+        "evidence_version": version,
     }
+    if extra_evidence:
+        evidence.update(extra_evidence)
     faces = list(affects_faces) if affects_faces is not None else ["a", "b"]
     allowed = {"a", "b", "both"}
     if not faces or any(face not in allowed for face in faces):
         raise MeasurementError("affects_faces must be a non-empty list of 'a', 'b' or 'both'.")
-    host, _created = OpeningHost.objects.update_or_create(
-        wall_run=wall_run,
-        occurrence_id=entity.id,
-        defaults={
-            "opening_entity": entity,
-            "opening_category": entity.entity_type.category,
-            "opening_tag": entity.tag,
-            "sheet_revision": sheet.revision,
-            "location_evidence": evidence,
-            "affects_faces": faces,
-        },
-    )
+    existing = OpeningHost.objects.filter(
+        wall_run=wall_run, occurrence_id=entity.id
+    ).first()
+    defaults = {
+        "opening_entity": entity,
+        "opening_category": entity.entity_type.category,
+        "opening_tag": entity.tag,
+        "sheet_revision": sheet.revision,
+        "location_evidence": evidence,
+        "affects_faces": faces,
+        "status": OpeningHost.Status.ACTIVE,
+        "evidence_version": version,
+        "geometry_snapshot": snapshot,
+        "stale_reason": "",
+        "approval": {},
+    }
+    if existing is None:
+        host = OpeningHost.objects.create(
+            wall_run=wall_run, occurrence_id=entity.id, **defaults
+        )
+    else:
+        for field, value in defaults.items():
+            setattr(existing, field, value)
+        existing.save()
+        host = existing
     return host
+
+
+@transaction.atomic
+def host_opening(
+    wall_run: WallRun,
+    opening_entity_id,
+    *,
+    affects_faces=None,
+) -> OpeningHost:
+    require_wall_measurements()
+    sheet = wall_run.sheet
+    entity = (
+        Entity.objects.select_related("entity_type", "sheet__drawing__project")
+        .filter(id=opening_entity_id)
+        .first()
+    )
+    if entity is None:
+        raise MeasurementError("The opening occurrence was not found.", status=404)
+    return upsert_opening_host(wall_run, entity, affects_faces=affects_faces)
 
 
 def opening_host_payload(host: OpeningHost) -> dict:
@@ -388,6 +495,19 @@ def opening_host_payload(host: OpeningHost) -> dict:
         "grid_reference": (live or {}).get("grid_text", "") if live else host.location_evidence.get("grid_reference", ""),
         "sheet_revision": host.sheet_revision,
         "location_evidence": host.location_evidence,
+        "resolution_status": (
+            "pending_split_resolution"
+            if isinstance(host.location_evidence, dict)
+            and isinstance(host.location_evidence.get("split_resolution"), dict)
+            and host.location_evidence["split_resolution"].get("status") == "pending"
+            else ("stale_invalidated" if host.status == OpeningHost.Status.STALE else "resolved")
+        ),
+        "status": host.status,
+        "stale": host.status == OpeningHost.Status.STALE,
+        "stale_reason": host.stale_reason,
+        "evidence_version": host.evidence_version,
+        "geometry_snapshot": host.geometry_snapshot,
+        "approval": host.approval or {},
         "affects_faces": host.affects_faces or [],
         "attributes": (entity.attributes if entity is not None else host.location_evidence.get("attributes_snapshot", {})) or {},
     }
@@ -436,6 +556,8 @@ def _draft_measurement(wall_run: WallRun, hosts: list[OpeningHost]) -> dict:
             if face_id in (host.affects_faces or []) or "both" in (host.affects_faces or [])
         ]
         deductions = []
+        approved_total = Decimal("0.00")
+        stale_count = 0
         for host in face_hosts:
             width, opening_height = _opening_dims(host)
             area = (
@@ -443,6 +565,18 @@ def _draft_measurement(wall_run: WallRun, hosts: list[OpeningHost]) -> dict:
                 if width is not None and opening_height is not None
                 else None
             )
+            stale = host.status == OpeningHost.Status.STALE or bool(host.stale_reason)
+            if stale:
+                stale_count += 1
+            approval = host.approval or {}
+            approved = (
+                bool(approval.get("approved"))
+                and not stale
+                and host.status == OpeningHost.Status.ACTIVE
+                and host.opening_entity_id is not None
+            )
+            if approved and area is not None:
+                approved_total += area
             deductions.append(
                 {
                     "host_id": str(host.id),
@@ -452,19 +586,32 @@ def _draft_measurement(wall_run: WallRun, hosts: list[OpeningHost]) -> dict:
                     "width_m": f"{width:.3f}" if width is not None else None,
                     "height_m": f"{opening_height:.3f}" if opening_height is not None else None,
                     "area_m2": f"{area:.2f}" if area is not None else None,
-                    "status": "pending_approval",
-                    "approved": False,
+                    "status": (
+                        "stale_invalidated"
+                        if stale
+                        else ("approved" if approved else "pending_approval")
+                    ),
+                    "approved": approved,
+                    "stale": stale,
+                    "stale_reason": host.stale_reason,
+                    "evidence_version": host.evidence_version,
+                    "approval": approval,
                 }
             )
-        approved_total = Decimal("0.00")
-        net = gross
+        net = (gross - approved_total).quantize(AREA, rounding=ROUND_HALF_UP) if gross is not None else None
+        face_status = (
+            "stale_host_requires_review"
+            if stale_count
+            else ("draft_pending_deduction_approval" if gross is not None else "pending_dimensions")
+        )
         faces.append(
             {
                 "face_id": face_id,
                 "gross_area_m2": f"{gross:.2f}" if gross is not None else None,
                 "approved_deduction_m2": f"{approved_total:.2f}",
                 "net_area_m2": f"{net:.2f}" if net is not None else None,
-                "status": "draft_pending_deduction_approval" if gross is not None else "pending_dimensions",
+                "status": face_status,
+                "stale_hosts": stale_count,
                 "deductions": deductions,
             }
         )
@@ -476,7 +623,7 @@ def _draft_measurement(wall_run: WallRun, hosts: list[OpeningHost]) -> dict:
         "thickness_m": f"{wall_run.thickness_m:.3f}",
         "gross_area_per_face_m2": f"{gross:.2f}" if gross is not None else None,
         "faces": faces,
-        "note": "Draft measurement only. Opening deductions stay pending until an explicit approval; no live BOQ row is written. Measured areas are Decimal square metres and stay outside integer COUNTIFS.",
+        "note": "Draft measurement only. Opening deductions stay pending until an explicit approval; stale hosts invalidate their draft deductions and approvals. No live BOQ row is written. Measured areas are Decimal square metres and stay outside integer COUNTIFS.",
     }
 
 
@@ -484,7 +631,9 @@ def wall_breakdown(wall_run: WallRun) -> dict:
     require_wall_measurements()
     sheet = wall_run.sheet
     hosts = list(
-        wall_run.opening_hosts.select_related("opening_entity__entity_type", "opening_entity__sheet").order_by("created_at", "id")
+        wall_run.opening_hosts.exclude(status=OpeningHost.Status.DETACHED)
+        .select_related("opening_entity__entity_type", "opening_entity__sheet")
+        .order_by("created_at", "id")
     )
     grid_rows = _grid_rows(
         [wall_run.source_entity] + [host.opening_entity for host in hosts if host.opening_entity is not None]
@@ -592,28 +741,104 @@ def split_wall_run(wall_run: WallRun, *, fraction=0.5) -> list[WallRun]:
             split_from=wall_run,
         )
         parts.append(part)
+    # The split point is shared by both children; an opening whose footprint
+    # contains it cannot be assigned silently to one side.
+    split_point_norm = left_points[-1] if left_points else right_points[0]
+    pending_resolutions = []
     # Reassign hosted openings to the nearest part without creating occurrences.
-    for host in wall_run.opening_hosts.select_related("opening_entity__entity_type").all():
+    for host in wall_run.opening_hosts.exclude(status=OpeningHost.Status.DETACHED).select_related("opening_entity__entity_type").all():
         entity = host.opening_entity
-        if entity is not None and entity.bbox and len(entity.bbox) == 4:
-            cx = (entity.bbox[0] + entity.bbox[2]) / 2 * width_pt
-            cy = (entity.bbox[1] + entity.bbox[3]) / 2 * height_pt
+        intersects_split = False
+        if entity is not None and entity.entity_type.category in (
+            EntityType.Category.DOOR,
+            EntityType.Category.WINDOW,
+            EntityType.Category.OPENING,
+        ):
+            ev = opening_geometry.opening_evidence_payload(entity, sheet)
+            footprint = None
+            if ev.get("span"):
+                xs = [p[0] for p in ev["span"]]
+                ys = [p[1] for p in ev["span"]]
+                footprint = [min(xs), min(ys), max(xs), max(ys)]
+            elif ev.get("bbox") and len(ev["bbox"]) == 4:
+                footprint = [float(v) for v in ev["bbox"]]
+            elif ev.get("x") is not None and ev.get("y") is not None:
+                footprint = [ev["x"], ev["y"], ev["x"], ev["y"]]
+            if footprint is not None:
+                intersects_split = (
+                    footprint[0] - 1e-4 <= split_point_norm[0] <= footprint[2] + 1e-4
+                    and footprint[1] - 1e-4 <= split_point_norm[1] <= footprint[3] + 1e-4
+                )
+                cx = ((footprint[0] + footprint[2]) / 2) * width_pt
+                cy = ((footprint[1] + footprint[3]) / 2) * height_pt
+            elif entity.x is not None and entity.y is not None:
+                cx, cy = entity.x * width_pt, entity.y * height_pt
+            else:
+                intersects_split = True
+                cx, cy = None, None
+        elif entity is not None and entity.bbox and len(entity.bbox) == 4:
+            bx0, by0, bx1, by1 = [float(v) for v in entity.bbox]
+            intersects_split = bx0 <= split_point_norm[0] <= bx1 and by0 <= split_point_norm[1] <= by1
+            cx = (bx0 + bx1) / 2 * width_pt
+            cy = (by0 + by1) / 2 * height_pt
         elif entity is not None and entity.x is not None and entity.y is not None:
             cx, cy = entity.x * width_pt, entity.y * height_pt
         else:
-            cx, cy = (wall_run.location_evidence or {}).get("bbox", [0, 0, 0, 0])[0] * width_pt, 0.0
-        distances = [
-            _nearest_on_polyline(part.points, width_pt, height_pt, cx, cy)["distance_pt"] or 0.0
-            for part in parts
-        ]
+            # The occurrence was deleted; keep the relationship and queue it
+            # for resolution rather than guessing a location.
+            intersects_split = True
+            cx, cy = None, None
+        if cx is None or cy is None:
+            distances = [0.0, 0.0]
+        else:
+            distances = [
+                _nearest_on_polyline(part.points, width_pt, height_pt, cx, cy)["distance_pt"] or 0.0
+                for part in parts
+            ]
         target = parts[0] if distances[0] <= distances[1] else parts[1]
         evidence = dict(host.location_evidence or {})
         evidence["wall_run_id"] = str(target.id)
-        evidence["nearest_on_wall"] = _nearest_on_polyline(target.points, width_pt, height_pt, cx, cy)
+        if cx is not None and cy is not None:
+            evidence["nearest_on_wall"] = _nearest_on_polyline(target.points, width_pt, height_pt, cx, cy)
+        if intersects_split or cx is None:
+            resolution = {
+                "status": "pending",
+                "reason": "split_intersects_opening" if intersects_split else "opening_location_missing",
+                "parent_wall_run_id": str(wall_run.id),
+                "candidate_part_ids": [str(part.id) for part in parts],
+                "split_point": [round(float(split_point_norm[0]), 6), round(float(split_point_norm[1]), 6)],
+                "occurrence_id": str(host.occurrence_id),
+            }
+            evidence["split_resolution"] = resolution
+            pending_resolutions.append(resolution)
+        else:
+            evidence.pop("split_resolution", None)
         host.wall_run = target
         host.location_evidence = evidence
-        host.save(update_fields=["wall_run", "location_evidence", "updated_at"])
-    wall_run.metadata = {**(wall_run.metadata or {}), "split_into": [str(part.id) for part in parts]}
+        if entity is not None:
+            snapshot = opening_geometry.opening_geometry_snapshot(entity, sheet)
+            fingerprint = opening_geometry.opening_geometry_fingerprint(entity, sheet)
+            host.evidence_version = opening_geometry.evidence_version(
+                fingerprint,
+                opening_geometry.wall_geometry_fingerprint(target),
+                opening_geometry.EVIDENCE_VERSION,
+            )
+            host.geometry_snapshot = snapshot
+        host.save(
+            update_fields=[
+                "wall_run",
+                "location_evidence",
+                "evidence_version",
+                "geometry_snapshot",
+                "updated_at",
+            ]
+        )
+    wall_run.metadata = {
+        **(wall_run.metadata or {}),
+        "split_into": [str(part.id) for part in parts],
+        "superseded_by_split": True,
+        "pending_host_resolutions": pending_resolutions,
+    }
     wall_run.save(update_fields=["metadata", "updated_at"])
     return parts
 
