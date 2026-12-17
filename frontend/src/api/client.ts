@@ -59,7 +59,10 @@ import type {
   ReviewWorkspace,
   SheetCoverage,
   CoverageRegion,
+  OpeningHostPayload,
   SheetPatch,
+  WallBreakdownPayload,
+  WallRunPayload,
   SheetReferences,
   SheetGrids,
   SplitEntityResponse,
@@ -68,6 +71,7 @@ import type {
   ItemSummary,
   Project,
   Sheet,
+  SheetScopePreview,
 } from './types'
 
 export class ApiError extends Error {
@@ -148,6 +152,10 @@ export const api = {
 
   updateSheet: (sheetId: string, body: SheetPatch) =>
     request<Sheet>(`/sheets/${sheetId}`, jsonBody('PATCH', body)),
+  getSheetScopePreview: (sheetId: string, countsTowardQuantities: boolean) =>
+    request<SheetScopePreview>(
+      `/sheets/${sheetId}/scope-preview?counts_toward_quantities=${countsTowardQuantities ? 'true' : 'false'}`,
+    ),
 
   listEntityTypes: () => request<EntityType[]>('/entity-types'),
   createEntityType: (body: { code: string; name: string; category: string; default_unit?: string }) =>
@@ -165,6 +173,20 @@ export const api = {
   deleteEntity: (entityId: string) =>
     request<{ detail: string }>(`/entities/${entityId}`, { method: 'DELETE' }),
 
+  day4Status: () =>
+    request<{ wall_measurements_enabled: boolean; typed_boq_links_enabled: boolean; pdfium_vector_extractor_enabled: boolean }>(
+      '/day4/status',
+    ),
+  listWallRuns: (sheetId: string) =>
+    request<{ sheet_id: string; wall_runs: WallRunPayload[] }>(`/sheets/${sheetId}/wall-runs`),
+  createWallRun: (sheetId: string, body: Record<string, unknown>) =>
+    request<WallRunPayload>(`/sheets/${sheetId}/wall-runs`, jsonBody('POST', body)),
+  confirmWallRun: (wallRunId: string, body: { confirmed_by?: string }) =>
+    request<WallRunPayload>(`/wall-runs/${wallRunId}/confirm`, jsonBody('POST', body)),
+  hostOpening: (wallRunId: string, body: { opening_entity_id: string; affects_faces?: string[] }) =>
+    request<OpeningHostPayload>(`/wall-runs/${wallRunId}/openings`, jsonBody('POST', body)),
+  wallBreakdown: (wallRunId: string) =>
+    request<WallBreakdownPayload>(`/wall-runs/${wallRunId}/breakdown`),
   getBoq: (projectId: string) => request<BOQ>(`/projects/${projectId}/boq`),
   createSection: (projectId: string, body: { code?: string; title: string; sort_order?: number }) =>
     request(`/projects/${projectId}/sections`, jsonBody('POST', body)),

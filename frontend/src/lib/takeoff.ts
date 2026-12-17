@@ -9,6 +9,7 @@ import type {
   BreakdownOccurrence,
   Entity,
   EntityAttribute,
+  EntityPatch,
   ItemBreakdown,
   ItemReferenceSummary,
 } from '../api/types'
@@ -326,6 +327,14 @@ export function clampUnit(value: number): number {
   return Math.min(1, Math.max(0, round6(value)))
 }
 
+/** Arrow-key deltas in stored PDF coordinates (y up): ArrowUp increases y. */
+export const MARKER_ARROWS: Record<string, [number, number]> = {
+  ArrowLeft: [-1, 0],
+  ArrowRight: [1, 0],
+  ArrowUp: [0, 1],
+  ArrowDown: [0, -1],
+}
+
 export function nudgePoint(
   x: number,
   y: number,
@@ -333,6 +342,39 @@ export function nudgePoint(
   dy: number,
 ): { x: number; y: number } {
   return { x: clampUnit(x + dx), y: clampUnit(y + dy) }
+}
+
+/** Translate a normalised box by a marker delta, clamping to the page. */
+export function translateBox(box: number[], dx: number, dy: number): number[] | null {
+  if (!Array.isArray(box) || box.length !== 4) return null
+  const [x0, y0, x1, y1] = box.map(Number)
+  if (![x0, y0, x1, y1].every(Number.isFinite)) return null
+  const moved = [clampUnit(x0 + dx), clampUnit(y0 + dy), clampUnit(x1 + dx), clampUnit(y1 + dy)]
+  return moved[2] > moved[0] && moved[3] > moved[1] ? moved : null
+}
+
+/**
+ * Patch for moving a marker: the point moves and any stored bounding box is
+ * translated by the same delta so marker and symbol geometry never drift apart.
+ */
+export function movedEntityPatch(
+  entity: Pick<Entity, 'bbox' | 'x' | 'y'> | null | undefined,
+  point: { x: number; y: number },
+): EntityPatch {
+  const patch: EntityPatch = { x: point.x, y: point.y }
+  if (
+    entity &&
+    entity.x !== null &&
+    entity.y !== null &&
+    entity.x !== undefined &&
+    entity.y !== undefined &&
+    Array.isArray(entity.bbox) &&
+    entity.bbox.length === 4
+  ) {
+    const bbox = translateBox(entity.bbox, point.x - entity.x, point.y - entity.y)
+    if (bbox) patch.bbox = bbox
+  }
+  return patch
 }
 
 /** The occurrence's bbox, or a small default box around its point. */

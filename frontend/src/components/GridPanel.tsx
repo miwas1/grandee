@@ -123,8 +123,18 @@ export function GridPanel({ grid, tool, onToolChange }: { grid: GridWorkspace; t
         ) : null}
         {!grid.loading && !grid.error && liveAxes === 0 && grid.systems.length === 0 ? (
           <div className="inspector-section grid-empty">
-            <strong>No grid on this sheet yet.</strong>
-            <span>Detect grids, or draw an axis yourself with Add axis.</span>
+            <strong>{run?.status === 'failed' ? 'Automatic grid detection failed.' : 'No grid on this sheet yet.'}</strong>
+            <span>
+              Manual reference correction: draw the grid axes yourself and type their labels. Entity references
+              recompute as soon as the axes exist.
+            </span>
+            <button
+              type="button"
+              className={`btn btn-sm${tool === 'axis' ? ' btn-primary' : ''}`}
+              onClick={() => onToolChange(tool === 'axis' ? 'select' : 'axis')}
+            >
+              Draw a manual axis <kbd>A</kbd>
+            </button>
           </div>
         ) : null}
 

@@ -28,6 +28,8 @@ import {
   gridReferences,
   knownAttributeRows,
   mergeTargets,
+  MARKER_ARROWS,
+  movedEntityPatch,
   nudgePoint,
   occurrenceFocusBox,
   originLabel,
@@ -493,5 +495,27 @@ describe('bill row helpers', () => {
     expect(rowIsEmpty(item({ linked_count: 0, rate: '12.00' }))).toBe(false)
     expect(rowIsEmpty(item({ linked_count: 0, override_quantity: '2.000' }))).toBe(false)
     expect(rowIsEmpty(item({ linked_count: 0, quantity_adjustment: '1.000' }))).toBe(false)
+  })
+})
+
+describe('marker nudging keeps bounding geometry synchronised', () => {
+  it('maps ArrowUp to increasing PDF y and ArrowDown to decreasing y', () => {
+    expect(MARKER_ARROWS.ArrowUp).toEqual([0, 1])
+    expect(MARKER_ARROWS.ArrowDown).toEqual([0, -1])
+  })
+
+  it('translates the stored bbox by the same delta as the marker point', () => {
+    const entity = { x: 0.4, y: 0.3, bbox: [0.38, 0.28, 0.42, 0.32] }
+    const patch = movedEntityPatch(entity, { x: 0.4, y: 0.31 })
+    expect(patch.x).toBe(0.4)
+    expect(patch.y).toBe(0.31)
+    expect(patch.bbox?.[0]).toBeCloseTo(0.38, 6)
+    expect(patch.bbox?.[1]).toBeCloseTo(0.29, 6)
+    expect(patch.bbox?.[2]).toBeCloseTo(0.42, 6)
+    expect(patch.bbox?.[3]).toBeCloseTo(0.33, 6)
+  })
+
+  it('leaves explicit geometry alone when the entity has no bbox', () => {
+    expect(movedEntityPatch({ x: 0.4, y: 0.3, bbox: [] }, { x: 0.5, y: 0.5 })).toEqual({ x: 0.5, y: 0.5 })
   })
 })

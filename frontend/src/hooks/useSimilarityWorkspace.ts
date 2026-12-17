@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 
 import { api } from '../api/client'
-import { queryKeys, useInvalidateWorkspace } from '../api/queries'
+import { queryKeys, useInvalidateTakeoff } from '../api/queries'
 import type {
   DecisionAction,
   DecisionPlan,
@@ -55,7 +55,7 @@ export function useSimilarityWorkspace(
   notify: (message: string, kind?: ToastKind) => void,
 ) {
   const queryClient = useQueryClient()
-  const invalidateWorkspace = useInvalidateWorkspace(projectId)
+  const invalidateWorkspace = useInvalidateTakeoff(projectId)
   const [panelOpen, setPanelOpenState] = useState(false)
   const [tool, setTool] = useState<SimilarityTool>('none')
   const [selection, setSelection] = useState<SymbolSelection | null>(null)
@@ -124,6 +124,9 @@ export function useSimilarityWorkspace(
   const setPanelOpen = useCallback((open: boolean) => {
     setPanelOpenState(open)
     if (!open) {
+      // Closing the panel cancels the in-flight advance loop.
+      loopToken.current += 1
+      setRunning(false)
       setTool('none')
       setPending(null)
     }
@@ -468,6 +471,8 @@ export function useSimilarityWorkspace(
   /** Open the panel ready to search for occurrences like ``entity``. */
   const startFromEntity = useCallback(
     async (entity: Entity, nextScope: SearchScope = 'sheet') => {
+      loopToken.current += 1
+      setRunning(false)
       setPanelOpenState(true)
       setScope(nextScope)
       setSearch(null)
@@ -478,6 +483,8 @@ export function useSimilarityWorkspace(
 
   const startFromCandidate = useCallback(
     (runId: string, targetSheetId: string, candidate: DetectionCandidate) => {
+      loopToken.current += 1
+      setRunning(false)
       setPanelOpenState(true)
       setSearch(null)
       selectCandidate(runId, targetSheetId, candidate)

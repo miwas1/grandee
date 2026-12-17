@@ -98,7 +98,11 @@ function SheetThumbnail({
       <span className="thumb-caption">
         <span className="thumb-number">{sheet.sheet_number || `p${sheet.page_number}`}</span>
         <span className="thumb-count">
-          {sheet.entity_count > 0 ? `${sheet.entity_count} mk` : '—'}
+          {sheet.counts_toward_quantities
+            ? sheet.entity_count > 0
+              ? `${sheet.entity_count} mk`
+              : '—'
+            : 'Excluded'}
         </span>
       </span>
     </button>

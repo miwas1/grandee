@@ -15,7 +15,34 @@ export interface Sheet {
   linked_count: number
   /** False for reference or duplicate views: excluded from quantities. */
   counts_toward_quantities: boolean
+  updated_at?: string
   affected_item_ids?: string[]
+  affected_items?: SheetScopeImpactRow[]
+}
+
+export interface SheetScopeImpactRow {
+  item_id: string
+  code: string
+  description: string
+  unit: string
+  linked_before: number
+  linked_after: number
+  effective_before: string
+  effective_after: string
+  amount_before: string | null
+  amount_after: string | null
+  amount_delta: string | null
+  overridden: boolean
+  will_invalidate_verification: boolean
+}
+
+export interface SheetScopePreview {
+  sheet_id: string
+  sheet_label: string
+  current: boolean
+  proposed: boolean
+  affected_item_ids: string[]
+  items: SheetScopeImpactRow[]
 }
 
 export interface Drawing {
@@ -965,6 +992,8 @@ export interface DecisionPlan {
     unlinked_new: number
   }
   items: QuantityImpact[]
+  /** Server-computed Decimal sum of amount_delta; null when any row has no rate. */
+  net_amount_delta: string | null
   applied?: boolean
   negatives_added?: number
   created_entity_ids?: string[]
@@ -1275,6 +1304,7 @@ export interface SheetPatch {
   floor?: string
   rotation?: number
   counts_toward_quantities?: boolean
+  updated_at?: string
 }
 
 // ---------------------------------------------------------------------------
@@ -1529,4 +1559,64 @@ export interface AnalysisDismissResult {
 
 export interface AnalysisRegionUpdateResult extends AnalysisRegion {
   affected_item_ids: string[]
+}
+
+
+// ---------------------------------------------------------------------------
+// Day 4 feature-flagged wall measurements
+// ---------------------------------------------------------------------------
+export interface WallRunPayload {
+  id: string
+  sheet_id: string
+  source_entity_id: string | null
+  label: string
+  reference: string
+  points: number[][]
+  sheet_revision: string
+  current_sheet_revision: string
+  sheet_revision_changed: boolean
+  grid_reference: string
+  length_m: string | null
+  height_m: string | null
+  thickness_m: string
+  status: 'draft' | 'confirmed'
+  confirmed_at: string | null
+  confirmed_by: string
+}
+
+export interface OpeningHostPayload {
+  id: string
+  wall_run_id: string
+  occurrence_id: string
+  opening_entity_id: string | null
+  reference: string
+  category: string
+  tag: string
+  grid_reference: string
+  affects_faces: string[]
+}
+
+export interface WallBreakdownPayload {
+  wall_run: WallRunPayload
+  path: { points: number[][]; length_pt: number; bbox: number[] | null }
+  faces: { face_id: string; side: string; points: number[][]; offset_m: string | null; offset_pending_scale: boolean }[]
+  grid: { wall: { grid_text?: string; status?: string }; openings: Record<string, string> }
+  host_openings: OpeningHostPayload[]
+  opening_counts: { total_distinct: number; doors: number; windows: number; other: number; counted_per_face: boolean; note: string }
+  draft_measurement: {
+    status: string
+    length_m: string | null
+    height_m: string | null
+    thickness_m: string
+    gross_area_per_face_m2: string | null
+    faces: {
+      face_id: string
+      gross_area_m2: string | null
+      approved_deduction_m2: string
+      net_area_m2: string | null
+      status: string
+      deductions: { host_id: string; occurrence_id: string; category: string; reference: string; area_m2: string | null; status: string }[]
+    }[]
+    note: string
+  }
 }

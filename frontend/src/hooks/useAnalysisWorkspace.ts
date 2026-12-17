@@ -248,7 +248,7 @@ export function useAnalysisWorkspace(
 
   const openRun = useCallback(
     async (runId: string) => {
-      loopToken.current += 1
+      const token = ++loopToken.current
       loopRunRef.current = null
       setPolling(false)
       setActiveRunId(runId)
@@ -260,6 +260,7 @@ export function useAnalysisWorkspace(
       setFiltersState(EMPTY_FILTERS)
       try {
         const detail = await api.getAnalysisRun(runId)
+        if (token !== loopToken.current) return
         setRun(detail)
         runRef.current = detail
         if (runIsActive(detail.status)) {
@@ -269,11 +270,12 @@ export function useAnalysisWorkspace(
           setStep('results')
         }
       } catch (cause) {
+        if (token !== loopToken.current) return
         const message = messageOf(cause, 'The run could not be loaded.')
         setRunError(message)
         notify(message, 'error')
       } finally {
-        setRunLoading(false)
+        if (token === loopToken.current) setRunLoading(false)
       }
     },
     [notify, runLoop],

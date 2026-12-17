@@ -36,6 +36,7 @@ import {
   ConfirmDialog,
   EmptyState,
   ErrorBanner,
+  Modal,
   Spinner,
   ToastStack,
   type ToastKind,
@@ -46,7 +47,7 @@ import { useTakeoffWorkspace } from './hooks/useTakeoffWorkspace'
 import { handled } from './lib/async'
 import type { TraceKind } from './lib/references'
 import type { ReviewLocateTarget, SimilarityOpenRequest } from './lib/review'
-import { occurrenceFocusBox, rowNavigationTarget } from './lib/takeoff'
+import { movedEntityPatch, occurrenceFocusBox, rowNavigationTarget } from './lib/takeoff'
 
 const PROJECT_KEY = 'grandee.projectId'
 
@@ -71,6 +72,7 @@ export default function App() {
   const [findSimilarRequest, setFindSimilarRequest] = useState<SimilarityOpenRequest | null>(null)
   const [pendingDelete, setPendingDelete] = useState<Entity | null>(null)
   const [toasts, setToasts] = useState<ToastMessage[]>([])
+  const [exportBlockers, setExportBlockers] = useState<string[] | null>(null)
   const [uploading, setUploading] = useState(false)
   const [focusRequest, setFocusRequest] = useState(0)
   // Bill reference navigation: zoom request and the entity to select once its sheet opens.
@@ -267,22 +269,16 @@ export default function App() {
       const category = tool === 'door' ? 'door' : 'window'
       const type = entityTypes.find((row) => row.category === category)
       if (!type) throw new Error(`No ${category} classification is available.`)
-      if (hasGeneratedSections) {
-        // Add missing occurrence: verified, and auto-placed by generation
-        // grouping when no bill row is chosen.
-        return takeoff.createEntity(sheet.id, {
-          entity_type_id: type.id,
-          x: point.x,
-          y: point.y,
-          source: 'manual',
-          verification: 'verified',
-        })
-      }
+      // Once generated sections exist, a new occurrence is verified and
+      // auto-placed only when no bill row is selected; an explicitly selected
+      // row always wins.
       return takeoff.createEntity(sheet.id, {
         entity_type_id: type.id,
         x: point.x,
         y: point.y,
-        boq_item_id: selectedItemId,
+        source: 'manual',
+        ...(hasGeneratedSections ? { verification: 'verified' } : {}),
+        ...(selectedItemId ? { boq_item_id: selectedItemId } : {}),
       })
     },
     onSuccess: (entity) => {
@@ -548,6 +544,8 @@ export default function App() {
         return
       }
       if (typing || event.metaKey || event.ctrlKey || event.altKey) return
+      // A focused workspace panel owns its own single-letter shortcuts.
+      if (target?.closest('.similarity-panel, .grid-panel, .analysis-panel, .review-panel')) return
       // Day 3: R toggles Review (needs a sheet); A opens Analyse Drawings.
       // Neither fires while typing or while a dialog is open.
       if (event.key.toLowerCase() === 'r' && projectId && sheetId && !document.querySelector('[role="dialog"]')) {
@@ -595,6 +593,7 @@ export default function App() {
       notify('Reviewed workbook exported.', 'info')
     } catch (error) {
       if (error instanceof ApiError && error.reasons.length) {
+        setExportBlockers(error.reasons)
         notify(`Reviewed export blocked: ${error.reasons.join(' ')}`, 'error')
       } else {
         notify(errorMessage(error) ?? 'Reviewed export failed.', 'error')
@@ -733,9 +732,10 @@ export default function App() {
               onSelectEntity={handleSelectEntity}
               onCreateEntity={(point) => createEntityMutation.mutate(point)}
               onUpdateEntity={(entityId, patch) => handled(updateEntityMutation.mutateAsync({ entityId, patch }))}
-              onMoveEntity={(entityId, point) =>
-                updateEntityMutation.mutate({ entityId, patch: { x: point.x, y: point.y } })
-              }
+              onMoveEntity={(entityId, point) => {
+                const current = entities.find((row) => row.id === entityId) ?? null
+                updateEntityMutation.mutate({ entityId, patch: movedEntityPatch(current, point) })
+              }}
               onRequestDeleteEntity={setPendingDelete}
               onVerifyItem={(itemId) => void takeoff.verifyItem(itemId).catch(() => undefined)}
               onSelectItem={handleViewerSelectItem}
@@ -815,6 +815,26 @@ export default function App() {
           onCancel={() => setPendingDelete(null)}
           onConfirm={() => deleteEntityMutation.mutate(pendingDelete.id)}
         />
+      ) : null}
+
+      {exportBlockers ? (
+        <Modal
+          title="Reviewed export blocked"
+          description="Resolve every item below, then export the reviewed workbook again. The draft export remains available."
+          onClose={() => setExportBlockers(null)}
+          labelledBy="reviewed-export-blockers-title"
+        >
+          <ul>
+            {exportBlockers.map((reason, index) => (
+              <li key={index}>{reason}</li>
+            ))}
+          </ul>
+          <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+            <button type="button" className="btn btn-sm btn-primary" onClick={() => setExportBlockers(null)}>
+              Close
+            </button>
+          </div>
+        </Modal>
       ) : null}
 
       {projectQuery.isError ? (

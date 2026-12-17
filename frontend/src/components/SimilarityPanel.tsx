@@ -95,8 +95,15 @@ export function SimilarityPanel({
     if ((event.target as HTMLElement).closest('select, input, button.match-action')) return
     const index = shown.findIndex((row) => row.id === w.focusedId)
     const key = event.key
-    if (['ArrowRight', 'ArrowLeft', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(key)) {
+    // Gallery keys belong to Find Similar only: stop them reaching the app-level
+    // A/R shortcuts that would switch panels underneath the reviewer.
+    const consume = () => {
       event.preventDefault()
+      event.stopPropagation()
+      event.nativeEvent.stopImmediatePropagation?.()
+    }
+    if (['ArrowRight', 'ArrowLeft', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(key)) {
+      consume()
       const next = nextIndex(index, key, shown.length, GALLERY_COLUMNS)
       if (next >= 0) w.setFocusedId(shown[next].id)
       return
@@ -104,16 +111,16 @@ export function SimilarityPanel({
     const focused = index >= 0 ? shown[index] : null
     if (!focused) return
     if (key === ' ') {
-      event.preventDefault()
+      consume()
       w.toggleSelected(focused.id)
-    } else if (key.toLowerCase() === 'a' && focused.status !== 'accepted') {
-      event.preventDefault()
-      void w.requestDecision('accept', [focused.id])
-    } else if (key.toLowerCase() === 'r' && focused.status !== 'rejected') {
-      event.preventDefault()
-      void w.requestDecision('reject', [focused.id])
+    } else if (key.toLowerCase() === 'a') {
+      consume()
+      if (focused.status !== 'accepted') void w.requestDecision('accept', [focused.id])
+    } else if (key.toLowerCase() === 'r') {
+      consume()
+      if (focused.status !== 'rejected') void w.requestDecision('reject', [focused.id])
     } else if (key === 'Enter' || key.toLowerCase() === 'v') {
-      event.preventDefault()
+      consume()
       onView(focused)
     }
   }
@@ -714,7 +721,6 @@ function MatchCard({
 function DecisionDialog({ workspace, currency }: { workspace: SimilarityWorkspace; currency: string }) {
   const pending = workspace.pending!
   const plan = pending.plan
-  const net = plan.items.reduce((total, row) => total + (row.amount_delta ? Number(row.amount_delta) : 0), 0)
   return (
     <Modal title={pending.title} description={planSentence(plan)} onClose={() => workspace.setPending(null)} labelledBy="fs-decision-title">
       {plan.items.length ? (
@@ -746,7 +752,7 @@ function DecisionDialog({ workspace, currency }: { workspace: SimilarityWorkspac
             <tfoot>
               <tr>
                 <td colSpan={2}>Net change</td>
-                <td>{signedMoney(net.toFixed(2), currency)}</td>
+                <td>{signedMoney(plan.net_amount_delta, currency) ?? 'includes unpriced rows'}</td>
               </tr>
             </tfoot>
           ) : null}

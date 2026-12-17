@@ -35,6 +35,7 @@ import {
 } from '../lib/takeoff'
 import { EvidenceList } from './CorrectionBar'
 import { EntityReferenceCard } from './EntityReferenceCard'
+import { Day4WallPanel } from './Day4WallPanel'
 import { EditableCell, VerificationBadge } from './ui'
 
 interface EntityInspectorProps {
@@ -60,6 +61,8 @@ interface EntityInspectorProps {
   onSplit?: (entity: Entity, body: { parts?: number; bboxes?: number[][] }) => void
   busy?: boolean
   mergePickActive?: boolean
+  /** Day 4 feature-flagged wall panel (all sheet occurrences). */
+  sheetEntities?: Entity[]
 }
 
 export function EntityInspector({
@@ -83,6 +86,7 @@ export function EntityInspector({
   onSplit,
   busy = false,
   mergePickActive = false,
+  sheetEntities = [],
 }: EntityInspectorProps) {
   return (
     <aside className="inspector" aria-label="Selection properties">
@@ -116,6 +120,9 @@ export function EntityInspector({
             busy={busy}
             mergePickActive={mergePickActive}
           />
+        ) : null}
+        {entity && entity.category === 'wall' ? (
+          <Day4WallPanel entity={entity} sheet={sheet} entities={sheetEntities} />
         ) : null}
 
         {entity && onFindSimilar && ['door', 'window', 'other', 'opening'].includes(entity.category) ? (

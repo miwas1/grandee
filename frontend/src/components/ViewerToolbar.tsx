@@ -1,4 +1,5 @@
 import { useMutation } from '@tanstack/react-query'
+import { useState } from 'react'
 import {
   AppWindow,
   CheckCircle2,
@@ -20,11 +21,11 @@ import {
 } from 'lucide-react'
 
 import { api } from '../api/client'
-import { useInvalidateWorkspace } from '../api/queries'
-import type { Sheet, Tool } from '../api/types'
+import { useInvalidateTakeoff } from '../api/queries'
+import type { Sheet, SheetScopePreview, Tool } from '../api/types'
 import { formatPercent } from '../lib/coordinates'
 import { handled } from '../lib/async'
-import { EditableCell, type ToastKind } from './ui'
+import { EditableCell, Modal, type ToastKind } from './ui'
 
 export function ViewerToolbar({
   projectId,
@@ -81,19 +82,56 @@ export function ViewerToolbar({
   onToggleSimilarityPanel: () => void
   similarityCount: number
 }) {
-  const invalidate = useInvalidateWorkspace(projectId)
+  const invalidate = useInvalidateTakeoff(projectId)
+  const [scopePreview, setScopePreview] = useState<SheetScopePreview | null>(null)
+  const [scopeBusy, setScopeBusy] = useState(false)
   const index = sheets.findIndex((row) => row.id === sheet.id)
   const previous = index > 0 ? sheets[index - 1] : null
   const next = index >= 0 && index < sheets.length - 1 ? sheets[index + 1] : null
 
   const updateSheet = useMutation({
     mutationFn: (patch: Parameters<typeof api.updateSheet>[1]) => api.updateSheet(sheet.id, patch),
-    onSuccess: invalidate,
+    onSuccess: (updated) => invalidate(updated.affected_item_ids),
     onError: (cause) =>
       notify(cause instanceof Error ? cause.message : 'The sheet could not be updated.', 'error'),
   })
 
+  const previewScopeToggle = async () => {
+    const proposed = !sheet.counts_toward_quantities
+    setScopeBusy(true)
+    try {
+      setScopePreview(await api.getSheetScopePreview(sheet.id, proposed))
+    } catch (cause) {
+      notify(cause instanceof Error ? cause.message : 'The scope impact could not be loaded.', 'error')
+    } finally {
+      setScopeBusy(false)
+    }
+  }
+
+  const confirmScopeToggle = async () => {
+    if (!scopePreview) return
+    setScopeBusy(true)
+    try {
+      await updateSheet.mutateAsync({
+        counts_toward_quantities: scopePreview.proposed,
+        updated_at: sheet.updated_at,
+      })
+      notify(
+        scopePreview.proposed
+          ? `Sheet included in quantities. ${scopePreview.items.length} bill row(s) affected and unverified.`
+          : `Sheet excluded from quantities. ${scopePreview.items.length} bill row(s) affected and unverified.`,
+        'info',
+      )
+      setScopePreview(null)
+    } catch {
+      /* updateSheet reports the error */
+    } finally {
+      setScopeBusy(false)
+    }
+  }
+
   return (
+    <>
     <div className="viewer-toolbar">
       <div className="tool-group" aria-label="Sheet navigation">
         <button
@@ -151,6 +189,25 @@ export function ViewerToolbar({
           maxLength={100}
           onCommit={(floor) => handled(updateSheet.mutateAsync({ floor }))}
         />
+        <button
+          type="button"
+          className={`tool-btn${sheet.counts_toward_quantities ? '' : ' active'}`}
+          onClick={() => void previewScopeToggle()}
+          disabled={scopeBusy}
+          aria-pressed={!sheet.counts_toward_quantities}
+          aria-label={
+            sheet.counts_toward_quantities
+              ? 'Sheet counts toward quantities; exclude it'
+              : 'Sheet excluded from quantities; include it'
+          }
+          title={
+            sheet.counts_toward_quantities
+              ? 'This sheet counts toward quantities. Click to exclude it (preview affected rows first).'
+              : 'Excluded from quantities: occurrences stay as evidence but do not count. Click to include.'
+          }
+        >
+          {sheet.counts_toward_quantities ? 'Counts in quantities' : 'Excluded from quantities'}
+        </button>
       </div>
 
       <div className="topbar-sep" style={{ background: 'var(--line)', height: 22 }} />
@@ -291,5 +348,66 @@ export function ViewerToolbar({
         {index + 1}/{sheets.length}
       </span>
     </div>
+    {scopePreview ? (
+      <Modal
+        title={scopePreview.proposed ? 'Include sheet in quantities?' : 'Exclude sheet from quantities?'}
+        description={`${scopePreview.sheet_label}: occurrences stay linked as evidence, but excluded sheets never count toward bill quantities. Affected rows are unverified and must be re-approved.`}
+        onClose={() => setScopePreview(null)}
+        labelledBy="sheet-scope-title"
+      >
+        {scopePreview.items.length ? (
+          <table className="similarity-impact">
+            <caption>Affected bill rows (server Decimal values)</caption>
+            <thead>
+              <tr>
+                <th scope="col">Bill row</th>
+                <th scope="col">Quantity</th>
+                <th scope="col">Amount change</th>
+              </tr>
+            </thead>
+            <tbody>
+              {scopePreview.items.map((row) => (
+                <tr key={row.item_id}>
+                  <td>
+                    <strong>{row.code || '—'}</strong> {row.description}
+                    {row.overridden ? (
+                      <div className="entity-sub">
+                        Manual override in place; row will be flagged for review.
+                      </div>
+                    ) : null}
+                    {row.will_invalidate_verification ? (
+                      <div className="entity-sub">Clears this row’s approval.</div>
+                    ) : null}
+                  </td>
+                  <td>
+                    {row.effective_before} → {row.effective_after}{' '}
+                    <span className="entity-sub">
+                      ({row.linked_before} → {row.linked_after} linked)
+                    </span>
+                  </td>
+                  <td>{row.amount_delta ?? 'no rate'}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        ) : (
+          <p className="entity-sub">No bill rows are linked to this sheet.</p>
+        )}
+        <div className="modal-actions" style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
+          <button type="button" className="btn btn-sm" onClick={() => setScopePreview(null)}>
+            Cancel
+          </button>
+          <button
+            type="button"
+            className="btn btn-sm btn-primary"
+            onClick={() => void confirmScopeToggle()}
+            disabled={scopeBusy}
+          >
+            {scopePreview.proposed ? 'Include sheet' : 'Exclude sheet'}
+          </button>
+        </div>
+      </Modal>
+    ) : null}
+    </>
   )
 }

@@ -23,7 +23,7 @@ import { useSimilarityWorkspace } from '../hooks/useSimilarityWorkspace'
 import type { TakeoffWorkspace } from '../hooks/useTakeoffWorkspace'
 import { nudgeBox, visibleMatches } from '../lib/similarity'
 import { highlightAxes, type TraceKind } from '../lib/references'
-import { nudgePoint } from '../lib/takeoff'
+import { MARKER_ARROWS, nudgePoint } from '../lib/takeoff'
 import type {
   ReviewLocateTarget,
   ReviewOverlayTarget,
@@ -414,12 +414,9 @@ export function DrawingViewer({
     ) {
       return
     }
-    const arrows: Record<string, [number, number]> = {
-      ArrowLeft: [-1, 0],
-      ArrowRight: [1, 0],
-      ArrowUp: [0, -1],
-      ArrowDown: [0, 1],
-    }
+    // Stored marker coordinates follow PDF user space (y up), so ArrowUp
+    // increases y; the similarity box handler below works in screen vectors.
+    const arrows = MARKER_ARROWS
     const onKeyDown = (event: KeyboardEvent) => {
       if (document.querySelector('[role="dialog"]')) return
       const target = event.target as HTMLElement | null
@@ -880,6 +877,7 @@ export function DrawingViewer({
           onSplit={(row, body) => void takeoff.splitEntity(row.id, body).catch(() => undefined)}
           busy={takeoff.busy}
           mergePickActive={Boolean(activeMerge)}
+          sheetEntities={entities}
         />
         )}
           </div>
