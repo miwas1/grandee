@@ -301,7 +301,10 @@ export function defaultSetup(options: AnalysisOptions): AnalysisSetup {
     detectors: [...options.default_detectors],
     minScore: options.min_score_default,
     aiAssisted: false,
-    autoApply: options.auto_apply_default,
+    // Day 6 (D2): a first analysis stops at review in the UI. Real drawings
+    // produced dozens of false or split detections; applying them unseen
+    // linked them to bill rows. The QS can still opt in per run.
+    autoApply: false,
     generateBoq: options.generate_boq_default,
   }
 }

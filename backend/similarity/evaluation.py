@@ -191,9 +191,8 @@ def run_case(runtime: Runtime, case: dict, dump_dir: Path | None = None) -> dict
         timing["verify"] += t4 - t3
         timing["warm_verify"] += t5 - t4
         truth = [{**obj, "document": document, "page": page_number} for obj in target.get("objects", [])]
-        seed_specs = [example_spec, *case.get("extra_examples", [])]
         truth, matches, seed_truth_removed, seed_matches_removed = exclude_seed_from_page(
-            truth, matches, seed_specs, document, page_number
+            truth, matches, [example_spec], document, page_number
         )
         all_truth.extend(truth)
         tagged = [_tag(m, document, page_number) for m in matches]

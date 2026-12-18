@@ -186,6 +186,15 @@ class EnsembleDetector(BaseDetector):
                 )
             )
 
+        if region is not None and region.page_format in ("vector", "hybrid"):
+            from django.conf import settings
+            from .window_assemblies import consolidate_window_lights
+
+            if opts.get("group_window_lights", getattr(settings, "GRANDEE_GROUP_WINDOW_LIGHTS", False)):
+                original_count = len(output_candidates)
+                output_candidates = consolidate_window_lights(region, output_candidates)
+                diagnostics["window_components_consolidated"] = original_count - len(output_candidates)
+
         return DetectorOutput(
             detector_key=self.key,
             algorithm_version=self.version,

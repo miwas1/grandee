@@ -204,7 +204,7 @@ class FirstRunTests(AnalysisTestBase):
                 {
                     "sheet_ids": [self.sheet["id"]],
                     "categories": ["door", "window"],
-                    "generate_boq": False,
+                    "auto_apply": True, "generate_boq": False,
                 }
             )
             self.assertEqual(run["status"], "queued")
@@ -215,7 +215,7 @@ class FirstRunTests(AnalysisTestBase):
             self.assertFalse(run["summary"]["ai"]["requested"])
 
             finished = self.advance(run["id"])
-        self.assertEqual(finished["status"], "completed", finished)
+        self.assertEqual(finished["status"], "awaiting_review", finished)
         self.assertIsNotNone(finished["finished_at"])
         progress = finished["progress"]
         self.assertEqual(progress["sheets_total"], 1)
@@ -237,15 +237,16 @@ class FirstRunTests(AnalysisTestBase):
 
         self.assertEqual(len(detail["changes"]), 3)
         self.assertTrue(all(c["kind"] == "new" for c in detail["changes"]))
-        self.assertTrue(all(c["status"] == "applied" for c in detail["changes"]))
-        self.assertTrue(all(c["entity_id"] for c in detail["changes"]))
         summary = detail["summary"]
         self.assertEqual(summary["by_kind"]["new"], 3)
         self.assertEqual(summary["by_category"], {"door": 1, "window": 1, "opening": 1})
-        self.assertEqual(summary["status_counts"]["applied"], 3)
+        self.assertEqual(summary["status_counts"]["applied"], 2)
+        pending = next(c for c in detail["changes"] if c["category"] == "opening")
+        self.assertEqual(pending["status"], "proposed")
+        self.assertIsNone(pending["entity_id"])
 
         entities = self.sheet_entities(self.sheet["id"])
-        self.assertEqual(len(entities), 3)
+        self.assertEqual(len(entities), 2)
         by_key = {entity["detection_key"]: entity for entity in entities}
         door = by_key["c-door"]
         self.assertEqual(door["source"], "detected")
@@ -283,10 +284,7 @@ class FirstRunTests(AnalysisTestBase):
         self.assertEqual(window["type_code"], "W01")
         self.assertEqual(window["tag"], "W02")
         self.assertEqual(window["subtype"], "window_assembly")
-        low = by_key["c-low"]
-        self.assertEqual(low["type_code"], "OP")
-        self.assertEqual(low["category"], "opening")
-        self.assertAlmostEqual(low["confidence"], 0.30)
+        self.assertAlmostEqual(pending["score"], 0.30)
 
         # Advance on a terminal run is a conflict.
         self.advance(run["id"], expect=409)
@@ -302,13 +300,17 @@ class FirstRunTests(AnalysisTestBase):
             )
         ]
         with self.fake_detection(candidates):
-            run = self.post_run({"sheet_ids": [self.sheet["id"]], "generate_boq": False})
+            run = self.post_run({"sheet_ids": [self.sheet["id"]], "auto_apply": True, "generate_boq": False})
             finished = self.advance(run["id"])
-        self.assertEqual(finished["status"], "completed")
+        self.assertEqual(finished["status"], "awaiting_review")
         detail = self.get_run(run["id"])
         change = detail["changes"][0]
         self.assertEqual(change["category"], "opening")
         self.assertIn("conflict", change["reason"].lower())
+        self.assertEqual(change["status"], "proposed")
+        self.assertEqual(self.sheet_entities(self.sheet["id"]), [])
+        response = self.json_post(f"/api/analysis/runs/{run['id']}/apply", {"change_ids": [change["id"]]})
+        self.assertEqual(response.status_code, 200, response.content)
         entities = self.sheet_entities(self.sheet["id"])
         self.assertEqual(len(entities), 1)
         self.assertEqual(entities[0]["type_code"], "OP")
@@ -330,7 +332,7 @@ class FirstRunTests(AnalysisTestBase):
                     {
                         "sheet_ids": [self.sheet["id"]],
                         "ai_assisted": True,
-                        "generate_boq": False,
+                        "auto_apply": True, "generate_boq": False,
                     }
                 )
                 self.assertTrue(run["summary"]["ai"]["requested"])
@@ -375,7 +377,7 @@ class FirstRunTests(AnalysisTestBase):
                 {
                     "sheet_ids": [self.sheet["id"]],
                     "regions": {self.sheet["id"]: [[0.1, 0.1, 0.4, 0.4], [0.5, 0.5, 0.9, 0.9]]},
-                    "generate_boq": False,
+                    "auto_apply": True, "generate_boq": False,
                 }
             )
             finished = self.advance(run["id"])
@@ -388,7 +390,7 @@ class FirstRunTests(AnalysisTestBase):
 
 
 class ApplyTests(AnalysisTestBase):
-    def test_apply_is_idempotent_and_default_set_is_new_plus_missing(self):
+    def test_apply_is_idempotent_and_explicit_set_is_new_plus_missing(self):
         candidates = [
             cand("c-1", bbox=(0.10, 0.10, 0.20, 0.20)),
             cand("c-2", bbox=(0.50, 0.50, 0.60, 0.60)),
@@ -410,7 +412,7 @@ class ApplyTests(AnalysisTestBase):
 
             response = self.json_post(
                 f"/api/analysis/runs/{run['id']}/apply",
-                {"generate_boq": False},
+                {"kinds": ["new", "missing"], "generate_boq": False},
             )
             self.assertEqual(response.status_code, 200, response.content)
             result = response.json()
@@ -480,7 +482,7 @@ class ApplyTests(AnalysisTestBase):
         ]
         with self.fake_detection(candidates):
             run = self.post_run(
-                {"sheet_ids": [self.sheet["id"]], "generate_boq": False}
+                {"sheet_ids": [self.sheet["id"]], "auto_apply": True, "generate_boq": False}
             )
             finished = self.advance(run["id"])
         self.assertEqual(finished["status"], "completed")
@@ -585,7 +587,7 @@ class CancelTests(AnalysisTestBase):
             run = self.post_run(
                 {
                     "sheet_ids": [sheets[0]["id"], sheets[1]["id"]],
-                    "generate_boq": False,
+                    "auto_apply": True, "generate_boq": False,
                 }
             )
             progress = self.advance(run["id"], budget_s=0)
@@ -643,7 +645,7 @@ class CancelTests(AnalysisTestBase):
             run = self.post_run(
                 {
                     "sheet_ids": [good, sheets[1]["id"]],
-                    "generate_boq": False,
+                    "auto_apply": True, "generate_boq": False,
                 }
             )
             finished = self.advance_to_end(run["id"])
@@ -665,7 +667,7 @@ class RerunPreservationTests(AnalysisTestBase):
         ]
         with self.fake_detection(first_candidates):
             run1 = self.post_run(
-                {"sheet_ids": [self.sheet["id"]], "generate_boq": False}
+                {"sheet_ids": [self.sheet["id"]], "auto_apply": True, "generate_boq": False}
             )
             finished1 = self.advance(run1["id"])
         self.assertEqual(finished1["status"], "completed")
@@ -745,7 +747,7 @@ class RerunPreservationTests(AnalysisTestBase):
 
         # Apply the default recommended set (new + missing) without bill regeneration.
         response = self.json_post(
-            f"/api/analysis/runs/{run2['id']}/apply", {"generate_boq": False}
+            f"/api/analysis/runs/{run2['id']}/apply", {"kinds": ["new", "missing"], "generate_boq": False}
         )
         self.assertEqual(response.status_code, 200, response.content)
         result = response.json()
@@ -826,7 +828,7 @@ class RerunPreservationTests(AnalysisTestBase):
 
     def test_verified_entity_matched_by_missing_is_never_rejected(self):
         with self.fake_detection([cand("c-1", bbox=(0.2, 0.2, 0.3, 0.3))]):
-            run1 = self.post_run({"sheet_ids": [self.sheet["id"]], "generate_boq": False})
+            run1 = self.post_run({"sheet_ids": [self.sheet["id"]], "auto_apply": True, "generate_boq": False})
             self.advance(run1["id"])
         entity = self.sheet_entities(self.sheet["id"])[0]
         self.patch_entity(entity["id"], {"verification": "verified"})
@@ -838,7 +840,7 @@ class RerunPreservationTests(AnalysisTestBase):
 
     def test_manual_and_verified_occurrences_never_proposed_missing(self):
         with self.fake_detection([cand("c-1", bbox=(0.2, 0.2, 0.3, 0.3))]):
-            run1 = self.post_run({"sheet_ids": [self.sheet["id"]], "generate_boq": False})
+            run1 = self.post_run({"sheet_ids": [self.sheet["id"]], "auto_apply": True, "generate_boq": False})
             self.advance(run1["id"])
         entity = self.sheet_entities(self.sheet["id"])[0]
         self.patch_entity(entity["id"], {"verification": "verified"})
@@ -858,7 +860,7 @@ class BillGenerationTests(AnalysisTestBase):
             cand("c-2", bbox=(0.30, 0.10, 0.40, 0.20), tag="D01", subtype="single_swing"),
         ]
         with self.fake_detection(candidates):
-            run1 = self.post_run({"sheet_ids": [self.sheet["id"]]})
+            run1 = self.post_run({"sheet_ids": [self.sheet["id"]], "auto_apply": True, "generate_boq": True})
             finished = self.advance(run1["id"])
         self.assertEqual(finished["status"], "completed", finished)
         self.assertTrue(finished["summary"]["bill"]["generated"])
@@ -897,7 +899,7 @@ class BillGenerationTests(AnalysisTestBase):
             finished2 = self.advance(run2["id"])
         self.assertEqual(finished2["status"], "awaiting_review")
         response = self.json_post(
-            f"/api/analysis/runs/{run2['id']}/apply", {"generate_boq": True}
+            f"/api/analysis/runs/{run2['id']}/apply", {"kinds": ["new", "missing"], "generate_boq": True}
         )
         self.assertEqual(response.status_code, 200, response.content)
         result = response.json()

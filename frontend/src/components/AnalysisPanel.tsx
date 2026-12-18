@@ -693,9 +693,9 @@ function SetupStep({
                 onChange={(event) => w.patchSetup({ autoApply: event.target.checked })}
               />
               <span>
-                Auto-apply new detections on a sheet&apos;s first analysis
+                Add classified detections as unverified markers on the first analysis
                 <span className="field-hint">
-                  Re-runs always stop at review before changing existing occurrences.
+                  Leave this off to review the proposals first. Unclassified openings and reruns always require a decision.
                 </span>
               </span>
             </label>
@@ -1627,6 +1627,7 @@ function ResultsStep({
                   </span>
                   <span className="entity-sub">
                     {region.source} · [{formatBbox(region.bbox)}]
+                    {region.counts ? ` · ${region.counts.door} doors · ${region.counts.window} windows · ${region.counts.opening} unclassified` : ''}
                   </span>
                   <span className={`badge analysis-region-status status-${region.status}`}>
                     {REGION_STATUS_LABELS[region.status] ?? region.status}

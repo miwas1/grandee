@@ -129,6 +129,17 @@ class override_settings_default:
 
 
 class RasterDetectorTests(SimpleTestCase):
+    def test_contour_door_pass_runs_when_hough_has_no_circles(self):
+        import cv2
+        import numpy as np
+
+        image = np.full((400, 460), 255, np.uint8)
+        cv2.ellipse(image, (170, 210), (60, 60), 0, 270, 354, 0, 1)
+        region = FakeRasterRegion(image)
+        with patch("benchmarks.detectors.detector_d.cv2.HoughCircles", return_value=None):
+            output = get_detector("D").run(region, {"use_templates": False})
+        self.assertGreater(output.diagnostics["hough_arcs"], 0)
+
     def test_detector_d_detects_door_and_window_and_maps_coordinates(self):
         region = FakeRasterRegion(synthetic_raster_image())
         output = get_detector("D").run(region, {"use_templates": False})

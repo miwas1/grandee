@@ -736,6 +736,9 @@ def _search_sheet(search, sheet: Sheet, positives, negatives, rows_by_id, option
     matches, _verify_stats = verify(page, proposals, positives, negatives, options, vector)
     if region:
         matches = [m for m in matches if _centre_in(m.bbox, region)]
+    seed = rows_by_id[positives[0].example_id]
+    if seed.sheet_id == sheet.id:
+        matches = [match for match in matches if not same_symbol(match.bbox, seed.bbox, 0.5)]
     matches = matches[:MAX_MATCHES_PER_SHEET]
     t4 = time.perf_counter()
     _store_matches(search, sheet, matches)

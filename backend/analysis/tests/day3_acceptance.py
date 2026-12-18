@@ -604,7 +604,7 @@ class Day3AcceptanceDriver:
         self.check("10", "manual occurrence never proposed missing", "missing" not in (by_entity.get(self.manual_id) or []), by_entity.get(self.manual_id))
         self.check("10", "no missing proposals for deterministic re-run", kinds2.get("missing", 0) == 0, dict(kinds2))
         self.check("10", "candidate count identical to first run", len(changes2) == len(changes), {"first": len(changes), "second": len(changes2)})
-        applied = self.ok(self.post(f"/api/analysis/runs/{detail2['id']}/apply", {"generate_boq": True}), "10", "apply recommended")
+        applied = self.ok(self.post(f"/api/analysis/runs/{detail2['id']}/apply", {"kinds": ["new", "missing"], "generate_boq": True}), "10", "apply recommended")
         post_quantities = self.item_quantities()
         post_entities = {e["id"]: e for e in self.entities()}
         s10["apply"] = {"applied_change_ids": len(applied["applied_change_ids"]), "skipped": len(applied["skipped"]), "bill_impact": {k: (len(v) if isinstance(v, list) else v) for k, v in (applied.get("bill_impact") or {}).items()}, "affected_item_ids": applied.get("affected_item_ids"), "run_status_after": applied["run"]["status"]}

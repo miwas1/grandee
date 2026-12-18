@@ -107,6 +107,20 @@ class HostSuggestionBase(GrandeeAPITestCase):
 
 
 class HostScoringTests(HostSuggestionBase):
+    def test_wall_proposal_cannot_vote_for_the_opening_that_created_it(self):
+        wall = self.make_wall([(100, 400), (400, 400)])
+        opening = self.make_opening("W01", 160, 400, attributes={
+            "opening_span": span_attr([(140, 400), (180, 400)]),
+        })
+        before = self.opening_row(self.suggest().json(), opening["id"])["candidates"][0]
+        WallRun.objects.filter(pk=wall["id"]).update(location_evidence={"proposal_evidence": {
+            "openings": [{"occurrence_id": opening["id"]}],
+            "gaps": [{"points": [pt(140, 400), pt(180, 400)]}],
+        }})
+        after = self.opening_row(self.suggest(refresh=True).json(), opening["id"])["candidates"][0]
+        self.assertEqual(after["score"], before["score"])
+        self.assertNotEqual(after["gap_score"], 1)
+
     def test_door_prefers_hinge_and_jamb_span_over_bbox_centre(self):
         wall_a = self.make_wall([(100, 400), (400, 400)], "Wall A")
         wall_b = self.make_wall([(100, 368), (400, 368)], "Wall B")

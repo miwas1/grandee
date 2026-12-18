@@ -1726,6 +1726,7 @@ export interface AnalysisSummary {
 }
 
 export interface AnalysisRegion {
+  counts?: { door: number; window: number; opening: number } | null
   id: string
   run_id: string
   sheet_id: string

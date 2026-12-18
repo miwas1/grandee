@@ -349,7 +349,7 @@ export function useAnalysisWorkspace(
           notify('Select at least one proposed change first.', 'error')
           return null
         }
-        body = { change_ids: chosen }
+        body = { change_ids: chosen, ...(current.config.generate_boq ? { generate_boq: true } : {}) }
         count = chosen.length
       } else {
         const recommended = changes.filter(
@@ -359,7 +359,7 @@ export function useAnalysisWorkspace(
           notify('No new or missing changes are waiting to be applied.', 'info')
           return null
         }
-        body = { kinds: ['new', 'missing'] }
+        body = { kinds: ['new', 'missing'], ...(current.config.generate_boq ? { generate_boq: true } : {}) }
         count = recommended
       }
       setBusy(`Applying ${count} change${count === 1 ? '' : 's'}…`)

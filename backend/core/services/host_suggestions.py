@@ -221,8 +221,7 @@ def _score_segment(opening_ev, wall_run, gap_evidence, settings, a, b):
         s_mid = (min(bbox_ss) + max(bbox_ss)) / 2.0
         span_pts = [_point_at(a, u, n, t_min, s_mid), _point_at(a, u, n, t_max, s_mid)]
         span_len = t_max - t_min
-        alignment_deg = 0.0
-        alignment_score = 1.0
+        alignment_score = 0.5
         span_source = "bbox_projection"
     elif opening_ev.get("x") is not None and opening_ev.get("y") is not None:
         point = (opening_ev["x"] * width, opening_ev["y"] * height)
@@ -298,8 +297,8 @@ def _score_segment(opening_ev, wall_run, gap_evidence, settings, a, b):
     # Compatible wall gaps / opening evidence.
     occ_id = opening_ev["occurrence_id"]
     if occ_id in gap_evidence["opening_ids"]:
-        gap_score = 1.0
-        gap_reason = "wall_evidence_names_opening"
+        gap_score = 0.6
+        gap_reason = "opening_used_in_wall_proposal"
     elif gap_evidence["gaps"]:
         matched = False
         mid = (
@@ -313,7 +312,9 @@ def _score_segment(opening_ev, wall_run, gap_evidence, settings, a, b):
             glen = math.hypot(gdx, gdy)
             if glen <= 1e-6:
                 continue
-            gu = (gdx / glen, gdy / glen)
+            gap_angle = opening_geometry.line_segment_angle(g0, g1)
+            if opening_geometry.angle_difference(gap_angle, seg_angle) > settings["alignment_tolerance_deg"]:
+                continue
             gt0 = (g0[0] - a[0]) * u[0] + (g0[1] - a[1]) * u[1]
             gt1 = (g1[0] - a[0]) * u[0] + (g1[1] - a[1]) * u[1]
             g0_t, g1_t = min(gt0, gt1), max(gt0, gt1)
@@ -323,7 +324,8 @@ def _score_segment(opening_ev, wall_run, gap_evidence, settings, a, b):
             else:
                 t = (span_pts[0][0] - a[0]) * u[0] + (span_pts[0][1] - a[1]) * u[1]
                 s0, s1 = t, t
-            if min(s1, g1_t) >= max(s0, g0_t) - 2.0:
+            overlap_pt = min(s1, g1_t) - max(s0, g0_t)
+            if overlap_pt >= .5 * (s1 - s0):
                 matched = True
                 break
         gap_score = 1.0 if matched else 0.25
@@ -347,7 +349,7 @@ def _score_segment(opening_ev, wall_run, gap_evidence, settings, a, b):
     else:
         reasons.append("opening span direction unknown")
     gap_messages = {
-        "wall_evidence_names_opening": "wall gap evidence names this opening",
+        "opening_used_in_wall_proposal": "this opening contributed to the wall proposal; its gap is not independent",
         "opening_matches_wall_gap": "opening span matches a wall gap",
         "wall_gap_not_aligned": "wall gaps exist but do not align with the opening",
         "no_gap_evidence": "no wall gap evidence recorded (manual wall run)",

@@ -28,7 +28,7 @@ from .geometry import (
 class RasterComputerVisionDetector(BaseDetector):
     key = "D"
     name = "Raster computer vision"
-    version = "1.0"
+    version = "1.1"
     categories = ("door", "window")
     requires = ("raster",)
 
@@ -422,8 +422,6 @@ class RasterComputerVisionDetector(BaseDetector):
             )
         except Exception:
             circles = None
-        if circles is None:
-            return [], stats
         arc_hypotheses: list[dict] = []
         seen_arcs: list[tuple[float, float, float]] = []
         if circles is not None:

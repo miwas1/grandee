@@ -106,6 +106,17 @@ class SearchWorkflowTests(FindSimilarBase):
         self.assertEqual(self.tpl["entity_type_code"], "D01")
         self.assertEqual(self.tpl["boq_item_code"], "D.1")
 
+    def test_seed_is_excluded_from_results_and_quantity_preview(self):
+        search = self.run_search(self.tpl, scope="sheet", sheet=self.sheets[0])
+        seed_box = self.tpl["examples"][0]["bbox"]
+        self.assertFalse(any(same_symbol(row["bbox"], seed_box, 0.5) for row in search["matches"]))
+        selection = [row["id"] for row in self.visible(search)]
+        preview = self.decide(search, selection, "accept", preview=True)
+        result = self.decide(search, selection, "accept")
+        self.assertEqual(preview["items"][0]["count_delta"], len(result["created_entity_ids"]))
+        repeat = self.decide(search, selection, "accept")
+        self.assertEqual(repeat["created_entity_ids"], [])
+
     def test_project_search_progress_matches_floors_and_cache(self):
         search = self.ok(self.post(f"/api/symbol-templates/{self.tpl['id']}/searches", {"scope": "project", "sheet_id": self.sheets[0]["id"]}))
         self.assertEqual(search["status"], "running")
@@ -123,9 +134,12 @@ class SearchWorkflowTests(FindSimilarBase):
         for match in done["matches"]:
             for key in ("grid_reference", "existing", "score", "drawing_title", "components"):
                 self.assertIn(key, match)
-        # Every expected D01 door is visible at the default threshold.
+        # Every expected D01 door except the selected seed is visible.
+        seed_box = self.tpl["examples"][0]["bbox"]
         for page, sheet in ((1, self.sheets[0]), (2, self.sheets[1])):
             for truth in doors(TRUTH[page], "D01"):
+                if page == 1 and same_symbol(truth["bbox"], seed_box, 0.5):
+                    continue
                 self.assertTrue(
                     any(m["sheet_id"] == sheet["id"] and same_symbol(m["bbox"], truth["bbox"], 0.3) for m in self.visible(done)),
                     (page, truth),
@@ -175,6 +189,13 @@ class SearchWorkflowTests(FindSimilarBase):
         self.assertTrue(all(m["status"] == "accepted" for m in applied["matches"]))
 
     def test_repeated_searches_and_overlapping_templates_create_no_duplicates(self):
+        # The original seed is a physical opening the reviewer marked separately.
+        # It is excluded from its own search but can be found by another seed.
+        seed = self.tpl["examples"][0]["bbox"]
+        self.ok(self.post(f"/api/sheets/{self.sheets[0]['id']}/entities", {
+            "entity_type_id": str(self.types()["D01"].id),
+            "x": (seed[0] + seed[2]) / 2, "y": (seed[1] + seed[3]) / 2,
+        }))
         search = self.run_search(self.tpl, sheet=self.sheets[0])
         ids = [m["id"] for m in self.visible(search)]
         self.decide(search, ids, "accept")

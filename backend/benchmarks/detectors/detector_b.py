@@ -342,7 +342,7 @@ class GeometricWindowDetector(BaseDetector):
                 {
                     "angle": reference["angle"],
                     "lines": all_lines,
-                    "start": min(alongs) if False else min(alongs),
+                    "start": min(alongs),
                     "end": max(alongs),
                     "offset_min": min(offsets),
                     "offset_max": max(offsets),
@@ -410,8 +410,9 @@ class GeometricWindowDetector(BaseDetector):
         )
         # Count perpendicular dividers (mullions) inside the assembly span.
         mullions = []
+        frame_ids = {item.id for item in assembly["lines"]}
         for line in all_lines:
-            if line.id in {item.id for item in assembly["lines"]}:
+            if line.id in frame_ids:
                 continue
             if line.length > max(10.0, 2.2 * assembly["spread"] + 3.0):
                 continue

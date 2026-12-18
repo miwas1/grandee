@@ -17,7 +17,7 @@ class AnalysisScopeAndIdempotencyTests(AnalysisTestBase):
         ]
         with self.fake_detection(candidates):
             run1 = self.post_run(
-                {"sheet_ids": [self.sheet["id"]], "generate_boq": False}
+                {"sheet_ids": [self.sheet["id"]], "auto_apply": True, "generate_boq": False}
             )
             self.advance_to_end(run1["id"])
         entities = self.sheet_entities(self.sheet["id"])
@@ -114,7 +114,7 @@ class AnalysisScopeAndIdempotencyTests(AnalysisTestBase):
         ]
         with self.fake_detection(candidates):
             run = self.post_run(
-                {"sheet_ids": [self.sheet["id"]], "generate_boq": False}
+                {"sheet_ids": [self.sheet["id"]], "auto_apply": True, "generate_boq": False}
             )
             self.advance_to_end(run["id"])
         self.assertEqual(len(self.sheet_entities(self.sheet["id"])), 3)
@@ -165,7 +165,7 @@ class AnalysisScopeAndIdempotencyTests(AnalysisTestBase):
         self.assertTrue(second_advance)
 
         applied = self.json_post(
-            f"/api/analysis/runs/{run['id']}/apply", {"generate_boq": False}
+            f"/api/analysis/runs/{run['id']}/apply", {"kinds": ["new", "missing"], "generate_boq": False}
         ).json()
         self.assertEqual(len(applied["applied_change_ids"]), 2)
         again = self.json_post(
@@ -184,7 +184,7 @@ class AnalysisScopeAndIdempotencyTests(AnalysisTestBase):
             )
             self.advance_to_end(run["id"])
         response = self.json_post(
-            f"/api/analysis/runs/{run['id']}/apply", {"generate_boq": True}
+            f"/api/analysis/runs/{run['id']}/apply", {"kinds": ["new", "missing"], "generate_boq": True}
         )
         self.assertEqual(response.status_code, 200, response.content)
         result = response.json()
@@ -193,3 +193,35 @@ class AnalysisScopeAndIdempotencyTests(AnalysisTestBase):
         self.assertIn("bill", stored["summary"])
         self.assertTrue(stored["summary"]["bill"]["generated"])
         self.assertIn("bill_s", stored["summary"]["timings"])
+
+    def test_omitted_options_preview_and_only_selected_change_is_added(self):
+        with self.fake_detection([cand("one"), cand("two", bbox=(0.5, 0.5, 0.6, 0.6))]):
+            run = self.post_run({"sheet_ids": [self.sheet["id"]]})
+            self.advance_to_end(run["id"])
+        detail = self.get_run(run["id"])
+        self.assertEqual(detail["status"], "awaiting_review")
+        self.assertEqual(detail["regions"][0]["counts"], {"door": 2, "window": 0, "opening": 0})
+        self.assertEqual(self.sheet_entities(self.sheet["id"]), [])
+        url = f"/api/analysis/runs/{run['id']}/apply"
+        result = self.json_post(url, {}).json()
+        self.assertEqual(result["applied_change_ids"], [])
+        selected = detail["changes"][0]["id"]
+        result = self.json_post(url, {"change_ids": [selected]}).json()
+        self.assertEqual(result["applied_change_ids"], [selected])
+        self.assertEqual(len(self.sheet_entities(self.sheet["id"])), 1)
+        self.assertFalse(BOQItem.objects.filter(section__project_id=self.project["id"]).exists())
+        self.client.post(f"/api/projects/{self.project['id']}/history/undo")
+        self.assertEqual(self.sheet_entities(self.sheet["id"]), [])
+
+    def test_old_revision_proposals_cannot_be_applied(self):
+        from core.models import Sheet
+
+        with self.fake_detection([cand("one")]):
+            run = self.post_run({"sheet_ids": [self.sheet["id"]], "auto_apply": False})
+            self.advance_to_end(run["id"])
+        selected = self.get_run(run["id"])["changes"][0]["id"]
+        Sheet.objects.filter(pk=self.sheet["id"]).update(revision="B")
+        result = self.json_post(f"/api/analysis/runs/{run['id']}/apply", {"change_ids": [selected]}).json()
+        self.assertEqual(result["applied_change_ids"], [])
+        self.assertIn("revision", result["skipped"][0]["reason"].lower())
+        self.assertEqual(self.sheet_entities(self.sheet["id"]), [])

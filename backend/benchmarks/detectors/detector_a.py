@@ -10,6 +10,8 @@ import math
 
 from grids.detection.primitives import Segment
 
+from .spatial import SpatialGrid
+
 from .base import BaseDetector, Candidate, DetectorOutput, make_candidate, primitive_record
 from .common import (
     associate_texts,
@@ -35,7 +37,7 @@ from .geometry import (
 class GeometricDoorDetector(BaseDetector):
     key = "A"
     name = "Geometric door detection"
-    version = "1.0"
+    version = "1.1"
     categories = ("door",)
     requires = ("vector",)
 
@@ -596,6 +598,9 @@ class GeometricDoorDetector(BaseDetector):
                     "bbox": [min(line.x0, line.x1), min(line.y0, line.y1), max(line.x0, line.x1), max(line.y0, line.y1)],
                 }
             )
+        index = SpatialGrid(max_len)
+        for row in decorated:
+            index.insert(row, row["bbox"])
         for i, seed in enumerate(decorated):
             a = seed["line"]
             if a.id in used:
@@ -603,7 +608,12 @@ class GeometricDoorDetector(BaseDetector):
             a_start = (a.x0, a.y0)
             a_end = (a.x1, a.y1)
             pre_candidates = []
-            for other in decorated[i + 1 :]:
+            x0, y0, x1, y1 = seed["bbox"]
+            neighbours = index.query([x0 - max_len, y0 - max_len, x1 + max_len, y1 + max_len])
+            for other_index in neighbours:
+                if other_index <= i:
+                    continue
+                other = decorated[other_index]
                 b = other["line"]
                 if b.id in used:
                     continue
@@ -657,18 +667,23 @@ class GeometricDoorDetector(BaseDetector):
             pre_candidates.sort(key=lambda item: -item[0])
             best_pair = None
             for pre, b, low, high, offset, min_ratio in pre_candidates[:4]:
+                # Use the outside ends of both leaves as the physical opening.
+                # Require adjacent jambs rather than remote collinear linework.
+                low, high = min(0.0, low), max(1.0, high)
                 opening_a = (
-                    a_start[0] + (a_end[0] - a_start[0]) * max(0.0, low),
-                    a_start[1] + (a_end[1] - a_start[1]) * max(0.0, low),
+                    a_start[0] + (a_end[0] - a_start[0]) * low,
+                    a_start[1] + (a_end[1] - a_start[1]) * low,
                 )
                 opening_b = (
-                    a_start[0] + (a_end[0] - a_start[0]) * min(1.0, high),
-                    a_start[1] + (a_end[1] - a_start[1]) * min(1.0, high),
+                    a_start[0] + (a_end[0] - a_start[0]) * high,
+                    a_start[1] + (a_end[1] - a_start[1]) * high,
                 )
                 wall = find_wall_gap_support(
                     lines, opening_a, opening_b, tolerance_pt=max(5.0, 0.03 * diag)
                 )
-                if wall["support"] < 0.85:
+                if wall["support"] < 0.85 or not self._has_sliding_jambs(
+                    lines, a, b, opening_a, opening_b, offset,
+                ):
                     continue
                 end_cap = self._end_cap_support(lines, a, b, opening_a, opening_b)
                 if end_cap >= 0.5:
@@ -749,6 +764,29 @@ class GeometricDoorDetector(BaseDetector):
                 )
             )
         return candidates
+
+    @staticmethod
+    def _has_sliding_jambs(lines, leaf_a, leaf_b, start, end, depth):
+        length = point_distance(start, end)
+        tolerance = max(3.0, 1.5 * depth)
+        near = tolerance / length
+        angle = segment_angle_deg([start, end])
+        jambs = set()
+        for line in lines:
+            if line.id in (leaf_a.id, leaf_b.id) or line.length < length * .18:
+                continue
+            if angle_difference_deg(angle, line.angle) > 8:
+                continue
+            if point_line_distance(line.midpoint, start, end) > tolerance:
+                continue
+            t0, t1 = sorted(project_point(point, start, end) for point in ((line.x0, line.y0), (line.x1, line.y1)))
+            if t0 <= -.12 and abs(t1) <= near:
+                jambs.add("start")
+            if t1 >= 1.12 and abs(t0 - 1) <= near:
+                jambs.add("end")
+            if len(jambs) == 2:
+                return True
+        return False
 
     def _end_cap_support(self, lines, a: Segment, b: Segment, opening_a, opening_b) -> float:
         """Short perpendicular lines near the ends make a window-like frame."""

@@ -347,7 +347,7 @@ describe('setup and run input', () => {
       detectors: ['A', 'B', 'C', 'D'],
       min_score: 0.5,
       ai_assisted: false,
-      auto_apply: true,
+      auto_apply: false, // Day 6 (D2): the UI stops at review unless the QS opts in
       generate_boq: true,
     })
     expect(input?.regions).toBeUndefined()

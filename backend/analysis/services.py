@@ -36,8 +36,8 @@ from .models import AnalysisChange, AnalysisRegion, AnalysisRun
 CATEGORIES = ("door", "window")
 DEFAULT_DETECTORS = ["A", "B", "C", "D"]
 DEFAULT_MIN_SCORE = 0.5
-DEFAULT_AUTO_APPLY = True
-DEFAULT_GENERATE_BOQ = True
+DEFAULT_AUTO_APPLY = False
+DEFAULT_GENERATE_BOQ = False
 DEFAULT_BUDGET_S = 4.0
 MAX_BUDGET_S = 20.0
 ACTIONABLE_KINDS = (
@@ -149,6 +149,7 @@ def normalize_config(project, raw) -> dict:
     if not sheet_values:
         raise AnalysisError("Select at least one sheet to analyse.")
     sheet_ids: list[str] = []
+    sheet_revisions = {}
     for value in sheet_values:
         sheet_id = _parse_uuid(value, "sheet id")
         sheet = Sheet.objects.select_related("drawing").filter(id=sheet_id).first()
@@ -158,6 +159,7 @@ def normalize_config(project, raw) -> dict:
             raise AnalysisError("A selected sheet does not belong to this project.")
         if sheet_id not in sheet_ids:
             sheet_ids.append(sheet_id)
+            sheet_revisions[sheet_id] = sheet.revision
 
     # Categories -------------------------------------------------------------
     raw_categories = raw.get("categories", list(CATEGORIES))
@@ -215,8 +217,9 @@ def normalize_config(project, raw) -> dict:
         if not isinstance(boxes, list):
             raise AnalysisError("Regions for a sheet must be a list of [x0, y0, x1, y1] boxes.")
         cleaned = [_check_region_bbox(box) for box in boxes]
-        if cleaned:
-            regions[sheet_id] = cleaned
+        if not cleaned:
+            raise AnalysisError("Select at least one plan region for each sheet with explicit regions.")
+        regions[sheet_id] = cleaned
 
     # Score ------------------------------------------------------------------
     raw_min = raw.get("min_score", DEFAULT_MIN_SCORE)
@@ -234,6 +237,7 @@ def normalize_config(project, raw) -> dict:
     return {
         "sheet_ids": sheet_ids,
         "regions": regions,
+        "sheet_revisions": sheet_revisions,
         "categories": categories,
         "detectors": detectors,
         "min_score": round(min_score, 6),
@@ -715,6 +719,9 @@ def _after_entity_change(entity: Entity, changed_fields: set[str]) -> list[str]:
 # ---------------------------------------------------------------------------
 def _process_sheet(run: AnalysisRun, sheet: Sheet, detector_keys: list[str]) -> dict:
     config = run.config or {}
+    revisions = config.get("sheet_revisions") or {}
+    if revisions.get(str(sheet.id), sheet.revision) != sheet.revision:
+        raise AnalysisError("The sheet revision changed. Start a new analysis.")
     user_regions = (config.get("regions") or {}).get(str(sheet.id)) or []
     contexts, region_source = resolve_sheet_contexts(sheet, user_regions)
     if not contexts:
@@ -722,14 +729,17 @@ def _process_sheet(run: AnalysisRun, sheet: Sheet, detector_keys: list[str]) -> 
 
     # Replace any regions left by an interrupted attempt at this sheet.
     AnalysisRegion.objects.filter(run=run, sheet=sheet).delete()
+    region_ids = {}
     for context in contexts:
-        AnalysisRegion.objects.create(
+        region = AnalysisRegion.objects.create(
             run=run,
             sheet=sheet,
             bbox=[float(value) for value in context.bbox_norm],
             source=region_source,
             status=AnalysisRegion.Status.UNREVIEWED,
         )
+
+        region_ids[context.region_id] = str(region.id)
 
     detection_started = time.perf_counter()
     detection = detect_candidates_for_sheet(
@@ -747,6 +757,15 @@ def _process_sheet(run: AnalysisRun, sheet: Sheet, detector_keys: list[str]) -> 
         categories=config.get("categories") or list(CATEGORIES),
         min_score=float(config.get("min_score", DEFAULT_MIN_SCORE)),
     )
+
+    counts = {region_id: {"door": 0, "window": 0, "opening": 0} for region_id in region_ids.values()}
+    for record in records:
+        source = record["candidate"].get("source_region") or {}
+        region_id = region_ids.get(source.get("id"))
+        if region_id is None and len(region_ids) == 1:
+            region_id = next(iter(region_ids.values()))
+        if region_id is not None:
+            counts[region_id][record["category"]] += 1
 
     apply_started = time.perf_counter()
     existing = _sheet_opening_entities(sheet)
@@ -771,7 +790,7 @@ def _process_sheet(run: AnalysisRun, sheet: Sheet, detector_keys: list[str]) -> 
             status=AnalysisChange.Status.PROPOSED,
             reason=reason[:300],
         )
-        if kind == AnalysisChange.Kind.NEW and first_run and auto_apply:
+        if kind == AnalysisChange.Kind.NEW and first_run and auto_apply and record["category"] in CATEGORIES:
             created = _create_entity_from_change(change, run)
             change.entity = created
             change.status = AnalysisChange.Status.APPLIED
@@ -833,6 +852,7 @@ def _process_sheet(run: AnalysisRun, sheet: Sheet, detector_keys: list[str]) -> 
     return {
         "candidates": len(records),
         "regions": len(contexts),
+        "region_counts": counts,
         "ai_calls": int(detection.get("ai_calls", 0) or 0),
         "ai_cost_usd": float(detection.get("ai_cost_usd", 0.0) or 0.0),
         "detection_s": round(detection_s, 4),
@@ -1022,6 +1042,7 @@ def _budgeted_advance(run: AnalysisRun, budget_s: float) -> list[str]:
                 "duration_s": round(duration, 3),
                 "error": "",
                 "regions": result["regions"],
+                "region_counts": result["region_counts"],
             }
             timings["detection_s"] = round(timings["detection_s"] + result["detection_s"], 4)
             timings["apply_s"] = round(timings["apply_s"] + result["apply_s"], 4)
@@ -1178,7 +1199,7 @@ def _select_changes(run: AnalysisRun, change_ids, kinds) -> list[AnalysisChange]
         if missing:
             raise AnalysisError(f"Unknown change id for this run: {missing[0]}.")
         return found
-    if kinds:
+    if kinds is not None:
         if not isinstance(kinds, list):
             raise AnalysisError("kinds must be a list of change kinds.")
         cleaned: list[str] = []
@@ -1195,13 +1216,7 @@ def _select_changes(run: AnalysisRun, change_ids, kinds) -> list[AnalysisChange]
                 "created_at", "id"
             )
         )
-    # Default recommended set: new + missing.
-    return list(
-        query.filter(
-            kind__in=(AnalysisChange.Kind.NEW, AnalysisChange.Kind.MISSING),
-            status=AnalysisChange.Status.PROPOSED,
-        ).order_by("created_at", "id")
-    )
+    return []
 
 
 def _match_for_apply(change: AnalysisChange) -> Entity | None:
@@ -1363,8 +1378,7 @@ def apply_changes(
     if run.status in (AnalysisRun.Status.FAILED, AnalysisRun.Status.CANCELLED):
         raise AnalysisError("The run did not produce reviewable changes.", 409)
     config = run.config or {}
-    if generate_boq is None:
-        generate_boq = bool(config.get("generate_boq", DEFAULT_GENERATE_BOQ))
+    generate_boq = generate_boq is True
     explicit_empty = isinstance(change_ids, list) and len(change_ids) == 0
     if explicit_empty:
         # Applying an explicit empty selection changes nothing, including no
@@ -1407,6 +1421,15 @@ def apply_changes(
                         }
                     )
                     continue
+                revisions = config.get("sheet_revisions") or {}
+                if revisions.get(str(change.sheet_id), change.sheet.revision) != change.sheet.revision:
+                    skipped.append({"change_id": str(change.id), "reason": "The sheet revision changed. Re-run analysis."})
+                    continue
+                if (change.entity and change.kind in (AnalysisChange.Kind.MISSING, AnalysisChange.Kind.CLASS_CHANGE)
+                        and change.entity.updated_at > change.created_at
+                        and change.entity.verification == Entity.Verification.UNVERIFIED):
+                    skipped.append({"change_id": str(change.id), "reason": "The occurrence was edited after analysis. Re-run analysis."})
+                    continue
                 outcome = _apply_one(change, current)
                 if outcome["status"] == "applied":
                     applied_ids.append(str(change.id))
@@ -1415,7 +1438,7 @@ def apply_changes(
                     extra_item_ids.extend(outcome.get("hook_item_ids") or [])
                 else:
                     skipped.append({"change_id": str(change.id), "reason": outcome["reason"]})
-            if generate_boq:
+            if generate_boq and applied_ids:
                 bill_result = _generate_bill(project, config.get("sheet_ids"))
                 timings = dict((current.summary or {}).get("timings") or {})
                 timings["bill_s"] = round(
@@ -1489,7 +1512,10 @@ def _iso(value: datetime | None) -> str | None:
 
 
 def region_payload(region: AnalysisRegion) -> dict:
+    progress = (region.run.progress or {}).get("sheets") or {}
+    counts = (progress.get(str(region.sheet_id), {}).get("region_counts") or {}).get(str(region.id))
     return {
+        "counts": counts,
         "id": str(region.id),
         "run_id": str(region.run_id),
         "sheet_id": str(region.sheet_id),

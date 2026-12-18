@@ -262,7 +262,7 @@ class FullDay3WorkflowTests(WorkflowBase):
         self.assertEqual(len(detail1["regions"]), 4)
 
         applied1 = self.post(
-            f"/api/analysis/runs/{run1['id']}/apply", {"generate_boq": False}
+            f"/api/analysis/runs/{run1['id']}/apply", {"kinds": ["new", "missing"], "generate_boq": False}
         ).json()
         self.assertEqual(len(applied1["applied_change_ids"]), 6)
         self.assertEqual(applied1["run"]["status"], "completed")
