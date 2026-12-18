@@ -2407,6 +2407,9 @@ button:disabled {
   font-family: var(--mono);
 }
 
+/* One button per schedule found when a region held several. */
+.schedule-found { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+
 .annotation-region-legend rect,
 .annotation-region-schedule rect,
 .annotation-region-irrelevant rect {

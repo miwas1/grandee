@@ -103,16 +103,20 @@ export function useScheduleWorkspace(
   const selectRecord = useCallback((recordId: string | null) => setSelectedRecordId(recordId), [])
 
   const extract = useCallback(
-    async (refresh = false) => {
-      if (!region || region.sheet_id !== sheetId) {
+    async (refresh = false, bbox?: number[]) => {
+      // A region passed in (one schedule out of several found) becomes the
+      // selected region, so the drawing shows what is being extracted.
+      const target = bbox ?? (region && region.sheet_id === sheetId ? region.bbox : null)
+      if (!target) {
         setError('Select a schedule region first.')
         return
       }
+      if (bbox) setRegion({ sheet_id: sheetId, bbox })
       setBusy('Extracting schedule…')
       setError(null)
       try {
         const result = await api.extractSchedule(sheetId, {
-          region: region.bbox,
+          region: target,
           strategy,
           refresh,
         })

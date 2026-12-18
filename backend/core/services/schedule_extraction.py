@@ -10,6 +10,7 @@ cells when a local Tesseract binary is available.
 """
 from __future__ import annotations
 
+import bisect
 import io
 import math
 import re
@@ -21,7 +22,7 @@ from types import SimpleNamespace
 
 from core.services import opening_geometry
 
-DETECTOR_VERSION = "schedule-extract-3"
+DETECTOR_VERSION = "schedule-extract-4"
 
 DEFAULT_SETTINGS: dict = {
     "version": DETECTOR_VERSION,
@@ -115,6 +116,13 @@ HEADER_ALIASES = {
         "floor level",
     ),
 }
+
+# Separate ruled frames tried as schedules when a region may hold several
+# tables. The largest frames are kept; a region with more rule crossings than
+# the pair limit is a drawing, not a schedule, and is left unsplit.
+MAX_FRAMES = 24
+MAX_FRAME_RULE_PAIRS = 4_000_000
+FRAME_PAD_PT = 3.0
 
 MARK_VALUE = re.compile(r"^[A-Za-z]{0,4}[\s._/-]?\d{1,4}[A-Za-z]?$")
 NUMBER_VALUE = re.compile(r"^[+-]?\d+(?:[.,]\d+)?$")
@@ -356,7 +364,8 @@ def _text_in_box(box_pt, chars, words) -> tuple[str, str]:
     return "", "empty"
 
 
-def _rules_in_region(vector_data, region_box_pt, settings: dict) -> tuple[list[dict], list[dict]]:
+def _rule_segments(vector_data, region_box_pt, settings: dict) -> tuple[list[dict], list[dict]]:
+    """Axis-aligned strokes inside the region, clipped to it, before any merging."""
     x0, y0, x1, y1 = region_box_pt
     axis_tol = math.radians(settings["rule_axis_tolerance_deg"])
     min_len = settings["min_rule_length_pt"]
@@ -381,6 +390,11 @@ def _rules_in_region(vector_data, region_box_pt, settings: dict) -> tuple[list[d
             if not (x0 - 2 <= cx <= x1 + 2):
                 continue
             verticals.append({"x": cx, "y0": max(y0, ly0), "y1": min(y1, ly1), "length": length})
+    return horizontals, verticals
+
+
+def _rules_in_region(vector_data, region_box_pt, settings: dict) -> tuple[list[dict], list[dict]]:
+    horizontals, verticals = _rule_segments(vector_data, region_box_pt, settings)
     cluster_tol = settings["rule_cluster_tolerance_pt"]
     return _cluster_rules(horizontals, "y", cluster_tol), _cluster_rules(verticals, "x", cluster_tol)
 
@@ -414,6 +428,91 @@ def _cluster_rules(rules: list[dict], axis: str, tolerance: float) -> list[dict]
                 }
             )
     return clusters
+
+
+def _rule_runs(segments: list[tuple[float, float, float]], tolerance: float) -> list[tuple[float, float, float]]:
+    """Join collinear ``(position, low, high)`` strokes that touch into runs.
+
+    ``_cluster_rules`` merges every stroke at one position, so the top rules of
+    two tables drawn side by side become a single rule spanning both. Here a
+    gap ends the run, which is what keeps separate tables separate.
+    """
+    runs: list[tuple[float, float, float]] = []
+    band: list[tuple[float, float, float]] = []
+
+    def close_band():
+        current = None
+        for position, low, high in sorted(band, key=lambda stroke: stroke[1]):
+            if current is not None and low <= current[2] + tolerance:
+                current[2] = max(current[2], high)
+                current[3].append(position)
+                continue
+            if current is not None:
+                runs.append((sum(current[3]) / len(current[3]), current[1], current[2]))
+            current = [position, low, high, [position]]
+        if current is not None:
+            runs.append((sum(current[3]) / len(current[3]), current[1], current[2]))
+
+    for stroke in sorted(segments):
+        if band and stroke[0] - band[-1][0] > tolerance:
+            close_band()
+            band = []
+        band.append(stroke)
+    close_band()
+    return runs
+
+
+def _ruled_frames(vector_data, region_box_pt, settings: dict) -> list[tuple[float, float, float, float]]:
+    """Boxes of the separately ruled frames inside a region, smallest first.
+
+    Rules that cross or touch belong to one frame. Two tables drawn apart share
+    no rule, so each comes back as its own frame. So does a sheet border, a
+    title block or a diagram: the caller decides which frames are schedules.
+    A frame needs three rules each way, the least a header and one row can have.
+    """
+    horizontals, verticals = _rule_segments(vector_data, region_box_pt, settings)
+    tolerance = settings["rule_cluster_tolerance_pt"]
+    rows = _rule_runs([(rule["y"], rule["x0"], rule["x1"]) for rule in horizontals], tolerance)
+    columns = sorted(_rule_runs([(rule["x"], rule["y0"], rule["y1"]) for rule in verticals], tolerance))
+    if len(rows) < 3 or len(columns) < 3 or len(rows) * len(columns) > MAX_FRAME_RULE_PAIRS:
+        return []
+    parent = list(range(len(rows) + len(columns)))
+
+    def root(index: int) -> int:
+        while parent[index] != index:
+            parent[index] = parent[parent[index]]
+            index = parent[index]
+        return index
+
+    column_positions = [column[0] for column in columns]
+    for row_index, (y, x_low, x_high) in enumerate(rows):
+        first = bisect.bisect_left(column_positions, x_low - tolerance)
+        last = bisect.bisect_right(column_positions, x_high + tolerance)
+        for column_index in range(first, last):
+            _, y_low, y_high = columns[column_index]
+            if y_low - tolerance <= y <= y_high + tolerance:
+                parent[root(row_index)] = root(len(rows) + column_index)
+    members: dict[int, tuple[list, list]] = defaultdict(lambda: ([], []))
+    for index in range(len(parent)):
+        if index < len(rows):
+            members[root(index)][0].append(rows[index])
+        else:
+            members[root(index)][1].append(columns[index - len(rows)])
+    frames = [
+        (
+            min(row[1] for row in frame_rows),
+            min(column[1] for column in frame_columns),
+            max(row[2] for row in frame_rows),
+            max(column[2] for column in frame_columns),
+        )
+        for frame_rows, frame_columns in members.values()
+        if len(frame_rows) >= 3 and len(frame_columns) >= 3
+    ]
+
+    def area(box) -> float:
+        return (box[2] - box[0]) * (box[3] - box[1])
+
+    return sorted(sorted(frames, key=area, reverse=True)[:MAX_FRAMES], key=area)
 
 
 def _make_cell_text(box_pt, chars, words, ocr_fn=None, image_coverage=0.0, settings=None):
@@ -1213,6 +1312,76 @@ def _score_table(table: dict | None) -> int:
     return score
 
 
+def _reads_as_schedule(table: dict | None) -> bool:
+    """True when a table has a mark column, a size or quantity, and real marks.
+
+    This is what separates a door or window schedule from the other ruled
+    frames on a sheet, such as a revision table or a title block.
+    """
+    if not table:
+        return False
+    mapping = table.get("column_mapping") or {}
+    if "mark" not in mapping or not {"qty", "width", "height"} & set(mapping):
+        return False
+    rows = table.get("rows") or []
+    marked = sum(1 for row in rows if MARK_VALUE.fullmatch((row.get("original_mark") or "").strip()))
+    return marked >= 1 and marked * 2 >= len(rows)
+
+
+def _frame_region(box_pt, width: float, height: float) -> list[float]:
+    """A normalised region around a frame, with room for its outer rules."""
+    padded = (box_pt[0] - FRAME_PAD_PT, box_pt[1] - FRAME_PAD_PT, box_pt[2] + FRAME_PAD_PT, box_pt[3] + FRAME_PAD_PT)
+    return [min(max(value, 0.0), 1.0) for value in _norm_box(padded, width, height)]
+
+
+def _schedule_region(table: dict, region: list[float]) -> dict:
+    """Describe one schedule found inside a larger region, for re-selection.
+
+    The marks are the lowest and highest in the table, not the first and last
+    rows, so a schedule that lists W03 before W01 still reads "W01 to W05".
+    """
+    marks = sorted(
+        (row["mark_key"], row["original_mark"])
+        for row in table.get("rows") or []
+        if (row.get("original_mark") or "").strip()
+    )
+    return {
+        "region": region,
+        "rows": len(table.get("rows") or []),
+        "first_mark": marks[0][1] if marks else "",
+        "last_mark": marks[-1][1] if marks else "",
+        "strategy": table.get("strategy", ""),
+    }
+
+
+def _separate_schedules(vector_data, sheet, region_box_pt, settings: dict) -> list[dict]:
+    """Find the schedules that sit in their own ruled frames inside a region.
+
+    Each frame is extracted on its own, exactly as if it had been selected, and
+    kept when the result reads as a schedule. A frame that encloses a schedule
+    already found, such as the sheet border, is the container and not a table.
+    """
+    frames = _ruled_frames(vector_data, region_box_pt, settings)
+    if len(frames) < 2:
+        return []
+    width = max(float(sheet.width_pt), 1.0)
+    height = max(float(sheet.height_pt), 1.0)
+    found: list[tuple[tuple, dict]] = []
+    for frame in frames:
+        if any(
+            frame[0] <= box[0] + 1 and frame[1] <= box[1] + 1 and frame[2] >= box[2] - 1 and frame[3] >= box[3] - 1
+            for box, _ in found
+        ):
+            continue
+        region = _frame_region(frame, width, height)
+        table = extract_schedule_region(vector_data, sheet, region, settings=settings, _split=False)["table"]
+        if _reads_as_schedule(table):
+            found.append((frame, _schedule_region(table, region)))
+    # Reading order: top of the sheet first, then left to right.
+    found.sort(key=lambda item: (-item[0][3], item[0][0]))
+    return [described for _, described in found]
+
+
 def extract_schedule_region(
     vector_data,
     sheet,
@@ -1223,8 +1392,14 @@ def extract_schedule_region(
     ocr_fn=None,
     pdfplumber_info: dict | None = None,
     guides: dict | None = None,
+    _split: bool = True,
 ) -> dict:
     """Extract one schedule table from a selected region.
+
+    A region that holds more than one schedule is not extracted: merging two
+    tables into one grid loses rows without a trace. The result then carries no
+    table, a warning, and ``schedule_regions`` with a region for each schedule
+    found so that each can be extracted on its own.
 
     ``vector_data`` is the cached ``PageVectorData`` for the sheet page.
     ``region`` is a normalised ``[x0, y0, x1, y1]`` box. Both strategies run on
@@ -1270,6 +1445,7 @@ def extract_schedule_region(
                 "strategy": "manual_guides",
                 "table": None,
                 "tables": [],
+                "schedule_regions": [],
                 "strategy_comparison": [],
                 "diagnostics": {**diagnostics_common, "error": "invalid_guides"},
                 "warnings": ["Row and column guides need at least two positions each."],
@@ -1292,6 +1468,7 @@ def extract_schedule_region(
             "strategy": "manual_guides",
             "table": table,
             "tables": [table],
+            "schedule_regions": [],
             "strategy_comparison": [
                 {
                     "strategy": "manual_guides",
@@ -1356,11 +1533,19 @@ def extract_schedule_region(
         else:
             chosen = None
             chosen_strategy = "none"
-    multiple_tables = False
-    if requested == "auto":
+    schedule_regions = _separate_schedules(vector_data, sheet, region_box_pt, cfg) if _split else []
+    multiple_tables = len(schedule_regions) > 1
+    if not multiple_tables:
+        schedule_regions = []
+    if requested == "auto" and not multiple_tables:
         column_start = time.perf_counter()
         column_tables = _column_schedule_candidates(vector_data, sheet, region_box_pt, chars, words, image_coverage, ocr_fn, cfg)
         multiple_tables = len(column_tables) > 1
+        if multiple_tables:
+            schedule_regions = [
+                _schedule_region(table, _frame_region(_page_box(table["box"], width, height), width, height))
+                for table in column_tables
+            ]
         if len(column_tables) == 1:
             column_table, = column_tables
             comparison.append({
@@ -1371,13 +1556,16 @@ def extract_schedule_region(
             })
             if _score_table(column_table) >= _score_table(chosen):
                 chosen, chosen_strategy = column_table, "column_schedule"
-        elif multiple_tables:
-            chosen, chosen_strategy = None, "none"
+    if multiple_tables:
+        chosen, chosen_strategy = None, "none"
     for row in comparison:
         row["chosen"] = row["strategy"] == chosen_strategy
     warnings = []
     if multiple_tables:
-        warnings.append("More than one schedule was found. Select a single door or window table and extract again.")
+        warnings.append(
+            f"{len(schedule_regions)} schedules were found in this region, so none was extracted. "
+            "Extract each schedule on its own."
+        )
     elif chosen is None:
         warnings.append("No schedule table could be extracted with ruled or text-alignment strategies. Use manual row/column guides or manual entry.")
     elif chosen_strategy == "text_alignment" and ruled_table is None:
@@ -1400,6 +1588,7 @@ def extract_schedule_region(
         "strategy": chosen_strategy,
         "table": chosen,
         "tables": [chosen] if chosen else [],
+        "schedule_regions": schedule_regions,
         "strategy_comparison": comparison,
         "diagnostics": diagnostics,
         "warnings": warnings,

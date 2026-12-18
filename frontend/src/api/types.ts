@@ -2375,6 +2375,14 @@ export interface ScheduleTablePayload {
   diagnostics?: Record<string, unknown>
 }
 
+export interface ScheduleRegionSuggestion {
+  region: number[]
+  rows: number
+  first_mark: string
+  last_mark: string
+  strategy: string
+}
+
 export interface ScheduleExtractionRunPayload {
   run_id: string
   sheet_id: string
@@ -2393,6 +2401,8 @@ export interface ScheduleExtractionRunPayload {
   note: string
   table: ScheduleTablePayload | null
   tables: ScheduleTablePayload[]
+  /** Set when the region held several schedules: one region per schedule to extract on its own. */
+  schedule_regions?: ScheduleRegionSuggestion[]
   strategy_comparison: ScheduleStrategyComparison[]
   diagnostics: {
     chars_in_region?: number

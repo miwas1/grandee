@@ -465,3 +465,42 @@ Not fixed, observed on these drawings:
   13 known files by content hash, so results on those files do not show what a
   new upload gets. It was generated before the renderer fix; regenerate it or
   compare against byte-altered copies when judging detection.
+
+## 18 December 2026 — Regions holding more than one schedule
+
+Session: Claude Code, local. No model was called at runtime.
+
+Task: the item left open above — a schedule region that covers two tables
+returned one of them, with rows blanked or missing and no warning.
+
+Cause: every strategy built one grid from all the rules in the region. Rules
+were merged by position alone, so two tables side by side shared one set of row
+guides and two stacked tables shared one set of column guides. The existing
+"more than one schedule" check only counted column-per-opening candidates, and
+the merged rules stopped the second candidate from being recognised.
+
+Fix:
+- Rules that cross or touch are grouped into ruled frames
+  (`_ruled_frames`), using runs that end at a gap (`_rule_runs`). Each frame is
+  extracted on its own, exactly as if it had been selected, and kept when it
+  reads as a schedule: a mark column, a size or quantity column, and real
+  marks. A frame that encloses a schedule already found, such as a sheet
+  border, is not counted, and neither is a revision table or a diagram.
+- When two or more schedules are found the region is not extracted, for any
+  strategy: status `no_table`, no records, and a warning that says how many
+  were found. The response carries `schedule_regions`, one entry per schedule
+  with its region, row count and lowest and highest mark.
+- The Schedules panel shows one button per schedule found, for example
+  "Extract W01 to W21 (21 rows)". It selects that schedule on the drawing and
+  extracts it.
+- `DETECTOR_VERSION` is now `schedule-extract-4`, so results cached before this
+  change and before the schedule fixes above are extracted again.
+
+Files: `backend/core/services/{schedule_extraction,schedule_service}.py`,
+`backend/core/tests/test_schedule_extraction.py`; frontend
+`api/types.ts`, `hooks/useScheduleWorkspace.ts`,
+`components/SchedulePanel.tsx`, `components/scheduleExtraction.test.ts`,
+`index.css`.
+
+Not covered: schedules with no ruled frame of their own. Two borderless
+tables, or two tables that share a rule, are still read as one region.

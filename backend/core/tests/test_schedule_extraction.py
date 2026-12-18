@@ -641,3 +641,173 @@ class TransposedScheduleTests(ScheduleExtractionBase):
         mark, qty = (records["D01"]["cell_boxes"][field] for field in ("mark", "qty"))
         self.assertEqual(mark[0], qty[0])
         self.assertGreater(mark[1], qty[1])
+
+
+WINDOW_ROWS = [
+    ["MARK", "WIDTH", "HEIGHT", "QTY"],
+    ["W01", "1200", "1500", "2"],
+    ["W02", "900", "1200", "4"],
+    ["W03", "600", "600", "1"],
+]
+DOOR_ROWS = [
+    ["MARK", "WIDTH", "HEIGHT", "QTY"],
+    ["D01", "900", "2100", "3"],
+    ["D02", "800", "2100", "5"],
+    ["D03", "1800", "2100", "1"],
+    ["D04", "700", "2100", "2"],
+    ["D05", "900", "2400", "1"],
+]
+NARROW = [50.0, 50.0, 50.0, 40.0]
+
+
+def region_around(*bounds):
+    return region_for(
+        min(box[0] for box in bounds),
+        min(box[1] for box in bounds),
+        max(box[2] for box in bounds),
+        max(box[3] for box in bounds),
+    )
+
+
+class SeveralSchedulesInOneRegionTests(ScheduleExtractionBase):
+    """A region holding two schedules must never come back as one merged table."""
+
+    def assert_two_schedules_reported(self, body):
+        self.assertEqual(body["status"], "no_table")
+        self.assertIsNone(body["table"])
+        self.assertEqual(body["records"], [])
+        self.assertEqual(ScheduleRecord.objects.filter(run_id=body["run_id"]).count(), 0)
+        self.assertTrue(any("2 schedules were found" in warning for warning in body["warnings"]), body["warnings"])
+        self.assertEqual(len(body["schedule_regions"]), 2)
+
+    def test_side_by_side_tables_are_reported_and_each_extracts_whole(self):
+        canvas = Canvas(W, H)
+        # Different row heights, as on real sheets: one table's rules fall
+        # between the other's rows, which used to blank or drop rows.
+        windows = draw_ruled_table(canvas, WINDOW_ROWS, x0=40.0, col_widths=NARROW, row_h=30.0)
+        doors = draw_ruled_table(canvas, DOOR_ROWS, x0=320.0, col_widths=NARROW, row_h=22.0)
+        self.upload_canvas(canvas)
+        body = self.extract(region_around(windows, doors)).json()
+        self.assert_two_schedules_reported(body)
+        found = {(item["first_mark"], item["last_mark"], item["rows"]) for item in body["schedule_regions"]}
+        self.assertEqual(found, {("W01", "W03", 3), ("D01", "D05", 5)})
+        marks = set()
+        for item in body["schedule_regions"]:
+            single = self.extract(item["region"]).json()
+            self.assertEqual(single["status"], "ok")
+            self.assertEqual(single["schedule_regions"], [])
+            self.assertFalse(any("schedules were found" in warning for warning in single["warnings"]))
+            self.assertTrue(all(row["qty_explicit"] for row in single["records"]))
+            marks.update(row["original_mark"] for row in single["records"])
+        self.assertEqual(marks, {"W01", "W02", "W03", "D01", "D02", "D03", "D04", "D05"})
+
+    def test_stacked_tables_are_reported_top_first(self):
+        canvas = Canvas(W, H)
+        doors = draw_ruled_table(canvas, DOOR_ROWS, x0=80.0, y_top=700.0, col_widths=NARROW, row_h=22.0)
+        windows = draw_ruled_table(canvas, WINDOW_ROWS, x0=80.0, y_top=400.0, col_widths=NARROW, row_h=30.0)
+        self.upload_canvas(canvas)
+        body = self.extract(region_around(windows, doors)).json()
+        self.assert_two_schedules_reported(body)
+        self.assertEqual([item["first_mark"] for item in body["schedule_regions"]], ["D01", "W01"])
+
+    def test_found_schedule_is_named_by_its_lowest_and_highest_mark(self):
+        canvas = Canvas(W, H)
+        unordered = [WINDOW_ROWS[0], WINDOW_ROWS[3], WINDOW_ROWS[1], WINDOW_ROWS[2], ["W03", "600", "900", "2"]]
+        windows = draw_ruled_table(canvas, unordered, x0=40.0, col_widths=NARROW, row_h=30.0)
+        doors = draw_ruled_table(canvas, DOOR_ROWS, x0=320.0, col_widths=NARROW, row_h=22.0)
+        self.upload_canvas(canvas)
+        body = self.extract(region_around(windows, doors)).json()
+        named = {(item["first_mark"], item["last_mark"], item["rows"]) for item in body["schedule_regions"]}
+        self.assertEqual(named, {("W01", "W03", 4), ("D01", "D05", 5)})
+
+    def test_stacked_column_per_opening_schedules_are_reported(self):
+        canvas = Canvas(W, H)
+
+        def column_schedule(prefix, y_top):
+            rows = [
+                ["ID", f"{prefix}01", f"{prefix}02", f"{prefix}03"],
+                ["Quantity", "2", "1", "4"],
+                ["Height (mm)", "2100", "2200", "2400"],
+                ["Width (mm)", "900", "1600", "1800"],
+                ["Description", "Timber", "Glazed", "Steel"],
+            ]
+            return draw_ruled_table(canvas, rows, y_top=y_top, col_widths=[115, 85, 85, 85])
+
+        doors = column_schedule("D", 720.0)
+        windows = column_schedule("W", 400.0)
+        self.upload_canvas(canvas)
+        body = self.extract(region_around(windows, doors)).json()
+        self.assert_two_schedules_reported(body)
+        self.assertEqual([item["first_mark"] for item in body["schedule_regions"]], ["D01", "W01"])
+        single = self.extract(body["schedule_regions"][1]["region"]).json()
+        self.assertEqual(set(self.records_by_mark(single)), {"W01", "W02", "W03"})
+
+    def test_requested_strategy_does_not_merge_two_tables_either(self):
+        canvas = Canvas(W, H)
+        windows = draw_ruled_table(canvas, WINDOW_ROWS, x0=40.0, col_widths=NARROW, row_h=30.0)
+        doors = draw_ruled_table(canvas, DOOR_ROWS, x0=320.0, col_widths=NARROW, row_h=22.0)
+        self.upload_canvas(canvas)
+        for strategy in ("ruled", "text_alignment"):
+            with self.subTest(strategy=strategy):
+                self.assert_two_schedules_reported(
+                    self.extract(region_around(windows, doors), strategy=strategy).json()
+                )
+
+    def test_border_and_revision_table_do_not_count_as_schedules(self):
+        canvas = Canvas(W, H)
+        canvas.rect(20, 20, W - 40, H - 40)
+        doors = draw_ruled_table(canvas, DOOR_ROWS, x0=80.0, y_top=700.0, col_widths=NARROW, row_h=22.0)
+        draw_ruled_table(
+            canvas,
+            [["NO.", "DESCRIPTION", "DATE"], ["1", "Issued for approval", "01.02.26"], ["2", "Issued for tender", "01.03.26"]],
+            x0=330.0,
+            y_top=200.0,
+            col_widths=[40.0, 120.0, 60.0],
+            row_h=20.0,
+        )
+        self.upload_canvas(canvas)
+        # The whole sheet: the border encloses the schedule and the revision
+        # table is a second ruled frame, but only one of them is a schedule.
+        whole = self.extract([0.0, 0.0, 1.0, 1.0]).json()
+        self.assertEqual(whole["schedule_regions"], [])
+        self.assertFalse(any("schedules were found" in warning for warning in whole["warnings"]))
+        single = self.extract(region_for(*doors)).json()
+        self.assertEqual(set(self.records_by_mark(single)), {"D01", "D02", "D03", "D04", "D05"})
+        self.assertEqual(single["schedule_regions"], [])
+
+    def test_diagram_drawn_inside_a_table_is_not_a_schedule_and_does_not_hide_it(self):
+        canvas = Canvas(W, H)
+        rows = [WINDOW_ROWS[0], ["W01", "1200", "1500", "2"], ["W02", "900", "1200", "4"]]
+        windows = draw_ruled_table(canvas, rows, x0=40.0, col_widths=[50.0, 50.0, 50.0, 90.0], row_h=60.0)
+        # A glazing-bar sketch inside the last cell of the first data row,
+        # touching none of the table's rules.
+        for offset in (0.0, 12.0, 24.0):
+            canvas.line(232.0, 575.0 + offset, 268.0, 575.0 + offset, 0.4)
+            canvas.line(232.0 + offset * 1.5, 575.0, 232.0 + offset * 1.5, 599.0, 0.4)
+        doors = draw_ruled_table(canvas, DOOR_ROWS, x0=320.0, col_widths=NARROW, row_h=22.0)
+        self.upload_canvas(canvas)
+        body = self.extract(region_around(windows, doors)).json()
+        self.assert_two_schedules_reported(body)
+        self.assertEqual(
+            {(item["first_mark"], item["rows"]) for item in body["schedule_regions"]}, {("W01", 2), ("D01", 5)}
+        )
+
+
+class RuledFrameTests(GrandeeAPITestCase):
+    settings = schedule_extraction.resolve_settings(None)
+
+    def test_rules_that_only_line_up_stay_separate_runs(self):
+        runs = schedule_extraction._rule_runs(
+            [(100.0, 10.0, 60.0), (100.4, 60.0, 110.0), (100.2, 200.0, 260.0)], 2.0
+        )
+        self.assertEqual([(round(low), round(high)) for _, low, high in runs], [(10, 110), (200, 260)])
+
+    def test_frames_need_three_rules_each_way_and_come_smallest_first(self):
+        def grid(x0, y0, columns, rows, step):
+            lines = [Segment(x0, y0 + step * i, x0 + step * columns, y0 + step * i) for i in range(rows + 1)]
+            lines += [Segment(x0 + step * i, y0, x0 + step * i, y0 + step * rows) for i in range(columns + 1)]
+            return lines
+
+        vector = SimpleNamespace(lines=[*grid(10, 10, 4, 4, 40), *grid(300, 10, 2, 2, 30), *grid(450, 10, 1, 1, 50)])
+        frames = schedule_extraction._ruled_frames(vector, (0, 0, 600, 400), self.settings)
+        self.assertEqual([tuple(round(value) for value in frame) for frame in frames], [(300, 10, 360, 70), (10, 10, 170, 170)])

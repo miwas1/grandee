@@ -258,6 +258,7 @@ def run_payload(run: ScheduleExtractionRun, *, cached: bool = False) -> dict:
         "note": result.get("note", ""),
         "table": result.get("table"),
         "tables": result.get("tables") or [],
+        "schedule_regions": result.get("schedule_regions") or [],
         "strategy_comparison": result.get("strategy_comparison") or [],
         "diagnostics": diagnostics,
         "timings_ms": result.get("timings_ms") or {},

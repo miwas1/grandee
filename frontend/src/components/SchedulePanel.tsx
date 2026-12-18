@@ -257,6 +257,28 @@ export function SchedulePanel({
                   {warning}
                 </div>
               ))}
+              {run.schedule_regions?.length ? (
+                <div className="schedule-found" role="group" aria-label="Schedules found in this region">
+                  {run.schedule_regions.map((found, index) => {
+                    const marks =
+                      found.first_mark && found.last_mark && found.first_mark !== found.last_mark
+                        ? `${found.first_mark} to ${found.last_mark}`
+                        : found.first_mark || `Schedule ${index + 1}`
+                    return (
+                      <button
+                        key={found.region.join(',')}
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => void workspace.extract(false, found.region)}
+                        disabled={busy}
+                        title="Select this schedule on the drawing and extract it on its own"
+                      >
+                        Extract {marks} ({found.rows} row{found.rows === 1 ? '' : 's'})
+                      </button>
+                    )
+                  })}
+                </div>
+              ) : null}
               {table?.unsupported_features?.length ? (
                 <div className="entity-sub" role="status">
                   Unsupported features flagged: {table.unsupported_features.join(', ')}

@@ -339,6 +339,66 @@ describe('Schedule extraction panel', () => {
     expect(calls.some((call) => call.startsWith('POST') && call.endsWith('/schedule-records'))).toBe(true)
     expect(bodies.length).toBeGreaterThan(0)
   })
+
+  it('offers each schedule found in a region and extracts the one chosen', async () => {
+    const doors = [0.46, 0.5, 0.75, 0.94]
+    const windows = [0.05, 0.03, 0.41, 0.98]
+    const several = runPayload({
+      status: 'no_table',
+      strategy: 'none',
+      table: null,
+      tables: [],
+      records: [],
+      counts: { rows: 0 },
+      warnings: ['2 schedules were found in this region, so none was extracted. Extract each schedule on its own.'],
+      schedule_regions: [
+        { region: windows, rows: 21, first_mark: 'W01', last_mark: 'W21', strategy: 'ruled' },
+        { region: doors, rows: 1, first_mark: 'D01', last_mark: 'D01', strategy: 'ruled' },
+      ],
+    })
+    const regions: unknown[] = []
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input)
+        const method = init?.method ?? 'GET'
+        const json = (body: unknown) =>
+          new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } })
+        if (url.includes('/day4/status')) return json({ schedule_extraction_enabled: true })
+        if (url.endsWith('/sheets/s1/schedule-extractions') && method === 'POST') {
+          const region = JSON.parse(String(init?.body ?? '{}')).region
+          regions.push(region)
+          return json(regions.length === 1 ? several : runPayload({ region }))
+        }
+        if (url.includes('/sheets/s1/schedule-records') && method === 'GET') return json({ sheet_id: 's1', records: [] })
+        return json({})
+      }),
+    )
+    act(() => {
+      root.render(createElement(Harness))
+    })
+    await flush()
+    click(container.querySelector('[data-testid="set-region"]'))
+    await flush(1)
+    const button = (label: string) =>
+      Array.from(container.querySelectorAll('button')).find((item) => (item.textContent ?? '').includes(label)) ?? null
+    click(button('Extract schedule'))
+    await flush()
+    expect(container.textContent).toContain('2 schedules were found')
+    const found = container.querySelector('[aria-label="Schedules found in this region"]')
+    expect(Array.from(found?.querySelectorAll('button') ?? []).map((item) => item.textContent)).toEqual([
+      'Extract W01 to W21 (21 rows)',
+      'Extract D01 (1 row)',
+    ])
+
+    click(button('Extract W01 to W21'))
+    await flush()
+    // The chosen schedule's region is what gets extracted and what stays selected.
+    expect(regions).toEqual([[0.1, 0.1, 0.6, 0.6], windows])
+    expect(container.textContent).toContain('[0.05, 0.03, 0.41, 0.98]')
+    expect(container.querySelector('[aria-label="Schedules found in this region"]')).toBeNull()
+    expect(container.textContent).toContain('D01')
+  })
 })
 
 describe('Schedule overlay', () => {
