@@ -746,6 +746,7 @@ export interface SheetCoverage {
 export interface ReferenceSettings {
   mode: 'auto' | 'uniform'
   orientation_deg: number | null
+  display_rotation?: number | null
   region_index: number | null
   extent: number[] | null
   origin: number[] | null

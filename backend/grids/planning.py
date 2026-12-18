@@ -70,11 +70,12 @@ def _axes_pt(geometry, axes: list[GridAxis]):
     return [f.denormalise(a.x0, a.y0) + f.denormalise(a.x1, a.y1) for a in axes]
 
 
-def build_profile(sheet: Sheet, geometry=None) -> SheetPlanProfile:
+def build_profile(sheet: Sheet, geometry=None, regions=None) -> SheetPlanProfile:
     geometry = geometry or _geometry(sheet)
     frame = geometry.frame
     axes_pt = _axes_pt(geometry, _original_axes(sheet))
-    regions = plan_regions(geometry, axes_pt)
+    if regions is None:
+        regions = plan_regions(geometry, axes_pt)
     segments = {s.id: s for s in usable_segments(geometry, axes_pt)}
     payload = []
     for region in regions:
@@ -86,7 +87,10 @@ def build_profile(sheet: Sheet, geometry=None) -> SheetPlanProfile:
     orientation = dominant_orientation(list(segments.values()))
     notes = list(geometry.notes)
     if not regions:
-        notes.append("No building line work was found on this sheet.")
+        notes.append(
+            "Linework was read, but no plan region could be isolated. Select an extent around one floor plan."
+            if geometry.segments else "No vector or raster linework could be read on this sheet."
+        )
     profile, _ = SheetPlanProfile.objects.update_or_create(
         sheet=sheet,
         defaults={"mode": geometry.mode, "orientation_deg": orientation, "regions": payload, "notes": notes},
@@ -351,7 +355,7 @@ def generate(sheet: Sheet, raw_settings: dict | None = None) -> list[GridSystem]
         grids = _generate(geometry, settings, existing, regions)
     except ValueError as exc:
         raise services.GridError(str(exc))
-    build_profile(sheet, geometry)
+    build_profile(sheet, geometry, regions)
 
     changes: list[dict] = []
     created: list[GridSystem] = []

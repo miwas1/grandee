@@ -19,7 +19,7 @@ import { api } from '../api/client'
 import type { GridAxis, GridSystem, Tool } from '../api/types'
 import type { GridWorkspace } from '../hooks/useGridWorkspace'
 import { AXIS_VISUAL_LABEL, BASIS_LABEL, axisVisual, orderedAxes, scoreRows } from '../lib/grid'
-import { CoverageSection, ReferenceGridForm, VersionHistory } from './ReferenceGridSections'
+import { CoverageSection, ReferenceGridForm, VersionHistory, type ReferenceExtent } from './ReferenceGridSections'
 import { handled } from '../lib/async'
 import { EditableCell, ErrorBanner, Spinner } from './ui'
 
@@ -33,7 +33,7 @@ const SOURCE_LABEL: Record<string, string> = {
   none: 'none',
 }
 
-export function GridPanel({ grid, tool, onToolChange }: { grid: GridWorkspace; tool: Tool; onToolChange: (tool: Tool) => void }) {
+export function GridPanel({ grid, tool, onToolChange, referenceExtent }: { grid: GridWorkspace; tool: Tool; onToolChange: (tool: Tool) => void; referenceExtent: ReferenceExtent }) {
   const run = grid.data?.latest_run ?? null
   const history = grid.data?.history
   const liveAxes = grid.systems.reduce((total, system) => total + system.counts.axes, 0)
@@ -109,7 +109,7 @@ export function GridPanel({ grid, tool, onToolChange }: { grid: GridWorkspace; t
         </div>
 
         <CoverageSection grid={grid} />
-        <ReferenceGridForm grid={grid} />
+        <ReferenceGridForm grid={grid} extent={referenceExtent} />
 
         {grid.loading ? (
           <div className="inspector-section">

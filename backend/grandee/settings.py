@@ -61,7 +61,10 @@ else:
         "default": {
             "ENGINE": "django.db.backends.sqlite3",
             "NAME": os.environ.get("GRANDEE_DB_PATH", BASE_DIR / "db.sqlite3"),
-            "OPTIONS": {"timeout": 20},
+            # Some viewer requests read current state before writing a derived
+            # profile. Waiting at transaction start avoids a SQLite lock upgrade
+            # failing immediately when a second request is already writing.
+            "OPTIONS": {"timeout": 30, "transaction_mode": "IMMEDIATE"},
         }
     }
 

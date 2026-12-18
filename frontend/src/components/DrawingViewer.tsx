@@ -153,6 +153,8 @@ export function DrawingViewer({
   modalOpen?: boolean
 }) {
   const stageRef = useRef<StageHandle>(null)
+  const [referenceExtent, setReferenceExtent] = useState<{ sheetId: string; box: number[] | null; selecting: boolean } | null>(null)
+  const currentExtent = referenceExtent?.sheetId === sheet.id ? referenceExtent : null
   const [zoom, setZoom] = useState(1)
   // Outline of the region / empty cell being reviewed (Review panel overlay).
   const [reviewLayer, setReviewLayer] = useState<ReviewOverlayTarget | null>(null)
@@ -1077,6 +1079,12 @@ export function DrawingViewer({
               grid.createAxis(start, end)
               onToolChange('select')
             }}
+            referenceExtent={grid.panelOpen ? {
+              selecting: currentExtent?.selecting ?? false,
+              box: currentExtent?.box ?? null,
+              onSelect: (box) => setReferenceExtent({ sheetId: sheet.id, box, selecting: false }),
+              onCancel: () => setReferenceExtent({ sheetId: sheet.id, box: currentExtent?.box ?? null, selecting: false }),
+            } : undefined}
             reviewLayer={reviewOpen ? reviewLayer : null}
             highlightedEntityIds={highlightedEntityIds}
             measureHighlight={measureHighlight && (!measureHighlight.sheet_id || measureHighlight.sheet_id === sheet.id) ? measureHighlight : null}
@@ -1166,7 +1174,18 @@ export function DrawingViewer({
             }}
           />
         ) : grid.panelOpen ? (
-          <GridPanel grid={grid} tool={tool} onToolChange={onToolChange} />
+          <GridPanel
+            grid={grid}
+            tool={tool}
+            onToolChange={onToolChange}
+            referenceExtent={{
+              box: currentExtent?.box ?? null,
+              selecting: currentExtent?.selecting ?? false,
+              select: () => setReferenceExtent({ sheetId: sheet.id, box: currentExtent?.box ?? null, selecting: true }),
+              clear: () => setReferenceExtent(null),
+              displayRotation: () => stageRef.current?.displayRotation() ?? null,
+            }}
+          />
         ) : benchmark.panelOpen ? (
           <BenchmarkPanel workspace={benchmark} sheet={sheet} />
         ) : detector.panelOpen ? (

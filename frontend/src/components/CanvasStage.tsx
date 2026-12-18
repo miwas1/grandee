@@ -49,6 +49,7 @@ export interface StageHandle {
   zoomIn: () => void
   zoomOut: () => void
   fit: () => void
+  displayRotation: () => number | null
   /** A screen-space vector (CSS px) expressed in normalised page units. */
   screenVectorToNormalised: (dx: number, dy: number) => [number, number] | null
 }
@@ -82,6 +83,12 @@ interface CanvasStageProps {
   reviewLayer?: ReviewLayerProps | null
   /** Vector wall suggestion proposals and region selection (only while Walls is open). */
   wallLayer?: WallSuggestionLayerProps | null
+  referenceExtent?: {
+    selecting: boolean
+    box: number[] | null
+    onSelect: (box: number[]) => void
+    onCancel: () => void
+  }
   /** Opening host proposals and region selection (only while Hosts is open). */
   hostLayer?: HostSuggestionLayerProps | null
   /** Room proposals and region selection (only while Rooms is open). */
@@ -125,6 +132,7 @@ export const CanvasStage = forwardRef<StageHandle, CanvasStageProps>(function Ca
     similarityLayer,
     reviewLayer,
     wallLayer,
+    referenceExtent,
     hostLayer,
     roomLayer,
     scheduleLayer,
@@ -175,6 +183,10 @@ export const CanvasStage = forwardRef<StageHandle, CanvasStageProps>(function Ca
   const [dimDraft, setDimDraft] = useState<DimensionDraft | null>(null)
   const dimDraftRef = useRef<{ start: NormPoint; startX: number; startY: number } | null>(null)
   const [dimHover, setDimHover] = useState<DimensionHover | null>(null)
+  const regionPicker = referenceExtent?.selecting
+    ? { onDrawRegion: referenceExtent.onSelect, onCancelRegion: referenceExtent.onCancel }
+    : wallLayer?.tool === 'region' ? wallLayer : null
+  const regionPicking = Boolean(regionPicker)
   const dimMode = dimensionLayer?.tool.mode ?? 'none'
   const dimRegion = dimMode === 'region'
   const dimPointTool = dimMode === 'measure' || dimMode === 'calibrate' || dimMode === 'check' || dimMode === 'move'
@@ -266,6 +278,7 @@ export const CanvasStage = forwardRef<StageHandle, CanvasStageProps>(function Ca
         setZoom(1)
         setPan({ x: 0, y: 0 })
       },
+      displayRotation: () => renderedRef.current?.viewport.rotation ?? null,
       screenVectorToNormalised: (dx: number, dy: number) => {
         const current = renderedRef.current
         if (!current) return null
@@ -402,22 +415,22 @@ export const CanvasStage = forwardRef<StageHandle, CanvasStageProps>(function Ca
   useEffect(() => {
     wallDraftRef.current = null
     setWallDraft(null)
-  }, [wallLayer?.tool, sheet.id])
+  }, [regionPicking, sheet.id])
 
   useEffect(() => {
-    if (!wallLayer || wallLayer.tool !== 'region') return
+    if (!regionPicker) return
     const onKey = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.preventDefault()
         event.stopImmediatePropagation()
         wallDraftRef.current = null
         setWallDraft(null)
-        wallLayer.onCancelRegion()
+        regionPicker.onCancelRegion()
       }
     }
     window.addEventListener('keydown', onKey, true)
     return () => window.removeEventListener('keydown', onKey, true)
-  }, [wallLayer])
+  }, [regionPicker])
 
   useEffect(() => {
     hostDraftRef.current = null
@@ -626,7 +639,7 @@ export const CanvasStage = forwardRef<StageHandle, CanvasStageProps>(function Ca
       event.currentTarget.setPointerCapture(event.pointerId)
       return
     }
-    if (wallLayer && wallLayer.tool === 'region') {
+    if (regionPicking) {
       const point = toNormalised(event.clientX, event.clientY)
       if (!point) return
       const start: NormPoint = [point.x, point.y]
@@ -816,14 +829,14 @@ export const CanvasStage = forwardRef<StageHandle, CanvasStageProps>(function Ca
       setWallDraft(null)
       const point = toNormalised(event.clientX, event.clientY)
       const distance = Math.hypot(event.clientX - wallActive.startX, event.clientY - wallActive.startY)
-      if (!wallLayer || !point || distance < 4) return
+      if (!regionPicker || !point || distance < 4) return
       const bbox = [
         Math.min(wallActive.start[0], point.x),
         Math.min(wallActive.start[1], point.y),
         Math.max(wallActive.start[0], point.x),
         Math.max(wallActive.start[1], point.y),
       ]
-      if (bbox[2] - bbox[0] > 0.002 && bbox[3] - bbox[1] > 0.002) wallLayer.onDrawRegion(bbox)
+      if (bbox[2] - bbox[0] > 0.002 && bbox[3] - bbox[1] > 0.002) regionPicker.onDrawRegion(bbox)
       return
     }
     const simActive = simDraftRef.current
@@ -940,8 +953,9 @@ export const CanvasStage = forwardRef<StageHandle, CanvasStageProps>(function Ca
     ? 'Click a candidate to inspect it · colours show matched / false positive / duplicate / missed reference'
     : null
 
-  const wallHint =
-    wallLayer && wallLayer.tool === 'region'
+  const wallHint = referenceExtent?.selecting
+    ? 'Drag a rectangle around one floor plan · Esc cancels'
+    : wallLayer && wallLayer.tool === 'region'
       ? 'Drag a rectangle over the architectural plan region to suggest walls · Esc cancels'
       : null
 
@@ -1034,7 +1048,7 @@ export const CanvasStage = forwardRef<StageHandle, CanvasStageProps>(function Ca
   return (
     <div
       ref={stageRef}
-      className={`canvas-stage${tool !== 'select' || similarityDrawing || Boolean(wallLayer && wallLayer.tool === 'region') || Boolean(hostLayer && hostLayer.tool === 'region') || Boolean(roomLayer && roomLayer.tool === 'region') || Boolean(scheduleLayer && scheduleLayer.tool === 'region') || dimRegion || dimPointTool ? ' annotating' : ''}${tool === 'axis' ? ' drawing-axis' : ''}${dragging ? ' panning' : ''}`}
+      className={`canvas-stage${tool !== 'select' || similarityDrawing || regionPicking || Boolean(hostLayer && hostLayer.tool === 'region') || Boolean(roomLayer && roomLayer.tool === 'region') || Boolean(scheduleLayer && scheduleLayer.tool === 'region') || dimRegion || dimPointTool ? ' annotating' : ''}${tool === 'axis' ? ' drawing-axis' : ''}${dragging ? ' panning' : ''}`}
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}
@@ -1123,6 +1137,13 @@ export const CanvasStage = forwardRef<StageHandle, CanvasStageProps>(function Ca
                 <SimilarityOverlay layer={similarityLayer} draft={simDraft} toScreen={toScreen} toNormalised={toNormalised} />
               ) : null}
               {reviewLayer ? <ReviewOverlay layer={reviewLayer} toScreen={toScreen} /> : null}
+              {referenceExtent && (referenceExtent.box || (referenceExtent.selecting && wallDraft)) ? (() => {
+                const box = referenceExtent.selecting && wallDraft ? [...wallDraft.start, ...wallDraft.end] : referenceExtent.box
+                if (!box) return null
+                const a = toScreen({ x: box[0], y: box[1] })
+                const b = toScreen({ x: box[2], y: box[3] })
+                return a && b ? <rect className="reference-extent" x={Math.min(a.x, b.x)} y={Math.min(a.y, b.y)} width={Math.abs(a.x - b.x)} height={Math.abs(a.y - b.y)} fill="none" stroke="#7652a1" strokeWidth={2} strokeDasharray="6 4" /> : null
+              })() : null}
               {wallLayer ? (
                 <WallSuggestionOverlay layer={wallLayer} draft={wallDraft} toScreen={toScreen} />
               ) : null}

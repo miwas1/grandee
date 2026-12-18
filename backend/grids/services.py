@@ -626,7 +626,7 @@ def update_axis(
     verification=_UNSET,
     locked=_UNSET,
 ) -> GridAxis:
-    axis = GridAxis.objects.select_for_update().select_related("sheet", "system", "derived_from").get(id=axis.id)
+    axis = GridAxis.objects.select_for_update(of=("self",)).select_related("sheet", "system", "derived_from").get(id=axis.id)
     before = axis_snapshot(axis)
     edits_content = any(v is not _UNSET for v in (label, start, end, rotate_deg, translate, verification))
     if edits_content and axis.locked and locked is not False:

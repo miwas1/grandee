@@ -57,6 +57,7 @@ class ReferenceSettings:
     mode: str = "auto"  # auto | uniform
     orientation_deg: float | None = None  # None = dominant direction of the plan
     region_index: int | None = None  # None = every plan region
+    display_rotation: int | None = None
     extent: list[float] | None = None  # [x0, y0, x1, y1] normalised; overrides the region
     origin: list[float] | None = None  # normalised point of the first axes (uniform mode)
     max_axes: int = 12  # per family, automatic mode
@@ -109,6 +110,8 @@ class ReferenceSettings:
                 if not math.isfinite(value) or not 1 <= value <= 2000:
                     raise ValueError(f"{name} must be between 1 and 2000 paper millimetres.")
                 setattr(self, name, value)
+        if self.display_rotation is not None and self.display_rotation not in (0, 90, 180, 270):
+            raise ValueError("display_rotation must be a quarter turn.")
         if self.orientation_deg is not None:
             value = float(self.orientation_deg)
             if not math.isfinite(value) or abs(value) > 360:
@@ -683,11 +686,17 @@ def generate_reference_grids(
     else:
         margin_x, margin_y = 0.08 * width, 0.08 * height
         targets.append((0, (ox + margin_x, oy + margin_y, ox + width - margin_x, oy + height - margin_y), []))
-        notes.append("No building line work was found, so the reference grid covers the sheet's drawing area.")
+        if geometry.segments:
+            notes.append("Linework was read, but no plan region could be isolated. Select a floor extent to limit the grid.")
+        else:
+            notes.append("No linework was read, so the reference grid covers the sheet's drawing area.")
 
     grids: list[GeneratedGrid] = []
     for index, box, region_segments in targets:
         theta = settings.orientation_deg if settings.orientation_deg is not None else dominant_orientation(region_segments)
+        if settings.display_rotation is not None:
+            # Select the equivalent local axis that points closest to screen-right.
+            theta = settings.display_rotation + (theta - settings.display_rotation + 45) % 90 - 45
         frame = LocalFrame(theta)
         if region_segments and settings.extent is None:
             local = _local_box(frame, region_segments)
@@ -731,14 +740,45 @@ def generate_reference_grids(
         lo_u, hi_u, lo_v, hi_v = min(all_u), max(all_u), min(all_v), max(all_v)
         over = settings.overshoot_ratio * max(hi_u - lo_u, hi_v - lo_v)
         for axis in families["across"]:
-            axis.start = _clip(frame.to_page(axis.offset, lo_v - over), geometry)
-            axis.end = _clip(frame.to_page(axis.offset, hi_v + over), geometry)
+            axis.start = frame.to_page(axis.offset, lo_v - over)
+            axis.end = frame.to_page(axis.offset, hi_v + over)
         for axis in families["up"]:
-            axis.start = _clip(frame.to_page(lo_u - over, axis.offset), geometry)
-            axis.end = _clip(frame.to_page(hi_u + over, axis.offset), geometry)
-        report["axes"] = len(families["across"]) + len(families["up"])
-        grids.append(GeneratedGrid(index, box, theta, families["across"] + families["up"], report))
+            axis.start = frame.to_page(lo_u - over, axis.offset)
+            axis.end = frame.to_page(hi_u + over, axis.offset)
+        axes = families["across"] + families["up"]
+        if settings.extent is not None:
+            clipped_axes = []
+            for axis in axes:
+                segment = _clip_to_extent(axis.start, axis.end, box)
+                if segment is not None:
+                    axis.start, axis.end = segment
+                    clipped_axes.append(axis)
+            axes = clipped_axes
+            if not axes:
+                raise ValueError("No grid axes intersect the selected extent.")
+        else:
+            for axis in axes:
+                axis.start = _clip(axis.start, geometry)
+                axis.end = _clip(axis.end, geometry)
+        report["axes"] = len(axes)
+        grids.append(GeneratedGrid(index, box, theta, axes, report))
     return grids
+
+
+def _clip_to_extent(start, end, box):
+    lower, upper = 0.0, 1.0
+    dx, dy = end[0] - start[0], end[1] - start[1]
+    for value, delta, minimum, maximum in zip(start, (dx, dy), box[:2], box[2:]):
+        if abs(delta) < 1e-10:
+            if value < minimum - 1e-8 or value > maximum + 1e-8:
+                return None
+            continue
+        entry, exit = sorted(((minimum - value) / delta, (maximum - value) / delta))
+        lower, upper = max(lower, entry), min(upper, exit)
+        if upper - lower < 1e-9:
+            return None
+    return ((start[0] + dx * lower, start[1] + dy * lower),
+            (start[0] + dx * upper, start[1] + dy * upper))
 
 
 def _clip(point: tuple[float, float], geometry: PageGeometry) -> tuple[float, float]:

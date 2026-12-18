@@ -216,8 +216,16 @@ export function settingsFromForm(form: FormState): Partial<ReferenceSettings> | 
   return settings
 }
 
+export interface ReferenceExtent {
+  box: number[] | null
+  selecting: boolean
+  select: () => void
+  clear: () => void
+  displayRotation: () => number | null
+}
+
 /** Milestone 2: generate a REF reference grid with user settings. */
-export function ReferenceGridForm({ grid }: { grid: GridWorkspace }) {
+export function ReferenceGridForm({ grid, extent }: { grid: GridWorkspace; extent: ReferenceExtent }) {
   const [open, setOpen] = useState(false)
   const [form, setForm] = useState<FormState>(INITIAL)
   const [error, setError] = useState<string | null>(null)
@@ -231,7 +239,7 @@ export function ReferenceGridForm({ grid }: { grid: GridWorkspace }) {
       return
     }
     setError(null)
-    void grid.generate(settings).catch(() => undefined)
+    void grid.generate({ ...settings, extent: extent.box ?? settings.extent, display_rotation: extent.displayRotation() }).catch(() => undefined)
   }
 
   return (
@@ -245,12 +253,16 @@ export function ReferenceGridForm({ grid }: { grid: GridWorkspace }) {
         original engineering grids, and their spacing is never a measurement.
       </p>
       <div className="grid-row-actions">
-        <button type="button" className="btn btn-sm btn-primary" onClick={() => void grid.generate(null).catch(() => undefined)} disabled={grid.generating}>
-          {grid.generating ? <Spinner label="Generating…" /> : (<><Wand2 size={12} /> Generate from plan</>)}
+        <button type="button" className="btn btn-sm btn-primary" onClick={() => void grid.generate({ extent: extent.box, display_rotation: extent.displayRotation() }).catch(() => undefined)} disabled={grid.generating || extent.selecting}>
+          {grid.generating ? <Spinner label="Generating…" /> : (<><Wand2 size={12} /> {extent.box ? 'Generate for selected extent' : 'Generate from plan'}</>)}
         </button>
         <button type="button" className="btn btn-sm btn-ghost" aria-expanded={open} onClick={() => setOpen(!open)}>
           {open ? 'Hide settings' : 'Settings…'}
         </button>
+        <button type="button" className="btn btn-sm" onClick={extent.select} disabled={extent.selecting || grid.generating}>
+          {extent.selecting ? 'Drag an extent on the drawing' : 'Select extent on drawing'}
+        </button>
+        {extent.box ? <button type="button" className="btn btn-sm btn-ghost" onClick={extent.clear}>Clear selected extent</button> : null}
       </div>
       {open ? (
         <form
@@ -277,10 +289,10 @@ export function ReferenceGridForm({ grid }: { grid: GridWorkspace }) {
           </div>
           <Field
             id="ref-extent"
-            label="Extent (% sheet: left, bottom, right, top)"
+            label="Extent (% of unrotated page, from bottom left)"
             value={form.extent}
             onChange={(v) => set('extent', v)}
-            hint="blank = each plan region"
+            hint={extent.box ? 'the drawn extent takes precedence' : 'blank = each plan region'}
           />
           {regions > 1 ? (
             <Field id="ref-region" label={`Region (1–${regions})`} value={form.region} onChange={(v) => set('region', v)} hint="blank = all regions" />
@@ -292,7 +304,7 @@ export function ReferenceGridForm({ grid }: { grid: GridWorkspace }) {
           </select>
           {error ? <div className="grid-note grid-note-error" role="alert">{error}</div> : null}
           <div className="grid-row-actions">
-            <button type="submit" className="btn btn-sm btn-primary" disabled={grid.generating}>
+            <button type="submit" className="btn btn-sm btn-primary" disabled={grid.generating || extent.selecting}>
               Generate with these settings
             </button>
             <button type="button" className="btn btn-sm btn-ghost" onClick={() => setForm(INITIAL)}>

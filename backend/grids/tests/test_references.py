@@ -551,3 +551,29 @@ class ManualGridFallbackTests(ReferenceAPIBase):
         self.client.post(f"/api/sheets/{sheet['id']}/grids/undo")
         restored = GridAxis.objects.get(id=derived.id)
         self.assertEqual(restored.derived_from_id, original.id)
+
+
+class ReferenceExtentTests(SimpleTestCase):
+    def test_two_cropped_floor_extents_keep_their_axes_and_display_order(self):
+        from grids.detection.primitives import PageFrame, PageGeometry
+        from grids.detection.reference import generate_reference_grids
+
+        frame = PageFrame(100, 200, 600, 400)
+        page = PageGeometry(frame)
+        for rotation in (0, 90, 180, 270):
+            for rect in ([.05, .1, .4, .55], [.6, .15, .95, .75]):
+                for across in ("numeric", "alpha"):
+                    with self.subTest(rotation=rotation, rect=rect, across=across):
+                        settings = ReferenceSettings.from_dict({
+                            "mode": "uniform", "extent": rect, "display_rotation": rotation,
+                            "label_across": across, "label_up": "alpha" if across == "numeric" else "numeric",
+                        })
+                        grid, = generate_reference_grids(page, settings)
+                        self.assertEqual(frame.normalise_box(grid.region_box), rect)
+                        axis = next(axis for axis in grid.axes if axis.family == "across")
+                        self.assertEqual(axis.label, "REF-1" if across == "numeric" else "REF-A")
+                        self.assertEqual(abs(axis.end[0] - axis.start[0]) < 1e-6, rotation in (0, 180))
+                        for item in grid.axes:
+                            for x, y in (item.start, item.end):
+                                nx, ny = frame.normalise(x, y)
+                                self.assertTrue(rect[0] <= nx <= rect[2] and rect[1] <= ny <= rect[3])
