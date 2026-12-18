@@ -644,12 +644,12 @@ def _drawing_types(
     types: list[str] = []
     if is_scan_document:
         visual = visual_features or {}
-        blue = float(visual.get("blue_background_fraction", 0.0))
+        tint = _paper_tint(visual)
         ink = float(visual.get("ink_fraction", 0.0))
         ratio = float(visual.get("long_line_ratio", 0.0))
-        if blue >= 0.35 and ink < 0.10 and ratio >= 0.45:
+        if tint >= 0.35 and ink < 0.10 and ratio >= 0.45:
             return ["floor_plan"], "floor_plan"
-        if blue >= 0.35 and ink >= 0.5:
+        if tint >= 0.35 and ink >= 0.5:
             return ["cover"], "cover"
         compact_lower = lower.replace(" ", "")
         if any(
@@ -681,6 +681,17 @@ def _drawing_types(
             return ["design_page"], "design_page"
         if tags.get("door_tag_count", 0) + tags.get("window_tag_count", 0) >= 2:
             return ["schedule"], "schedule"
+        # The rules above describe a book on tinted paper. A plan scanned on
+        # white paper has no such background and no text layer, but its line work
+        # still forms plan regions. A region that reads as a floor plan makes
+        # the page a floor plan, as it does for every other raster page;
+        # otherwise detection would fall back to the whole sheet, elevations
+        # and title block included.
+        if tint < 0.35 and any(
+            region.get("kind") == "floor_plan_core" or region.get("likely_kind") == "floor_plan_likely"
+            for region in regions
+        ):
+            return ["floor_plan"], "floor_plan"
         return ["document_page"], "document_page"
 
     page_is_schedule_doc = any(item["kind"] in ("door", "window") for item in schedules)
@@ -995,6 +1006,12 @@ def _scan_visual_features(pdf_bytes: bytes, page_number: int) -> dict:
     blue_fraction = float(
         (((blue > red + 12) & (green > red + 4) & (blue > 140) & (red < 235))).mean()
     )
+    # Scanned books are printed on tinted stock. The thresholds were first
+    # tuned while the renderer swapped red and blue, so the "blue" paper they
+    # matched was really cream. Both hues are measured; either marks a scan.
+    warm_fraction = float(
+        (((red > blue + 12) & (green > blue + 4) & (red > 140) & (blue < 235))).mean()
+    )
     ink = (grey < 140).astype(np.uint8) * 255
     height, width = ink.shape
     kernel_h = cv2.getStructuringElement(cv2.MORPH_RECT, (max(20, width // 25), 1))
@@ -1007,10 +1024,21 @@ def _scan_visual_features(pdf_bytes: bytes, page_number: int) -> dict:
     line_fraction = float((long_lines > 0).mean())
     return {
         "blue_background_fraction": round(blue_fraction, 4),
+        "warm_background_fraction": round(warm_fraction, 4),
+        "tinted_background_fraction": round(max(blue_fraction, warm_fraction), 4),
         "ink_fraction": round(ink_fraction, 4),
         "long_line_fraction": round(line_fraction, 4),
         "long_line_ratio": round(line_fraction / max(ink_fraction, 1e-6), 4),
     }
+
+
+def _paper_tint(visual_features: dict | None) -> float:
+    """Share of the page that is tinted paper, cool or warm."""
+    visual = visual_features or {}
+    return max(
+        float(visual.get("tinted_background_fraction", 0.0) or 0.0),
+        float(visual.get("blue_background_fraction", 0.0) or 0.0),
+    )
 
 
 def _scan_page_evidence(
@@ -1022,7 +1050,7 @@ def _scan_page_evidence(
 ) -> dict:
     """Per-page scan evidence; never depends on how many pages the book has."""
     visual_features = None
-    blue = 0.0
+    tint = 0.0
     ink = 0.0
     ratio = 0.0
     vector_segments = len(vector.segments)
@@ -1031,7 +1059,7 @@ def _scan_page_evidence(
     if mode in ("raster", "hybrid"):
         try:
             visual_features = _scan_visual_features(pdf_bytes, page_number)
-            blue = float(visual_features.get("blue_background_fraction", 0.0))
+            tint = _paper_tint(visual_features)
             ink = float(visual_features.get("ink_fraction", 0.0))
             ratio = float(visual_features.get("long_line_ratio", 0.0))
         except Exception:
@@ -1039,15 +1067,15 @@ def _scan_page_evidence(
     if mode == "vector":
         is_scan = False
         reason = "This page has vector line work and text; not a scan."
-    elif blue >= 0.35 and ink < 0.5:
+    elif tint >= 0.35 and ink < 0.5:
         is_scan = True
-        reason = "Blue-paper scan background detected on this page."
+        reason = "Tinted-paper scan background detected on this page."
     elif vector_segments < 5 and text_items < 5 and image_coverage >= 0.5:
         is_scan = True
         reason = "Raster image page with no vector line or text layer."
-    elif blue >= 0.35 and ink >= 0.5:
+    elif tint >= 0.35 and ink >= 0.5:
         is_scan = True
-        reason = "Blue-paper cover scan detected on this page."
+        reason = "Tinted-paper cover scan detected on this page."
     else:
         is_scan = False
         reason = "Digital raster/hybrid page with its own vector evidence."
@@ -1058,7 +1086,8 @@ def _scan_page_evidence(
         "vector_segments": vector_segments,
         "text_items": text_items,
         "image_coverage": round(image_coverage, 4),
-        "blue_background_fraction": round(blue, 4),
+        "blue_background_fraction": round(float((visual_features or {}).get("blue_background_fraction", 0.0)), 4),
+        "tinted_background_fraction": round(tint, 4),
         "ink_fraction": round(ink, 4),
         "long_line_ratio": round(ratio, 4),
         "visual_features": visual_features,

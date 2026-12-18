@@ -20,6 +20,7 @@ import {
   formatScore,
   normaliseRegionBox,
   overlayRegions,
+  pendingRegionSheets,
   progressPercent,
   proposedChangeIds,
   recommendedChangeIds,
@@ -369,6 +370,26 @@ describe('setup and run input', () => {
         [0.05, 0.05, 0.25, 0.25],
       ],
     })
+  })
+
+  it('lets a sheet whose regions are still being found run with server detection', () => {
+    const pending = sheet({ id: 's2', display_name: 'A-102 First floor', regions: [], regions_pending: true })
+    const opts = options([sheet({}), pending])
+    expect(pendingRegionSheets(opts)).toBe(1)
+    expect(pendingRegionSheets(options([sheet({})]))).toBe(0)
+    expect(pendingRegionSheets(null)).toBe(0)
+    const base = defaultSetup(opts)
+    const run = buildRunInput(opts, base)
+    expect(run.errors).toEqual([])
+    expect(run.missingRegions).toEqual([])
+    expect(run.input?.sheet_ids).toEqual(['s1', 's2'])
+    // No explicit boxes for the pending sheet: the server finds them at run time.
+    expect(run.input?.regions).toBeUndefined()
+    const custom = buildRunInput(opts, { ...base, customRegions: { s2: [{ id: 'c1', bbox: [0, 0, 0.5, 0.5] }] } })
+    expect(custom.input?.regions).toEqual({ s2: [[0, 0, 0.5, 0.5]] })
+    // A sheet that finished with no region selected still blocks the run.
+    const settled = options([sheet({ id: 's2', display_name: 'A-102 First floor', regions: [] })])
+    expect(buildRunInput(settled, defaultSetup(settled)).missingRegions).toEqual(['A-102 First floor'])
   })
 
   it('reports validation errors instead of sending an invalid run', () => {

@@ -187,8 +187,20 @@ def _compact(text: str) -> str:
 _HEADER_FIELDS = {_compact(alias): field for field, aliases in HEADER_ALIASES.items() for alias in aliases}
 
 
+# CAD schedules clip a heading that is wider than its column and mark the cut
+# with dots ("QUANTI.."). Such a stem maps only when every heading it could
+# abbreviate names the same field, so an ambiguous stem stays unmapped.
+_TRUNCATED_HEADER = re.compile(r"(?:\.{2,}|\u2026)\s*$")
+_MIN_TRUNCATED_STEM = 4
+
+
 def map_header_phrase(text: str) -> str | None:
-    return _HEADER_FIELDS.get(_compact(text))
+    compact = _compact(text)
+    field = _HEADER_FIELDS.get(compact)
+    if field is not None or len(compact) < _MIN_TRUNCATED_STEM or not _TRUNCATED_HEADER.search(text or ""):
+        return field
+    candidates = {mapped for alias, mapped in _HEADER_FIELDS.items() if alias.startswith(compact)}
+    return candidates.pop() if len(candidates) == 1 else None
 
 
 def normalize_mark(raw: str) -> tuple[str, str]:
@@ -645,7 +657,8 @@ def _table_from_grid(
     header_rows, header_diag = ([0], {}) if transposed else _detect_header(grid, settings)
     mapping, column_labels = _map_columns(grid, header_rows)
     field_to_col = {field: col for col, field in mapping.items()}
-    header_texts = {normalize_header(text) for text in column_labels.values() if text.strip()}
+    header_by_column = {col: normalize_header(text) for col, text in column_labels.items() if text.strip()}
+    mark_col = field_to_col.get("mark")
     repeated_headings = []
     diagrams_ignored = []
     data_rows = []
@@ -660,9 +673,17 @@ def _table_from_grid(
         if row_index < (min(header_rows) if header_rows else 0):
             diagrams_ignored.append({"row_index": row_index, "texts": [text for _, text in non_empty]})
             continue
+        # A repeated heading restates the headings in their own columns. A row
+        # that carries a real mark is data even when other cells happen to
+        # read like headings or match text elsewhere in the header row;
+        # dropping it would lose a schedule entry without a trace.
         keyword_hits = sum(1 for _, text in non_empty if map_header_phrase(text))
-        normalized_texts = {normalize_header(text) for _, text in non_empty}
-        if keyword_hits >= 2 or (header_texts and len(normalized_texts & header_texts) >= 2):
+        restated = sum(1 for index, text in non_empty if header_by_column.get(index) == normalize_header(text))
+        mark_text = texts[mark_col] if mark_col is not None and mark_col < len(texts) else ""
+        carries_mark = bool(mark_text) and not map_header_phrase(mark_text) and (
+            header_by_column.get(mark_col) != normalize_header(mark_text)
+        )
+        if not carries_mark and (keyword_hits >= 2 or restated >= 2):
             repeated_headings.append({"row_index": row_index, "texts": [text for _, text in non_empty]})
             continue
         data_rows.append((row_index, row))
@@ -758,6 +779,7 @@ def _table_from_grid(
                 "source_cell_boxes": [cell.get("source_box", cell["box"]) for cell in cells],
             }
         )
+    records, total_rows = _without_total_rows(records)
     # Mark collisions: same canonical key with differing proposed/original marks or duplicate rows.
     by_key: dict[str, list[dict]] = defaultdict(list)
     for record in records:
@@ -799,6 +821,12 @@ def _table_from_grid(
         issues.append({"kind": "diagrams_above_columns_ignored", "message": f"Ignored {len(diagrams_ignored)} row(s) above the header."})
     if repeated_headings:
         issues.append({"kind": "repeated_headings_skipped", "message": f"Skipped {len(repeated_headings)} repeated heading row(s)."})
+    if total_rows:
+        issues.append({
+            "kind": "total_rows_ignored",
+            "message": f"Ignored {len(total_rows)} total row(s) that only sum the quantities above: "
+                       + ", ".join(str(row["qty"]) for row in total_rows) + ".",
+        })
     if merged_cells:
         issues.append({"kind": "merged_cells_detected", "message": f"{len(merged_cells)} cell(s) cross column guides; adjust guides or map manually."})
     if continuation:
@@ -822,12 +850,54 @@ def _table_from_grid(
         "issues": issues,
         "merged_cells": merged_cells,
         "repeated_headings": repeated_headings,
+        "total_rows": total_rows,
         "diagrams_above_columns_ignored": diagrams_ignored,
         "collisions": collisions,
         "units": units_inferred,
         "rows": records,
         "header_diagnostics": header_diag,
     }
+
+
+def _without_total_rows(records: list[dict]) -> tuple[list[dict], list[dict]]:
+    """Separate rows that only total the quantity column from schedule rows.
+
+    A schedule often closes with a row holding nothing but the sum of the
+    quantities above it. It describes no opening, so it is reported on the
+    table instead of becoming a record with a missing mark. The row must have a
+    quantity and no other mapped value, and that quantity must equal the sum of
+    at least two marked rows before it; anything else stays a record.
+    """
+    kept: list[dict] = []
+    totals: list[dict] = []
+    for record in records:
+        other_values = any(
+            record[field] for field in ("width_raw", "height_raw", "material", "description", "floor_scope")
+        )
+        quantities = [
+            row["qty"] for row in kept
+            if row["original_mark"] and row["qty_explicit"] and row["qty"] is not None
+        ]
+        if (
+            not record["original_mark"]
+            and not other_values
+            and record["qty_explicit"]
+            and record["qty"] is not None
+            and len(quantities) >= 2
+            and sum(quantities) == record["qty"]
+        ):
+            totals.append({
+                "row_index": record["source_row_index"],
+                "qty": record["qty"],
+                "texts": [text for text in record["cells"] if text.strip()],
+                "row_box": record["row_box"],
+            })
+            continue
+        kept.append(record)
+    if totals:
+        for index, record in enumerate(kept):
+            record["row_index"] = index
+    return kept, totals
 
 
 def _transpose_grid(grid_table):

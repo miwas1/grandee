@@ -40,6 +40,8 @@ DEFAULT_AUTO_APPLY = False
 DEFAULT_GENERATE_BOQ = False
 DEFAULT_BUDGET_S = 4.0
 MAX_BUDGET_S = 20.0
+# Time one options call may spend finding plan regions on pages it has not seen.
+OPTIONS_REGION_BUDGET_S = 5.0
 ACTIONABLE_KINDS = (
     AnalysisChange.Kind.NEW,
     AnalysisChange.Kind.MISSING,
@@ -302,6 +304,11 @@ def start_run(project, raw_config) -> AnalysisRun:
 def contexts_for_sheet(sheet: Sheet):
     """Seam for tests: the detector service's eligible regions for a sheet."""
     return detector_service.contexts_for_sheet(sheet)
+
+
+def regions_ready(sheet: Sheet) -> bool:
+    """Seam for tests: are the sheet's regions known without inspecting its page?"""
+    return detector_service.page_regions_ready(sheet)
 
 
 _MANIFEST_CACHE: dict[str, tuple[float, set[str]]] = {}
@@ -1636,13 +1643,50 @@ def _sheet_region_options(sheet: Sheet) -> tuple[list[dict], str]:
     )
 
 
-def options_payload(project) -> dict:
+def _region_options_within_budget(sheets: list[Sheet], priority_sheet_id: str | None, budget_s: float) -> dict:
+    """Region options per sheet id; sheets not reached in time are ``None``.
+
+    Finding a page's plan regions takes seconds the first time. Sheets whose
+    regions are already known are always answered. The rest are inspected in
+    order (the priority sheet first) until the budget is spent, and at least
+    one is inspected per call so repeated calls always finish the set.
+    """
+    deadline = time.monotonic() + max(0.0, budget_s)
+    order = sorted(sheets, key=lambda sheet: str(sheet.id) != str(priority_sheet_id or ""))
+    results: dict = {}
+    inspected = 0
+    for sheet in order:
+        try:
+            ready = bool(regions_ready(sheet))
+        except Exception:
+            ready = False
+        if not ready and inspected and time.monotonic() >= deadline:
+            results[sheet.id] = None
+            continue
+        results[sheet.id] = _sheet_region_options(sheet)
+        if not ready:
+            inspected += 1
+    return results
+
+
+def options_payload(project, *, priority_sheet_id: str | None = None, budget_s: float | None = None) -> dict:
     drawings = []
     sheets_flat = []
-    for drawing in project.drawings.order_by("created_at"):
+    project_drawings = list(project.drawings.order_by("created_at"))
+    sheets_by_drawing = {
+        drawing.id: list(drawing.sheets.order_by("page_number").select_related("drawing", "drawing__project"))
+        for drawing in project_drawings
+    }
+    region_options = _region_options_within_budget(
+        [sheet for drawing in project_drawings for sheet in sheets_by_drawing[drawing.id]],
+        priority_sheet_id,
+        OPTIONS_REGION_BUDGET_S if budget_s is None else budget_s,
+    )
+    for drawing in project_drawings:
         sheet_rows = []
-        for sheet in drawing.sheets.order_by("page_number"):
-            regions, error = _sheet_region_options(sheet)
+        for sheet in sheets_by_drawing[drawing.id]:
+            found = region_options[sheet.id]
+            regions, error = found if found is not None else ([], "")
             row = {
                 "id": str(sheet.id),
                 "drawing_id": str(drawing.id),
@@ -1659,6 +1703,7 @@ def options_payload(project) -> dict:
                 "counts_toward_quantities": sheet.counts_toward_quantities,
                 "regions": regions,
                 "regions_error": error,
+                "regions_pending": found is None,
             }
             sheet_rows.append(row)
             sheets_flat.append(row)
@@ -1677,6 +1722,7 @@ def options_payload(project) -> dict:
         "project_id": str(project.id),
         "drawings": drawings,
         "sheets": sheets_flat,
+        "pending_region_sheets": sum(1 for row in sheets_flat if row["regions_pending"]),
         "categories": list(CATEGORIES),
         "category_labels": {"door": "Door", "window": "Window"},
         "detectors": detector_catalog(),

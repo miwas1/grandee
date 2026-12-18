@@ -1620,6 +1620,8 @@ export interface AnalysisSheetOption {
   counts_toward_quantities: boolean
   regions: AnalysisRegionOption[]
   regions_error: string
+  /** The server has not finished finding this sheet's plan regions yet. */
+  regions_pending?: boolean
 }
 
 export interface AnalysisDrawingOption {
@@ -1651,6 +1653,8 @@ export interface AnalysisOptions {
   project_id: string
   drawings: AnalysisDrawingOption[]
   sheets: AnalysisSheetOption[]
+  /** Sheets whose plan regions are still being found; refetch to continue. */
+  pending_region_sheets?: number
   categories: AnalysisCategory[]
   category_labels: Record<AnalysisCategory, string>
   detectors: AnalysisDetectorOption[]
@@ -2362,6 +2366,8 @@ export interface ScheduleTablePayload {
   issues: { kind: string; message: string }[]
   merged_cells: { text: string; columns: number[]; box: number[]; reason: string }[]
   repeated_headings: { row_index: number; texts: string[] }[]
+  /** Rows that only sum the quantity column; reported here, never a record. */
+  total_rows?: { row_index: number; qty: number; texts: string[]; row_box: number[] }[]
   diagrams_above_columns_ignored: { row_index: number; texts: string[] }[]
   collisions: { mark_key: string; rows: number[]; marks: string[] }[]
   units: string

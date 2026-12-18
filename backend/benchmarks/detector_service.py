@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 import threading
 import time
 from collections import OrderedDict
@@ -97,18 +99,205 @@ def _repo_private_dir() -> Path:
     return Path(settings.BASE_DIR).resolve().parent / "private"
 
 
-def _manifest_document(sha256: str) -> tuple[dict, dict] | None:
+_MANIFEST_LOCK = threading.Lock()
+_MANIFEST_CACHE: dict[str, tuple[float, dict | None]] = {}
+
+
+def _load_manifest() -> dict | None:
+    """The private dataset manifest, re-read only when the file changes."""
     manifest_path = _repo_private_dir() / "analysis" / "dataset_manifest.json"
-    if not manifest_path.exists():
+    try:
+        mtime = manifest_path.stat().st_mtime
+    except OSError:
         return None
+    key = str(manifest_path)
+    with _MANIFEST_LOCK:
+        cached = _MANIFEST_CACHE.get(key)
+        if cached is not None and cached[0] == mtime:
+            return cached[1]
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
+        manifest = None
+    if not isinstance(manifest, dict):
+        manifest = None
+    with _MANIFEST_LOCK:
+        _MANIFEST_CACHE[key] = (mtime, manifest)
+    return manifest
+
+
+def _manifest_document(sha256: str) -> tuple[dict, dict] | None:
+    manifest = _load_manifest()
+    if manifest is None:
         return None
     for document in manifest.get("documents", []):
         if document.get("sha256") == sha256:
             return manifest, document
     return None
+
+
+def _manifest_page(document: dict, page_number: int) -> dict | None:
+    return next(
+        (row for row in document.get("pages", []) if int(row.get("page_number", 0)) == page_number),
+        None,
+    )
+
+
+# Bump when the page inspector changes what it reports for the same bytes.
+PAGE_INFO_VERSION = 1
+PAGE_INFO_MEMORY_ENTRIES = 4096
+
+
+class _PageInfoStore:
+    """Plan regions the inspector found on a page, kept after the first look.
+
+    Inspecting a page costs seconds and the answer depends only on the PDF
+    bytes, so it is stored by content hash: in memory for this process and in a
+    small private JSON file per drawing so a restart does not repeat the work.
+    The heavy contexts above are evicted freely; this record is what makes
+    rebuilding them cheap. Disk errors only cost a recomputation.
+    """
+
+    def __init__(self):
+        self._memory: "OrderedDict[tuple[str, str, int], dict]" = OrderedDict()
+        self._lock = threading.RLock()
+
+    @staticmethod
+    def directory() -> Path:
+        configured = getattr(settings, "GRANDEE_ANALYSIS_CACHE_DIR", None)
+        base = Path(configured) if configured else Path(settings.MEDIA_ROOT) / "analysis-cache"
+        return base / "page-info"
+
+    def _file(self, sha256: str) -> Path:
+        return self.directory() / f"{sha256}.json"
+
+    def _read_file(self, sha256: str) -> dict:
+        try:
+            payload = json.loads(self._file(sha256).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(payload, dict) or payload.get("version") != PAGE_INFO_VERSION:
+            return {}
+        pages = payload.get("pages")
+        return pages if isinstance(pages, dict) else {}
+
+    @staticmethod
+    def _valid(info) -> bool:
+        return (
+            isinstance(info, dict)
+            and isinstance(info.get("regions"), list)
+            and all(isinstance(box, list) and len(box) == 4 for box in info["regions"])
+            and isinstance(info.get("drawing_types"), list)
+            and isinstance(info.get("page_format"), str)
+        )
+
+    def _remember(self, key, info: dict) -> None:
+        self._memory[key] = info
+        self._memory.move_to_end(key)
+        while len(self._memory) > PAGE_INFO_MEMORY_ENTRIES:
+            self._memory.popitem(last=False)
+
+    def get(self, sha256: str, page_number: int) -> dict | None:
+        if not sha256:
+            return None
+        key = (str(self.directory()), sha256, int(page_number))
+        with self._lock:
+            info = self._memory.get(key)
+            if info is not None:
+                self._memory.move_to_end(key)
+                return info
+            info = self._read_file(sha256).get(str(int(page_number)))
+            if not self._valid(info):
+                return None
+            self._remember(key, info)
+            return info
+
+    def put(self, sha256: str, page_number: int, info: dict, *, persist: bool = True) -> None:
+        if not sha256:
+            return
+        key = (str(self.directory()), sha256, int(page_number))
+        with self._lock:
+            self._remember(key, info)
+            if not persist:
+                return
+            try:
+                directory = self.directory()
+                directory.mkdir(parents=True, exist_ok=True)
+                pages = self._read_file(sha256)
+                pages[str(int(page_number))] = info
+                handle, temp_name = tempfile.mkstemp(dir=directory, prefix=f".{sha256[:16]}-", suffix=".tmp")
+                try:
+                    with os.fdopen(handle, "w", encoding="utf-8") as stream:
+                        json.dump({"version": PAGE_INFO_VERSION, "sha256": sha256, "pages": pages}, stream)
+                    os.replace(temp_name, self._file(sha256))
+                except BaseException:
+                    try:
+                        os.unlink(temp_name)
+                    except OSError:
+                        pass
+                    raise
+            except OSError:
+                pass
+
+    def clear_memory(self) -> None:
+        with self._lock:
+            self._memory.clear()
+
+
+_PAGE_INFO = _PageInfoStore()
+
+
+def clear_page_info_memory() -> None:
+    _PAGE_INFO.clear_memory()
+
+
+def _inspected_page_info(drawing, sheet: Sheet, path: Path) -> dict:
+    """Regions, drawing types and format for a page outside the manifest."""
+    cached = _PAGE_INFO.get(drawing.sha256, sheet.page_number)
+    if cached is not None:
+        return cached
+    from grids.detection.config import GridDetectionConfig
+
+    from . import discovery
+
+    try:
+        page_info = discovery.inspect_page(
+            path.read_bytes(),
+            sheet.page_number,
+            config=GridDetectionConfig(raster_dpi=120, ocr_enabled=False),
+            page_count_doc=drawing.page_count,
+            include_grid=False,
+        )
+        info = {
+            "regions": [[float(v) for v in box] for box in page_info.get("eligible_detection_regions") or []],
+            "drawing_types": [str(v) for v in page_info.get("drawing_types") or []],
+            "page_format": str(page_info.get("classification") or "vector"),
+        }
+        inspected = True
+    except Exception:
+        info = {"regions": [], "drawing_types": ["floor_plan"], "page_format": "vector"}
+        inspected = False
+    # A failed inspection is remembered for this process only, so a later
+    # start can try the page again.
+    _PAGE_INFO.put(drawing.sha256, sheet.page_number, info, persist=inspected)
+    return info
+
+
+def page_regions_ready(sheet: Sheet) -> bool:
+    """True when a sheet's plan regions are known without inspecting its page."""
+    drawing = sheet.drawing
+    try:
+        path = Path(drawing.file.path)
+    except (ValueError, NotImplementedError):
+        return False
+    if _CONTEXT_CACHE.get((drawing.sha256, sheet.page_number, str(path))) is not None:
+        return True
+    manifest_info = _manifest_document(drawing.sha256)
+    if manifest_info is not None:
+        page = _manifest_page(manifest_info[1], sheet.page_number)
+        if page is not None and page.get("eligible_detection_regions"):
+            return True
+    return _PAGE_INFO.get(drawing.sha256, sheet.page_number) is not None
 
 
 def contexts_for_sheet(sheet: Sheet) -> list[RegionContext]:
@@ -127,14 +316,7 @@ def contexts_for_sheet(sheet: Sheet) -> list[RegionContext]:
     contexts: list[RegionContext] = []
     if manifest_info is not None:
         _manifest, document = manifest_info
-        page = next(
-            (
-                row
-                for row in document.get("pages", [])
-                if int(row.get("page_number", 0)) == sheet.page_number
-            ),
-            None,
-        )
+        page = _manifest_page(document, sheet.page_number)
         if page is not None:
             regions = page.get("eligible_detection_regions") or []
             for index, bbox in enumerate(regions):
@@ -160,27 +342,12 @@ def contexts_for_sheet(sheet: Sheet) -> list[RegionContext]:
                 )
     if not contexts:
         # Fallback for uploads not present in the private manifest: inspect the
-        # page with the Day 3 discovery inspector (no grid detection).
-        from grids.detection.config import GridDetectionConfig
-
-        from . import discovery
-
-        data = path.read_bytes()
-        try:
-            page_info = discovery.inspect_page(
-                data,
-                sheet.page_number,
-                config=GridDetectionConfig(raster_dpi=120, ocr_enabled=False),
-                page_count_doc=drawing.page_count,
-                include_grid=False,
-            )
-            regions = page_info.get("eligible_detection_regions") or []
-            drawing_types = list(page_info.get("drawing_types") or [])
-            page_format = page_info.get("classification") or "vector"
-        except Exception:
-            regions = []
-            drawing_types = ["floor_plan"]
-            page_format = "vector"
+        # page with the Day 3 discovery inspector (no grid detection). The
+        # result is kept, so each page is inspected once.
+        info = _inspected_page_info(drawing, sheet, path)
+        regions = [list(box) for box in info["regions"]]
+        drawing_types = list(info["drawing_types"])
+        page_format = info["page_format"]
         if not regions:
             regions = [[0.0, 0.0, 1.0, 1.0]]
         for index, bbox in enumerate(regions):

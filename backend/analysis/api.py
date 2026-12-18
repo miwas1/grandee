@@ -75,9 +75,11 @@ def _advance_budget(request) -> float:
 # Options and runs
 # ---------------------------------------------------------------------------
 @router.get("/projects/{project_id}/analysis/options")
-def analysis_options(request, project_id: UUID):
+def analysis_options(request, project_id: UUID, sheet_id: str | None = None):
+    """Run options. Sheets whose plan regions are still being found come back
+    with ``regions_pending``; calling again continues, ``sheet_id`` first."""
     project = get_object_or_404(Project, id=project_id)
-    return services.options_payload(project)
+    return services.options_payload(project, priority_sheet_id=sheet_id)
 
 
 @router.post("/projects/{project_id}/analysis/runs")

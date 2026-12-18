@@ -222,6 +222,124 @@ class RuledScheduleTests(ScheduleExtractionBase):
         self.assertEqual(body["counts"]["counted_rows"], 0)
         self.assertEqual(body["counts"]["type_only"], 3)
 
+    def test_clipped_quantity_heading_still_maps_the_quantity_column(self):
+        # CAD schedules clip a heading wider than its column: "QUANTI..".
+        canvas = Canvas(W, H)
+        rows = [
+            ["ID", "WINDOW TYPE", "WIDTH", "HEIGHT", "SILL HEIGHT", "QUANTI.."],
+            ["W01", "FIXED WINDOW", "3,000", "800", "1,800", "4"],
+            ["W02", "SLIDING WINDOW", "2,000", "1,500", "1,200", "2"],
+        ]
+        x0, y0, x1, y1 = draw_ruled_table(canvas, rows, col_widths=[50, 110, 60, 60, 70, 50])
+        self.upload_canvas(canvas)
+        body = self.extract(region_for(x0, y0, x1, y1)).json()
+        records = self.records_by_mark(body)
+        self.assertEqual({mark: row["qty"] for mark, row in records.items()}, {"W01": 4, "W02": 2})
+        self.assertEqual(records["W01"]["schedule_type"], "counted")
+        self.assertEqual((records["W01"]["width_value"], records["W01"]["height_value"]), ("3000", "800"))
+
+    def test_clipped_heading_maps_only_an_unambiguous_stem(self):
+        mapped = schedule_extraction.map_header_phrase
+        self.assertEqual(mapped("QUANTI.."), "qty")
+        self.assertEqual(mapped("Quant\u2026"), "qty")
+        self.assertEqual(mapped("DESCRIP..."), "description")
+        self.assertEqual(mapped("HEIG.."), "height")
+        # Without the clipping dots a stem is just an unknown heading.
+        self.assertIsNone(mapped("QUANTI"))
+        # "doo.." is too short; "wind.." could be the mark, material or description.
+        self.assertIsNone(mapped("DOO.."))
+        self.assertIsNone(mapped("WIND.."))
+        # A complete heading that happens to end in dots keeps its meaning.
+        self.assertEqual(mapped("QTY.."), "qty")
+        self.assertEqual(mapped("DOOR.."), "mark")
+        self.assertIsNone(mapped(".."))
+
+    def test_row_with_a_mark_is_never_dropped_as_a_repeated_heading(self):
+        # Two schedules side by side share one grid, so the heading row of the
+        # door table also holds window data. A later row repeating two of those
+        # values ("800", "4") is still a door row and must be kept.
+        canvas = Canvas(W, H)
+        rows = [
+            ["W01", "800", "4", "MARK", "WIDTH", "QTY"],
+            ["W02", "900", "2", "D01", "820", "2"],
+            ["W04", "800", "4", "D04", "1000", "1"],
+            ["W05", "700", "3", "D05", "820", "2"],
+        ]
+        x0, y0, x1, y1 = draw_ruled_table(canvas, rows, col_widths=[60, 60, 50, 60, 60, 50])
+        self.upload_canvas(canvas)
+        body = self.extract(region_for(x0, y0, x1, y1)).json()
+        records = self.records_by_mark(body)
+        self.assertEqual(sorted(records), ["D01", "D04", "D05"])
+        self.assertEqual((records["D04"]["width_value"], records["D04"]["qty"]), ("1000", 1))
+        self.assertEqual(body["table"]["repeated_headings"], [])
+
+    def test_data_row_whose_cells_read_like_headings_is_kept(self):
+        canvas = Canvas(W, H)
+        rows = [
+            ["MARK", "DESCRIPTION", "MATERIAL", "QTY"],
+            ["D01", "Flush door", "Timber", "3"],
+            ["D07", "Door", "Frame", "2"],
+        ]
+        x0, y0, x1, y1 = draw_ruled_table(canvas, rows, col_widths=[70, 120, 90, 50])
+        self.upload_canvas(canvas)
+        body = self.extract(region_for(x0, y0, x1, y1)).json()
+        records = self.records_by_mark(body)
+        self.assertEqual(sorted(records), ["D01", "D07"])
+        self.assertEqual((records["D07"]["description"], records["D07"]["material"], records["D07"]["qty"]), ("Door", "Frame", 2))
+
+    def test_restated_heading_row_is_still_skipped(self):
+        canvas = Canvas(W, H)
+        rows = [
+            ["MARK", "WIDTH", "HEIGHT", "QTY"],
+            ["D01", "900", "2100", "3"],
+            ["MARK", "WIDTH", "HEIGHT", "QTY"],
+            ["D02", "800", "2100", "1"],
+        ]
+        x0, y0, x1, y1 = draw_ruled_table(canvas, rows, col_widths=[80, 70, 70, 50])
+        self.upload_canvas(canvas)
+        body = self.extract(region_for(x0, y0, x1, y1)).json()
+        self.assertEqual(sorted(self.records_by_mark(body)), ["D01", "D02"])
+        self.assertEqual(len(body["table"]["repeated_headings"]), 1)
+        self.assertIn("repeated_headings_skipped", [issue["kind"] for issue in body["table"]["issues"]])
+
+    def test_total_row_is_reported_on_the_table_not_as_a_record(self):
+        canvas = Canvas(W, H)
+        rows = [
+            ["ID", "WIDTH", "HEIGHT", "QUANTITY"],
+            ["W01", "3,000", "800", "4"],
+            ["W02", "2,000", "1,500", "2"],
+            ["W03", "1,090", "1,800", "2"],
+            ["", "", "", "8"],
+        ]
+        x0, y0, x1, y1 = draw_ruled_table(canvas, rows, col_widths=[60, 70, 70, 70])
+        self.upload_canvas(canvas)
+        body = self.extract(region_for(x0, y0, x1, y1)).json()
+        self.assertEqual([row["original_mark"] for row in body["records"]], ["W01", "W02", "W03"])
+        self.assertEqual([row["row_index"] for row in body["records"]], [0, 1, 2])
+        self.assertEqual(body["counts"]["rows"], 3)
+        table = body["table"]
+        self.assertEqual([(row["qty"], row["texts"]) for row in table["total_rows"]], [(8, ["8"])])
+        self.assertIn("total_rows_ignored", [issue["kind"] for issue in table["issues"]])
+        self.assertEqual(ScheduleRecord.objects.filter(sheet_id=self.sheet_id).count(), 3)
+
+    def test_markless_quantity_that_is_not_the_total_stays_a_flagged_record(self):
+        canvas = Canvas(W, H)
+        rows = [
+            ["ID", "WIDTH", "HEIGHT", "QUANTITY"],
+            ["W01", "3,000", "800", "4"],
+            ["W02", "2,000", "1,500", "2"],
+            ["", "", "", "5"],
+            ["", "900", "900", "6"],
+        ]
+        x0, y0, x1, y1 = draw_ruled_table(canvas, rows, col_widths=[60, 70, 70, 70])
+        self.upload_canvas(canvas)
+        body = self.extract(region_for(x0, y0, x1, y1)).json()
+        self.assertEqual([(row["original_mark"], row["qty"]) for row in body["records"]],
+                         [("W01", 4), ("W02", 2), ("", 5), ("", 6)])
+        self.assertEqual(body["table"]["total_rows"], [])
+        for record in body["records"][2:]:
+            self.assertIn("missing_mark", [issue["kind"] for issue in record["issues"]])
+
     def test_d01_and_d_minus_01_collision_flagged_not_merged(self):
         canvas = Canvas(W, H)
         rows = [

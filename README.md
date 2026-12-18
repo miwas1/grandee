@@ -452,6 +452,7 @@ The local extraction, reconstruction and review paths use deterministic code. Op
 | `GRANDEE_CLAUDE_CACHE_DIR` | `private/benchmarks/claude_cache` | Detector F request cache |
 | `GRANDEE_CLAUDE_PRICING_JSON` | built-in estimate | Overrides Detector F per-million-token pricing |
 | `GRANDEE_SIMILARITY_CACHE_DIR` | `MEDIA_ROOT/similarity-cache` | Private cache for Find Similar page renders and vector primitives |
+| `GRANDEE_ANALYSIS_CACHE_DIR` | `MEDIA_ROOT/analysis-cache` | Private cache of the plan regions found on each page, keyed by the PDF's content hash, so a page is inspected once |
 | `GRANDEE_WEB_PORT` / `GRANDEE_API_PORT` | `5175` / `8000` | Vite dev server port and API proxy target, if the defaults are taken |
 | `GRANDEE_ENABLE_WALL_MEASUREMENTS` / `GRANDEE_ENABLE_TYPED_BOQ_LINKS` | `0` | Day 4 wall runs, opening hosts and typed links |
 | `GRANDEE_ENABLE_DIMENSIONS` | `0` | Day 5 dimension evidence, calibration and measuring tools |

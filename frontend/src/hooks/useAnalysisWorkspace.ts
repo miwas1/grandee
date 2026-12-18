@@ -67,7 +67,7 @@ export function useAnalysisWorkspace(
   const seenSheets = useRef<Set<string>>(new Set())
   const customCounter = useRef(0)
 
-  const optionsQuery = useAnalysisOptions(projectId, true)
+  const optionsQuery = useAnalysisOptions(projectId, true, currentSheetId)
   const runsQuery = useAnalysisRuns(projectId, true)
   const options: AnalysisOptions | null = optionsQuery.data ?? null
   const runs = useMemo(() => runsQuery.data?.runs ?? [], [runsQuery.data])

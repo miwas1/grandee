@@ -275,6 +275,12 @@ export function SchedulePanel({
               {table?.repeated_headings?.length ? (
                 <div className="entity-sub">Repeated heading rows skipped: {table.repeated_headings.length}</div>
               ) : null}
+              {table?.total_rows?.length ? (
+                <div className="entity-sub">
+                  Total rows ignored: {table.total_rows.map((row) => row.qty).join(', ')} (sum of the quantities
+                  above, not an opening)
+                </div>
+              ) : null}
             </div>
 
             <div className="inspector-section" aria-label="Row and column guides">

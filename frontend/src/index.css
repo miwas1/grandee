@@ -5830,9 +5830,12 @@ button:disabled {
 .contrib-role.measure { color: var(--blue); }
 
 .generate-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin: 8px 0; }
-.generate-grid fieldset { border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; display: grid; gap: 3px; font-size: 12px; }
+/* A fieldset is as wide as its longest word unless told otherwise, so a long
+   drawing filename used to push one column over the next. */
+.generate-grid fieldset { border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; display: grid; gap: 3px; font-size: 12px; min-width: 0; }
 .generate-grid legend { font-weight: 600; font-size: 11.5px; }
-.check-row { display: flex; gap: 6px; align-items: center; }
+.check-row { display: flex; gap: 6px; align-items: center; min-width: 0; overflow-wrap: anywhere; }
+.check-row input { flex: none; }
 
 .review-issues { display: grid; gap: 8px; max-height: 60vh; overflow: auto; }
 .review-groups { display: flex; flex-wrap: wrap; gap: 4px; }

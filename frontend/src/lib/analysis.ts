@@ -319,6 +319,11 @@ export interface SheetRegionState {
   allDefaultEnabled: boolean
 }
 
+/** Sheets whose plan regions the server is still finding. */
+export function pendingRegionSheets(options: Pick<AnalysisOptions, 'sheets'> | null | undefined): number {
+  return (options?.sheets ?? []).filter((sheet) => sheet.regions_pending).length
+}
+
 export function sheetRegionState(
   sheet: Pick<AnalysisSheetOption, 'id' | 'regions'>,
   setup: Pick<AnalysisSetup, 'excludedRegionIds' | 'customRegions'>,
@@ -366,6 +371,8 @@ export function buildRunInput(options: AnalysisOptions, setup: AnalysisSetup): R
   for (const sheet of selectedSheets) {
     const state = sheetRegionState(sheet, setup)
     if (!state.boxes.length) {
+      // Regions still being found: the server detects them when the run starts.
+      if (sheet.regions_pending) continue
       missingRegions.push(sheet.display_name)
       continue
     }

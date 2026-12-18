@@ -1,6 +1,7 @@
 import { useCallback } from 'react'
 import { useIsMutating, useQueries, useQuery, useQueryClient } from '@tanstack/react-query'
 
+import { pendingRegionSheets } from '../lib/analysis'
 import { api } from './client'
 import type { BOQ } from './types'
 
@@ -231,12 +232,22 @@ export function useInvalidateTakeoff(projectId: string | null) {
   )
 }
 
-export function useAnalysisOptions(projectId: string | null, enabled: boolean) {
+/**
+ * Finding plan regions on pages the server has not seen takes seconds each, so
+ * a large set answers in steps: sheets still being worked on are marked
+ * pending and the query refetches until none are left.
+ */
+export function useAnalysisOptions(
+  projectId: string | null,
+  enabled: boolean,
+  prioritySheetId: string | null = null,
+) {
   return useQuery({
     queryKey: queryKeys.analysisOptions(projectId ?? 'none'),
-    queryFn: () => api.getAnalysisOptions(projectId as string),
+    queryFn: () => api.getAnalysisOptions(projectId as string, prioritySheetId),
     enabled: Boolean(projectId) && enabled,
     refetchOnWindowFocus: false,
+    refetchInterval: (query) => (pendingRegionSheets(query.state.data) > 0 ? 400 : false),
   })
 }
 

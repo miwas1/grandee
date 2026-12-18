@@ -365,3 +365,103 @@ Limitations: workbook recalculation verified with pycel only (LibreOffice not
 installable here); PostgreSQL untested; synthetic drawings only; synchronous
 processing; several Day 5 features are API-only (junction review, profile
 editing, custom measurements, derived room boundaries).
+
+## 18 December 2026 — Private drawing pass and fixes
+
+Session: Claude Code, local (nothing pushed, deployed or published). No model was called at runtime: the test servers ran with every
+Claude flag off and no API key in their environment.
+
+Task: put each of the 13 PDFs in `private/` through the product one after the
+other and fix what broke. Each pass used an isolated SQLite database and media
+directory on spare ports. The files went through as they are, then as
+byte-altered copies (a trailing comment changes the SHA-256) so every file took
+the path of an upload the private dataset manifest has never seen. Each file
+went through upload, grids, coverage, reference grids, dimensions, calibration,
+wall, host and room suggestions, schedule extraction, manual markers, Analyse
+(run, apply, re-run), Find Similar, Generate BOQ, measured build, review,
+undo/redo, both workbooks and the annotated PDF, then through the browser with
+Playwright.
+
+Found and fixed:
+- **Annotated PDF labels were invisible in Chrome and Edge.** The free-text
+  labels had no appearance stream, and PDFium draws nothing for those, so each
+  label showed as an empty 170 pt box. On sheets with `/Rotate` the boxes also
+  ran sideways across the drawing. Every annotation now carries its own
+  appearance stream; labels are sized to their text and drawn upright for the
+  page rotation. Marker coordinates now use the CropBox, as the viewer and the
+  stored sheet size do, instead of the MediaBox.
+- **Opening Analyse on a large set blocked for minutes, every time.** Finding a
+  page's plan regions costs 0.5–7 s, the options call did it for every sheet,
+  and the context cache holds 32 pages, so a 65-page set was never cached:
+  114 s per call, first and repeat. Regions are now stored once per page by PDF
+  content hash (memory plus a private JSON file under
+  `MEDIA_ROOT/analysis-cache`), the manifest is parsed once per change, and the
+  options call spends a bounded time on unseen pages and returns the rest as
+  `regions_pending`. The dialog shows those sheets as "Finding plan regions…"
+  and refetches until none are left. On the 65-page scan the first call now
+  answers in 5–10 s and a repeat call in 0.05 s.
+- **Scanned plans lost their plan regions.** Commit `0dd4817` corrected a
+  red/blue swap in the page renderer. The scan heuristic had been tuned on the
+  swapped image, so the "blue paper" it looked for was really the cream paper
+  of the scanned book; after the correction it never fired on real scans and
+  the book's plan pages came back as `other` with no region. Paper tint is now
+  measured for either hue. Separately, an image-only plan on white paper was
+  sent down the book's rules and ended as `document_page`; a plan-like region
+  now makes such a page a floor plan. Both cases previously fell back to
+  analysing the whole sheet, elevations and title block included: 26 proposed
+  windows instead of 9 on one bungalow sheet. The private manifest predates the
+  renderer fix and still held the earlier regions, which is why the known files
+  looked right and only a fresh upload showed the problem. All 12 single-sheet
+  files now get the same regions from a fresh upload as from the manifest.
+- **A clipped schedule heading lost the quantity column.** One schedule prints
+  `QUANTI..` because the heading is wider than its column; it was not
+  recognised, so 21 windows came back type-only with no quantities. A heading
+  that ends in clipping dots now maps when its stem can only mean one field.
+- **A schedule row could be dropped as a "repeated heading".** Any row sharing
+  two cell texts with the heading row, anywhere in the row, was skipped. With
+  two schedules side by side in one region that silently removed doors D04 and
+  D09. The check is now per column, and a row that carries a real mark is
+  always kept.
+- **A schedule's total row is reported, not turned into a record.** A row
+  holding only the sum of the quantities above it is listed on the table as an
+  ignored total instead of becoming a record with a missing mark.
+- **A long drawing filename spilled across the Generate BOQ dialog.** The
+  Drawings column grew to the width of the filename and covered "Floors and
+  building". The columns now hold their width and the name wraps.
+
+Files: `backend/core/services/{annotated_pdf,schedule_extraction}.py`,
+`backend/benchmarks/{detector_service,discovery}.py`,
+`backend/analysis/{services,api}.py`, `backend/grandee/settings.py`; frontend
+`api/{client,queries,types}.ts`, `lib/analysis.ts`,
+`hooks/useAnalysisWorkspace.ts`, `components/{AnalysisPanel,SchedulePanel}.tsx`;
+tests `core/tests/test_annotated_pdf.py`,
+`analysis/tests/test_region_options.py`, additions to
+`core/tests/test_schedule_extraction.py`, `benchmarks/tests/test_discovery.py`
+and `lib/analysis.test.ts`.
+
+Commands tested and observed results: `manage.py test` 660 tests, OK, 9
+skipped (PostgreSQL and LibreOffice checks that need those installed);
+`tsc -b` clean; `vitest run` 200 passed; `vite build` succeeds. Driver runs:
+13 files as stored and 13 as never-seen copies, 2,928 API calls in all, no 5xx
+response and no traceback in the server log. Browser runs on the never-seen
+copies: 13 files, every step passed, no console error and no failed API call.
+The 65-page scan was analysed whole through the UI (2,144 proposals, 6.4
+minutes) and applied.
+
+Not fixed, observed on these drawings:
+- Detection still over-proposes. The analysis proposed 37 windows on one
+  bungalow plan and 70 on another; many are wall lines. The UI stops for review
+  before anything is applied, and the README already says extraction accuracy
+  is unverified on whole real drawings.
+- A schedule region that covers two tables returns one of them. The intended
+  "more than one schedule was found" warning does not fire because rules are
+  clustered by position alone, so lines from the second table merge into the
+  first. Selecting each table on its own extracts all six tables on the three
+  schedule sheets correctly.
+- White pages of the scanned book that carry an OCR text layer (design
+  descriptions with a perspective and a lot plan) are read as digital pages,
+  and a region is drawn around the sketch. They are not plan sheets either way.
+- `private/analysis/dataset_manifest.json` still supplies plan regions for the
+  13 known files by content hash, so results on those files do not show what a
+  new upload gets. It was generated before the renderer fix; regenerate it or
+  compare against byte-altered copies when judging detection.

@@ -764,8 +764,13 @@ export const api = {
   // -------------------------------------------------------------------------
   // Day 3: Analyse Drawings
   // -------------------------------------------------------------------------
-  getAnalysisOptions: (projectId: string) =>
-    request<AnalysisOptions>(`/projects/${projectId}/analysis/options`),
+  /** `prioritySheetId` asks the server to find that sheet's plan regions first. */
+  getAnalysisOptions: (projectId: string, prioritySheetId?: string | null) =>
+    request<AnalysisOptions>(
+      `/projects/${projectId}/analysis/options${
+        prioritySheetId ? `?sheet_id=${encodeURIComponent(prioritySheetId)}` : ''
+      }`,
+    ),
   startAnalysisRun: (projectId: string, body: AnalysisRunInput) =>
     request<AnalysisRun>(`/projects/${projectId}/analysis/runs`, jsonBody('POST', body)),
   listAnalysisRuns: (projectId: string) =>

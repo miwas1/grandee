@@ -243,3 +243,97 @@ class PerPageScanEvidenceTests(SimpleTestCase):
             info = discovery.inspect_page(pdf, 1, config=self._config(), include_grid=False)
         self.assertFalse(info["scan_evidence"]["is_scan_page"])
         self.assertEqual(info["classification"], "vector")
+
+
+def _warm_scan_rgb(w=300, h=200):
+    """Cream paper with ruled line work, the colour of a real scanned book page."""
+    buf = bytearray()
+    for y in range(h):
+        for x in range(w):
+            if y in (40, 41, 120, 121) or x in (50, 51, 200, 201):
+                buf.extend((40, 40, 40))
+            else:
+                buf.extend((239, 225, 191))
+    return bytes(buf)
+
+
+class PaperTintTests(SimpleTestCase):
+    """Scan detection must follow the paper as it really renders.
+
+    The tint thresholds were tuned while the renderer swapped red and blue, so
+    they matched "blue" paper that was in fact cream. Once the swap was fixed
+    the real scanned book stopped being recognised and its plan pages lost
+    their plan regions.
+    """
+
+    def _page(self, rgb):
+        from grids.detection.config import GridDetectionConfig
+
+        pdf = _build_multipage_pdf([("image", rgb, 300, 200)])
+        return discovery.inspect_page(
+            pdf, 1, config=GridDetectionConfig(raster_dpi=120, ocr_enabled=False), include_grid=False
+        )
+
+    def test_cream_paper_scan_is_a_scan_and_a_plan_page(self):
+        info = self._page(_warm_scan_rgb())
+        evidence = info["scan_evidence"]
+        self.assertTrue(evidence["is_scan_page"])
+        self.assertGreaterEqual(evidence["tinted_background_fraction"], 0.35)
+        self.assertLess(evidence["blue_background_fraction"], 0.05)
+        features = discovery._scan_visual_features(_build_multipage_pdf([("image", _warm_scan_rgb(), 300, 200)]), 1)
+        self.assertGreaterEqual(features["warm_background_fraction"], 0.35)
+        self.assertEqual(features["tinted_background_fraction"], features["warm_background_fraction"])
+        self.assertEqual(evidence["reason"], "Tinted-paper scan background detected on this page.")
+        self.assertIn("floor_plan", info["drawing_types"])
+
+    def test_blue_paper_scan_is_still_a_scan(self):
+        evidence = self._page(_scan_rgb())["scan_evidence"]
+        self.assertTrue(evidence["is_scan_page"])
+        self.assertGreaterEqual(evidence["blue_background_fraction"], 0.35)
+        self.assertGreaterEqual(evidence["tinted_background_fraction"], 0.35)
+
+    def test_white_paper_is_not_tinted(self):
+        white = bytes((255, 255, 255)) * (300 * 200)
+        self.assertEqual(self._page(white)["scan_evidence"]["tinted_background_fraction"], 0.0)
+
+    def test_paper_tint_reads_either_hue_and_older_payloads(self):
+        self.assertEqual(discovery._paper_tint(None), 0.0)
+        self.assertEqual(discovery._paper_tint({"blue_background_fraction": 0.6}), 0.6)
+        self.assertEqual(
+            discovery._paper_tint({"blue_background_fraction": 0.0, "tinted_background_fraction": 0.8}), 0.8
+        )
+
+
+class WhitePaperScanTypeTests(SimpleTestCase):
+    """An image-only plan sheet on white paper keeps its plan regions."""
+
+    VISUAL = {"blue_background_fraction": 0.0, "tinted_background_fraction": 0.0, "ink_fraction": 0.03, "long_line_ratio": 0.5}
+
+    def _types(self, regions, visual=None, texts=None):
+        return discovery._drawing_types(
+            texts or [], regions, [], {}, "raster", 1, is_scan_document=True, visual_features=visual or self.VISUAL
+        )
+
+    def test_plan_like_region_makes_the_page_a_floor_plan(self):
+        regions = [
+            {"kind": "plan_sheet_region", "likely_kind": "elevation_or_title_likely", "bbox": [0.0, 0.5, 1.0, 1.0]},
+            {"kind": "plan_sheet_region", "likely_kind": "floor_plan_likely", "bbox": [0.1, 0.1, 0.5, 0.4]},
+        ]
+        self.assertEqual(self._types(regions), (["floor_plan"], "floor_plan"))
+        self.assertEqual(self._types([{"kind": "floor_plan_core", "bbox": [0.1, 0.1, 0.5, 0.4]}])[1], "floor_plan")
+
+    def test_page_without_a_plan_like_region_stays_a_document_page(self):
+        elevation = [{"kind": "plan_sheet_region", "likely_kind": "elevation_or_title_likely", "bbox": [0.0, 0.5, 1.0, 1.0]}]
+        self.assertEqual(self._types(elevation), (["document_page"], "document_page"))
+        self.assertEqual(self._types([]), (["document_page"], "document_page"))
+
+    def test_tinted_book_page_keeps_the_book_rules(self):
+        # A tinted page that failed the book's own plan test is not promoted.
+        regions = [{"kind": "plan_sheet_region", "likely_kind": "floor_plan_likely", "bbox": [0.1, 0.1, 0.5, 0.4]}]
+        tinted = {**self.VISUAL, "tinted_background_fraction": 0.8, "ink_fraction": 0.2, "long_line_ratio": 0.1}
+        self.assertEqual(self._types(regions, visual=tinted), (["document_page"], "document_page"))
+
+    def test_text_rules_still_win_over_plan_regions(self):
+        regions = [{"kind": "plan_sheet_region", "likely_kind": "floor_plan_likely", "bbox": [0.1, 0.1, 0.5, 0.4]}]
+        self.assertEqual(self._types(regions, texts=["Introduction"])[1], "document_text")
+        self.assertEqual(self._types(regions, texts=["Drawing legend"])[1], "legend")

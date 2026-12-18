@@ -120,6 +120,11 @@ GRANDEE_CLAUDE_TIMEOUT_S = float(os.environ.get("GRANDEE_CLAUDE_TIMEOUT_S", "45"
 if os.environ.get("GRANDEE_SIMILARITY_CACHE_DIR"):
     GRANDEE_SIMILARITY_CACHE_DIR = os.environ["GRANDEE_SIMILARITY_CACHE_DIR"]
 
+# Analyse Drawings: private cache of the plan regions found on each page, keyed
+# by the PDF's content hash (defaults to MEDIA_ROOT/analysis-cache).
+if os.environ.get("GRANDEE_ANALYSIS_CACHE_DIR"):
+    GRANDEE_ANALYSIS_CACHE_DIR = os.environ["GRANDEE_ANALYSIS_CACHE_DIR"]
+
 
 # Day 4 feature flags (off by default; additive paths only).
 GRANDEE_ENABLE_WALL_MEASUREMENTS = os.environ.get("GRANDEE_ENABLE_WALL_MEASUREMENTS", "0") == "1"

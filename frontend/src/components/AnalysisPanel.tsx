@@ -40,6 +40,7 @@ import {
   formatScore,
   normaliseRegionBox,
   overlayRegions,
+  pendingRegionSheets,
   progressPercent,
   proposedChangeIds,
   recommendedChangeIds,
@@ -446,6 +447,7 @@ function SetupStep({
   )
   const ai = options.ai
   const ensemble = options.ensemble
+  const pendingSheets = pendingRegionSheets(options)
 
   return (
     <div className="analysis-setup">
@@ -455,6 +457,12 @@ function SetupStep({
           <span className="analysis-count">
             {selectedIds.length} of {options.sheets.length} selected
           </span>
+          {pendingSheets > 0 ? (
+            <span className="analysis-count" role="status" aria-live="polite">
+              <span className="spinner" style={{ width: 10, height: 10, borderWidth: 1.5 }} /> Finding plan regions
+              on {pendingSheets} more sheet{pendingSheets === 1 ? '' : 's'}…
+            </span>
+          ) : null}
           <span style={{ flex: 1 }} />
           <button
             type="button"
@@ -528,6 +536,13 @@ function SetupStep({
                           <span className="badge badge-stale" title={sheet.regions_error}>
                             Region lookup failed
                           </span>
+                        ) : sheet.regions_pending ? (
+                          <span
+                            className="badge"
+                            title="Grandee is still reading this page. You can start the analysis now; regions are found when the run reaches the sheet."
+                          >
+                            Finding plan regions…
+                          </span>
                         ) : (
                           <span>
                             {(sheet.regions ?? []).length} plan region
@@ -566,8 +581,14 @@ function SetupStep({
                 <div className="analysis-region-sheet-head">
                   <strong>{sheet.display_name}</strong>
                   <span className="entity-sub">
-                    {state.enabledCount} of {(sheet.regions ?? []).length + customCount} region
-                    {(sheet.regions ?? []).length + customCount === 1 ? '' : 's'} selected
+                    {sheet.regions_pending && !customCount ? (
+                      'Finding plan regions… detected automatically if you start now'
+                    ) : (
+                      <>
+                        {state.enabledCount} of {(sheet.regions ?? []).length + customCount} region
+                        {(sheet.regions ?? []).length + customCount === 1 ? '' : 's'} selected
+                      </>
+                    )}
                   </span>
                   <span style={{ flex: 1 }} />
                   {sheet.id === currentSheetId ? (
