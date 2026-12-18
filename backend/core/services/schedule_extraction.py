@@ -15,10 +15,13 @@ import math
 import re
 import time
 from collections import defaultdict
+from dataclasses import replace
+from decimal import Decimal
+from types import SimpleNamespace
 
 from core.services import opening_geometry
 
-DETECTOR_VERSION = "schedule-extract-1"
+DETECTOR_VERSION = "schedule-extract-3"
 
 DEFAULT_SETTINGS: dict = {
     "version": DETECTOR_VERSION,
@@ -35,6 +38,9 @@ DEFAULT_SETTINGS: dict = {
 HEADER_ALIASES = {
     "mark": (
         "mark",
+        "id",
+        "doorid",
+        "windowid",
         "type",
         "code",
         "ref",
@@ -96,6 +102,8 @@ HEADER_ALIASES = {
     "floor_scope": (
         "floor",
         "floors",
+        "home story",
+        "home storey",
         "level",
         "storey",
         "story",
@@ -154,6 +162,20 @@ def _page_box(region, width, height):
     )
 
 
+def _crop_local_vector(vector):
+    """Use the unrotated CropBox origin for table geometry and OCR cells."""
+    frame = getattr(vector, "frame", None)
+    if frame is None or (frame.x == 0 and frame.y == 0):
+        return vector
+    return SimpleNamespace(
+        lines=[replace(line, x0=line.x0 - frame.x, y0=line.y0 - frame.y,
+                       x1=line.x1 - frame.x, y1=line.y1 - frame.y) for line in vector.lines],
+        chars=[replace(char, cx=char.cx - frame.x, cy=char.cy - frame.y) for char in vector.chars],
+        texts=[replace(word, cx=word.cx - frame.x, cy=word.cy - frame.y) for word in vector.texts],
+        image_coverage=vector.image_coverage,
+    )
+
+
 def normalize_header(text: str) -> str:
     return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9]+", " ", (text or "").lower())).strip()
 
@@ -162,20 +184,11 @@ def _compact(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "", (text or "").lower())
 
 
+_HEADER_FIELDS = {_compact(alias): field for field, aliases in HEADER_ALIASES.items() for alias in aliases}
+
+
 def map_header_phrase(text: str) -> str | None:
-    normalized = normalize_header(text)
-    compact = _compact(text)
-    if not compact:
-        return None
-    for field, aliases in HEADER_ALIASES.items():
-        for alias in aliases:
-            alias_norm = normalize_header(alias)
-            alias_compact = _compact(alias)
-            if compact == alias_compact or normalized == alias_norm:
-                return field
-            if alias_compact and len(alias_compact) >= 3 and alias_compact in compact:
-                return field
-    return None
+    return _HEADER_FIELDS.get(_compact(text))
 
 
 def normalize_mark(raw: str) -> tuple[str, str]:
@@ -189,7 +202,7 @@ def _chars_in_region(vector_data, region_box_pt, width, height) -> list[dict]:
     x0, y0, x1, y1 = region_box_pt
     rows = []
     for char in getattr(vector_data, "chars", []) or []:
-        if not char.text or not char.text.strip():
+        if not char.text:
             continue
         if not (x0 - 2 <= char.cx <= x1 + 2 and y0 - 2 <= char.cy <= y1 + 2):
             continue
@@ -318,8 +331,8 @@ def _text_in_box(box_pt, chars, words) -> tuple[str, str]:
         for c in chars
         if x0 - 0.5 <= c["cx"] <= x1 + 0.5 and y0 - 0.5 <= c["cy"] <= y1 + 0.5
     ]
-    if inside_chars:
-        return _chars_to_text(inside_chars), "embedded_chars"
+    if inside_chars and (text := _chars_to_text(inside_chars)):
+        return text, "embedded_chars"
     inside_words = [
         w
         for w in words
@@ -433,10 +446,12 @@ def _grid_table(
     cell_issues = []
     for row_index, (y_bottom, y_top) in enumerate(row_bands):
         cells = []
+        row_chars = [char for char in chars if y_bottom - 0.5 <= char["cy"] <= y_top + 0.5]
+        row_words = [word for word in words if y_bottom - 0.5 <= word["cy"] <= y_top + 0.5]
         for col_index, (x_left, x_right) in enumerate(col_bands):
             box_pt = (x_left, y_bottom, x_right, y_top)
             text, source, issue = _make_cell_text(
-                box_pt, chars, words, ocr_fn=ocr_fn, image_coverage=image_coverage, settings=settings
+                box_pt, row_chars, row_words, ocr_fn=ocr_fn, image_coverage=image_coverage, settings=settings
             )
             cell = {
                 "row_index": row_index,
@@ -546,22 +561,25 @@ def _parse_qty(raw: str) -> tuple[int | None, bool, str | None]:
     if re.fullmatch(r"\d+", compact):
         return int(compact), True, None
     if re.fullmatch(r"\d+\.0+", compact):
-        return int(float(compact)), True, None
+        return int(compact.split(".", 1)[0]), True, None
     return None, False, "qty_not_numeric"
 
 
-def _numeric_value(raw: str) -> str:
-    match = re.search(r"[+-]?\d+(?:[.,]\d+)?", (raw or "").strip())
+def _numeric_value(raw: str, units: str = "") -> str:
+    match = re.search(r"[+-]?\d+(?:[.,]\d+)*", (raw or "").strip())
     if not match:
         return ""
-    value = match.group(0).replace(",", ".")
-    try:
-        number = float(value)
-    except ValueError:
+    value = match.group(0)
+    # A declared metre dimension can use a decimal comma (1,200 m).
+    # Otherwise recognise conventionally grouped positive integers (2,400).
+    metres = (units or "").strip().lower() == "m" or bool(re.search(r"\d\s*m\b", raw, re.IGNORECASE))
+    if not metres and re.fullmatch(r"[+-]?[1-9]\d{0,2}(?:,\d{3})+(?:\.\d+)?", value):
+        value = value.replace(",", "")
+    else:
+        value = value.replace(",", ".")
+    if not NUMBER_VALUE.fullmatch(value):
         return ""
-    if number == int(number):
-        return str(int(number))
-    return f"{number:.3f}".rstrip("0").rstrip(".")
+    return format(Decimal(value).normalize(), "f")
 
 
 def _infer_units(column_labels: dict[int, str], mapping: dict[int, str], rows_raw: list[dict]) -> str:
@@ -623,7 +641,8 @@ def _table_from_grid(
     width = max(float(sheet.width_pt), 1.0)
     height = max(float(sheet.height_pt), 1.0)
     grid = grid_table["grid"]
-    header_rows, header_diag = _detect_header(grid, settings)
+    transposed = bool(grid_table.get("transposed"))
+    header_rows, header_diag = ([0], {}) if transposed else _detect_header(grid, settings)
     mapping, column_labels = _map_columns(grid, header_rows)
     field_to_col = {field: col for col, field in mapping.items()}
     header_texts = {normalize_header(text) for text in column_labels.values() if text.strip()}
@@ -647,7 +666,7 @@ def _table_from_grid(
             repeated_headings.append({"row_index": row_index, "texts": [text for _, text in non_empty]})
             continue
         data_rows.append((row_index, row))
-    merged_cells = _merged_cell_candidates(grid, words, sheet)
+    merged_cells = [] if transposed else _merged_cell_candidates(grid, words, sheet)
     # Continuation marker detection in all region text.
     continuation = any(
         CONTINUATION_TEXT.search(word["text"]) for word in words
@@ -703,7 +722,8 @@ def _table_from_grid(
             "units": cells[field_to_col["units"]]["box"] if "units" in field_to_col else [],
             "material": cells[field_to_col["material"]]["box"] if "material" in field_to_col else [],
             "description": cells[field_to_col["description"]]["box"] if "description" in field_to_col else [],
-            "floor_scope": cells[field_to_col["floor_scope"]]["box"] if "floor_scope" in field_to_col else [],
+            "floor_scope": cells[field_to_col["floor_scope"]].get("source_box", cells[field_to_col["floor_scope"]]["box"])
+            if "floor_scope" in field_to_col else [],
         }
         records.append(
             {
@@ -723,8 +743,8 @@ def _table_from_grid(
                 "qty_explicit": qty_explicit,
                 "width_raw": width_raw,
                 "height_raw": height_raw,
-                "width_value": _numeric_value(width_raw),
-                "height_value": _numeric_value(height_raw),
+                "width_value": _numeric_value(width_raw, units),
+                "height_value": _numeric_value(height_raw, units),
                 "units": units,
                 "material": material,
                 "description": description,
@@ -735,6 +755,7 @@ def _table_from_grid(
                 "page_number": sheet.page_number,
                 "floor": floor,
                 "cells": [cell["text"] for cell in cells],
+                "source_cell_boxes": [cell.get("source_box", cell["box"]) for cell in cells],
             }
         )
     # Mark collisions: same canonical key with differing proposed/original marks or duplicate rows.
@@ -788,6 +809,7 @@ def _table_from_grid(
     return {
         "table_index": 0,
         "strategy": strategy,
+        "transposed": transposed,
         "box": grid_table["box"],
         "row_guides": grid_table["row_guides"],
         "column_guides": grid_table["column_guides"],
@@ -806,6 +828,106 @@ def _table_from_grid(
         "rows": records,
         "header_diagnostics": header_diag,
     }
+
+
+def _transpose_grid(grid_table):
+    grid = []
+    for index, items in enumerate(zip(*(row["cells"] for row in grid_table["grid"]))):
+        cells = list(items)
+        boxes = [cell["box"] for cell in cells]
+        box = [min(b[0] for b in boxes), min(b[1] for b in boxes),
+               max(b[2] for b in boxes), max(b[3] for b in boxes)]
+        grid.append({"row_index": index, "box": box, "cells": cells})
+    return {**grid_table, "transposed": True, "grid": grid}
+
+
+def _read_merged_floor_headings(grid, vector, chars, words, sheet):
+    for row in grid["grid"]:
+        label, *data_cells = row["cells"]
+        if map_header_phrase(label["text"]) != "floor_scope" or not data_cells:
+            continue
+        left, bottom, _, top = data_cells[0]["box_pt"]
+        right = data_cells[-1]["box_pt"][2]
+        guides = [left, right]
+        for line in vector.lines:
+            min_y, max_y = sorted((line.y0, line.y1))
+            x = (line.x0 + line.x1) / 2
+            if abs(line.x0 - line.x1) <= 0.5 and left + 1 < x < right - 1 and min_y <= bottom + 1 and max_y >= top - 1:
+                guides.append(x)
+        guides = sorted(set(guides))
+        for start, end in zip(guides, guides[1:]):
+            box = (start, bottom, end, top)
+            text, source = _text_in_box(box, chars, words)
+            if not text:
+                continue
+            source_box = _norm_box(box, sheet.width_pt, sheet.height_pt)
+            for cell in data_cells:
+                x0, _, x1, _ = cell["box_pt"]
+                if start - 1 <= x0 and x1 <= end + 1:
+                    cell.update(text=text, source=source, source_box=source_box)
+
+
+def _column_schedule_candidates(vector, sheet, box, chars, words, coverage, ocr, settings):
+    """Find schedules with field labels down the first physical column.
+
+    A shared ruled span across an ID row and at least two other field rows
+    establishes the table. Vertical rules must cross that text band, so strokes
+    that begin in the elevation drawings cannot split its data columns.
+    """
+    horizontal, vertical = _rules_in_region(vector, box, settings)
+    candidates = {}
+    for word in words:
+        if map_header_phrase(word["text"]) != "mark":
+            continue
+        x, y = word["cx"], word["cy"]
+        cross = [
+            rule for rule in horizontal
+            if rule["lo"] < x < rule["hi"] and rule["hi"] - rule["lo"] > 2 * (x - rule["lo"])
+        ]
+        below = max((rule for rule in cross if rule["pos"] < y), key=lambda r: r["pos"], default=None)
+        above = min((rule for rule in cross if rule["pos"] > y), key=lambda r: r["pos"], default=None)
+        if not below or not above:
+            continue
+        left, right = above["lo"], above["hi"]
+        height = above["pos"] - below["pos"]
+        same_span = [
+            rule["pos"] for rule in cross
+            if abs(rule["lo"] - left) <= 3 and abs(rule["hi"] - right) <= 3
+            and y - 10 * height < rule["pos"] < y + 4 * height
+        ]
+        if len(same_span) < 4:
+            continue
+        separators = sorted(rule["pos"] for rule in vertical if left - 3 <= rule["pos"] <= right + 3
+                            and rule["lo"] <= below["pos"] + 2 and rule["hi"] >= above["pos"] - 2)
+        if len(separators) < 3 or not separators[0] < x < separators[1]:
+            continue
+        source_rows = []
+        for low, high in zip(same_span, same_span[1:]):
+            if high - low > height * 2.5:
+                continue
+            label, _ = _text_in_box((separators[0], low, separators[1], high), chars, words)
+            field = map_header_phrase(label)
+            if field:
+                source_rows.append((field, low, high))
+        fields = {row[0] for row in source_rows}
+        if "mark" not in fields or len(fields & {"qty", "width", "height", "description", "material"}) < 2:
+            continue
+        bottom, top = min(row[1] for row in source_rows), max(row[2] for row in source_rows)
+        data_top = max(row[2] for row in source_rows if row[0] != "floor_scope")
+        cols = sorted(rule["pos"] for rule in vertical if left - 3 <= rule["pos"] <= right + 3
+                      and rule["lo"] <= bottom + 2 and rule["hi"] >= data_top - 2)
+        if len(cols) < 3:
+            continue
+        rows = [pos for pos in same_span if bottom <= pos <= top]
+        key = (round(cols[0]), round(bottom), round(cols[-1]), round(top))
+        if key in candidates:
+            continue
+        grid = _grid_table("column_schedule", rows, cols, chars, words, sheet, box, coverage, ocr, settings)
+        _read_merged_floor_headings(grid, vector, chars, words, sheet)
+        table = _table_from_grid("column_schedule", _transpose_grid(grid), sheet, words, settings, sheet.revision, sheet.floor)
+        if table["rows"] and all(MARK_VALUE.fullmatch(row["original_mark"]) for row in table["rows"]):
+            candidates[key] = table
+    return list(candidates.values())
 
 
 def _ruled_candidate(vector_data, sheet, region_box_pt, chars, words, image_coverage, ocr_fn, settings):
@@ -1040,6 +1162,7 @@ def extract_schedule_region(
     guides (normalised page coordinates).
     """
     cfg = resolve_settings(settings)
+    vector_data = _crop_local_vector(vector_data)
     width = max(float(sheet.width_pt), 1.0)
     height = max(float(sheet.height_pt), 1.0)
     region_box_pt = _page_box(region, width, height)
@@ -1082,6 +1205,9 @@ def extract_schedule_region(
                 "warnings": ["Row and column guides need at least two positions each."],
                 "note": "No schedule table was extracted.",
             }
+        if guides.get("transposed"):
+            _read_merged_floor_headings(grid_table, vector_data, chars, words, sheet)
+            grid_table = _transpose_grid(grid_table)
         table = _table_from_grid(
             "manual_guides", grid_table, sheet, words, cfg, sheet.revision, sheet.floor
         )
@@ -1160,13 +1286,34 @@ def extract_schedule_region(
         else:
             chosen = None
             chosen_strategy = "none"
+    multiple_tables = False
+    if requested == "auto":
+        column_start = time.perf_counter()
+        column_tables = _column_schedule_candidates(vector_data, sheet, region_box_pt, chars, words, image_coverage, ocr_fn, cfg)
+        multiple_tables = len(column_tables) > 1
+        if len(column_tables) == 1:
+            column_table, = column_tables
+            comparison.append({
+                "strategy": "column_schedule", "ok": True, "rows": len(column_table["rows"]),
+                "columns": len(column_table["column_labels"]), "mapped_columns": list(column_table["column_mapping"]),
+                "score": _score_table(column_table), "issues": len(column_table["issues"]),
+                "elapsed_ms": round((time.perf_counter() - column_start) * 1000, 2),
+            })
+            if _score_table(column_table) >= _score_table(chosen):
+                chosen, chosen_strategy = column_table, "column_schedule"
+        elif multiple_tables:
+            chosen, chosen_strategy = None, "none"
     for row in comparison:
         row["chosen"] = row["strategy"] == chosen_strategy
     warnings = []
-    if chosen is None:
+    if multiple_tables:
+        warnings.append("More than one schedule was found. Select a single door or window table and extract again.")
+    elif chosen is None:
         warnings.append("No schedule table could be extracted with ruled or text-alignment strategies. Use manual row/column guides or manual entry.")
-    elif chosen_strategy != "ruled" and ruled_table is None:
+    elif chosen_strategy == "text_alignment" and ruled_table is None:
         warnings.append(f"Ruled-line strategy unavailable ({ruled_diag.get('error', 'no rules')}); using text alignment.")
+    if chosen and not {"mark", "width", "height"}.issubset(chosen["column_mapping"]):
+        warnings.append("Check the mapped fields and use manual mapping where printed headings were unreadable. Leave absent fields blank.")
     if image_coverage >= 0.35:
         warnings.append("This region is image-heavy; embedded text may be missing and OCR is used only for empty cells when locally available.")
     if chosen and chosen.get("unsupported_features"):
@@ -1270,7 +1417,12 @@ def rebuild_table_with_mapping(table: dict, mapping_override: dict, sheet, setti
 
         def cell_box(field: str):
             col = field_to_col.get(field)
-            if col is None or not row_box or len(col_guides) <= col + 1:
+            if col is None:
+                return []
+            source_boxes = row.get("source_cell_boxes") or []
+            if col < len(source_boxes):
+                return source_boxes[col]
+            if not row_box or len(col_guides) <= col + 1:
                 return []
             return [col_guides[col], row_box[1], col_guides[col + 1], row_box[3]]
 
@@ -1323,8 +1475,8 @@ def rebuild_table_with_mapping(table: dict, mapping_override: dict, sheet, setti
                 "qty_explicit": qty_explicit,
                 "width_raw": width_raw,
                 "height_raw": height_raw,
-                "width_value": _numeric_value(width_raw),
-                "height_value": _numeric_value(height_raw),
+                "width_value": _numeric_value(width_raw, units),
+                "height_value": _numeric_value(height_raw, units),
                 "units": units,
                 "material": material,
                 "description": description,

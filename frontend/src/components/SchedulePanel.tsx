@@ -5,7 +5,7 @@ import type { ScheduleRecordPayload, Sheet } from '../api/types'
 import type { ScheduleWorkspace } from '../hooks/useScheduleWorkspace'
 import { Spinner } from './ui'
 
-const MAPPING_FIELDS = ['mark', 'qty', 'width', 'height', 'units', 'material', 'floor_scope'] as const
+const MAPPING_FIELDS = ['mark', 'qty', 'width', 'height', 'units', 'material', 'description', 'floor_scope'] as const
 
 function qtyLabel(record: ScheduleRecordPayload): string {
   if (record.qty === null) return 'blank'
@@ -32,6 +32,7 @@ export function SchedulePanel({
   const [heightInput, setHeightInput] = useState('')
   const [unitsInput, setUnitsInput] = useState('')
   const [materialInput, setMaterialInput] = useState('')
+  const [descriptionInput, setDescriptionInput] = useState('')
   const [floorInput, setFloorInput] = useState('')
   const [typeInput, setTypeInput] = useState('type_only')
   const [manualMark, setManualMark] = useState('')
@@ -73,6 +74,7 @@ export function SchedulePanel({
     setHeightInput(record.height_raw || '')
     setUnitsInput(record.units || '')
     setMaterialInput(record.material || '')
+    setDescriptionInput(record.description || '')
     setFloorInput(record.floor_scope || '')
     setTypeInput(record.schedule_type || 'type_only')
     setLocalError(null)
@@ -114,6 +116,7 @@ export function SchedulePanel({
       height_raw: heightInput,
       units: unitsInput,
       material: materialInput,
+      description: descriptionInput,
       floor_scope: floorInput,
       schedule_type: typeInput,
     })
@@ -384,8 +387,17 @@ export function SchedulePanel({
               </button>
             </div>
             <div className="entity-sub">
-              Cell boxes: {Object.keys(record.cell_boxes ?? {}).join(', ') || 'none (manual row)'} · original text:{' '}
-              {record.original_text || '—'}
+              Original text {record.original_text || '—'}
+              {MAPPING_FIELDS.map((field) => {
+                const box = record.cell_boxes?.[field]
+                if (box?.length !== 4) return null
+                return (
+                  <button type="button" className="btn btn-sm" key={field}
+                    onClick={() => onFocusBox(record.sheet_id, box)}>
+                    Show {field.replaceAll('_', ' ')} cell
+                  </button>
+                )
+              })}
             </div>
             {record.issues?.length ? (
               <div className="entity-sub" role="status">
@@ -415,6 +427,10 @@ export function SchedulePanel({
             <label className="field">
               <span className="field-label">Material</span>
               <input className="input" value={materialInput} onChange={(event) => setMaterialInput(event.target.value)} />
+            </label>
+            <label className="field">
+              <span className="field-label">Description</span>
+              <input className="input" value={descriptionInput} onChange={(event) => setDescriptionInput(event.target.value)} />
             </label>
             <label className="field">
               <span className="field-label">Floor scope</span>

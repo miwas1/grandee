@@ -4,7 +4,6 @@ from __future__ import annotations
 import hashlib
 import math
 import time
-from decimal import Decimal, InvalidOperation
 
 from django.db import transaction
 from django.utils import timezone
@@ -82,21 +81,17 @@ def _build_ocr_fn(sheet: Sheet, pdf_bytes: bytes):
         return None
     try:
         import cv2
-        import numpy as np
-        import pypdfium2 as pdfium
+        from benchmarks.rendering import render_page_grey
 
-        document = pdfium.PdfDocument(pdf_bytes)
-        page = document[sheet.page_number - 1]
-        scale = 2.5
-        bitmap = page.render(scale=scale)
-        image = bitmap.to_numpy()[:, :, :3]
-        gray = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY)
         width_pt = max(float(sheet.width_pt), 1.0)
         height_pt = max(float(sheet.height_pt), 1.0)
-        pixel_w = gray.shape[1]
-        pixel_h = gray.shape[0]
+        gray = None
 
         def ocr_cell(box_pt):
+            nonlocal gray
+            if gray is None:
+                gray = render_page_grey(pdf_bytes, sheet.page_number, dpi=180)
+            pixel_h, pixel_w = gray.shape
             x0, y0, x1, y1 = box_pt
             px0 = int(max(0, x0 / width_pt * pixel_w))
             px1 = int(min(pixel_w, x1 / width_pt * pixel_w))
@@ -115,13 +110,7 @@ def _build_ocr_fn(sheet: Sheet, pdf_bytes: bytes):
                 return None
             return {"text": result.text, "confidence": result.confidence}
 
-        def cleanup():
-            try:
-                document.close()
-            except Exception:
-                pass
-
-        return ocr_cell, cleanup
+        return ocr_cell
     except Exception:
         return None
 
@@ -417,7 +406,7 @@ def update_guides(
         strategy="manual_guides",
         ocr_fn=None,
         pdfplumber_info=pdfplumber_info,
-        guides={"row_guides": rows, "column_guides": cols},
+        guides={"row_guides": rows, "column_guides": cols, "transposed": table.get("transposed", False)},
     )
     result["timings_ms"] = (run.result or {}).get("timings_ms", {})
     run.result = result
@@ -483,18 +472,9 @@ def _parse_manual_qty(value) -> tuple[int | None, bool]:
     return int(compact), True
 
 
-def _parse_dimension(value) -> tuple[str, str]:
+def _parse_dimension(value, units: str = "") -> tuple[str, str]:
     text = "" if value is None else str(value).strip()
-    if not text:
-        return "", ""
-    try:
-        number = Decimal(text.replace(",", "."))
-        if number.is_finite():
-            normalized = format(number.normalize(), "f")
-            return text, normalized
-    except (InvalidOperation, ValueError):
-        pass
-    return text, schedule_extraction._numeric_value(text)
+    return text, schedule_extraction._numeric_value(text, units)
 
 
 @transaction.atomic
@@ -521,12 +501,12 @@ def patch_record(record: ScheduleRecord, payload: dict) -> dict:
         record.qty_explicit = explicit
         changed_fields.extend(["qty", "qty_raw", "qty_explicit"])
     if "width_raw" in payload or "width" in payload:
-        raw, value = _parse_dimension(payload.get("width_raw", payload.get("width")))
+        raw, value = _parse_dimension(payload.get("width_raw", payload.get("width")), payload.get("units") or record.units)
         record.width_raw = raw[:60]
         record.width_value = value[:60]
         changed_fields.extend(["width_raw", "width_value"])
     if "height_raw" in payload or "height" in payload:
-        raw, value = _parse_dimension(payload.get("height_raw", payload.get("height")))
+        raw, value = _parse_dimension(payload.get("height_raw", payload.get("height")), payload.get("units") or record.units)
         record.height_raw = raw[:60]
         record.height_value = value[:60]
         changed_fields.extend(["height_raw", "height_value"])
@@ -580,8 +560,8 @@ def create_manual_record(sheet: Sheet, payload: dict) -> dict:
         raise ScheduleError("A manual schedule row needs a mark/type.")
     qty, explicit = _parse_manual_qty(payload.get("qty", payload.get("qty_raw")))
     proposed, key = schedule_extraction.normalize_mark(raw_mark)
-    width_raw, width_value = _parse_dimension(payload.get("width_raw", payload.get("width")))
-    height_raw, height_value = _parse_dimension(payload.get("height_raw", payload.get("height")))
+    width_raw, width_value = _parse_dimension(payload.get("width_raw", payload.get("width")), payload.get("units") or "")
+    height_raw, height_value = _parse_dimension(payload.get("height_raw", payload.get("height")), payload.get("units") or "")
     region = payload.get("region") or []
     if region:
         try:

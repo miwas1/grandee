@@ -1,10 +1,12 @@
 """Stage 4D: schedule extraction, strategies, guides, corrections and manual entry."""
 from __future__ import annotations
 
+from io import BytesIO
 from types import SimpleNamespace
 
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import override_settings
+from pypdf import PdfReader, PdfWriter
 
 from core.models import Entity, ScheduleRecord, WallRun
 from core.services import schedule_extraction
@@ -89,13 +91,37 @@ class ScheduleExtractionBase(GrandeeAPITestCase):
 
 
 class RuledScheduleTests(ScheduleExtractionBase):
+    def test_cropped_rotated_schedule_uses_the_viewer_page_frame(self):
+        canvas = Canvas(W, H)
+        bounds = draw_ruled_table(canvas, [["MARK", "WIDTH", "QTY"], ["D01", "900", "4"]])
+        page = PdfReader(BytesIO(write_pdf([canvas]))).pages[0]
+        page.cropbox.lower_left = (60, 540)
+        page.cropbox.upper_right = (400, 740)
+        page.rotate(270)
+        output = BytesIO()
+        writer = PdfWriter()
+        writer.add_page(page)
+        writer.write(output)
+        upload = SimpleUploadedFile("cropped.pdf", output.getvalue(), content_type="application/pdf")
+        uploaded = self.client.post(f"/api/projects/{self.project['id']}/drawings", {"file": upload})
+        self.assertEqual(uploaded.status_code, 200, uploaded.content)
+        self.sheet_id = uploaded.json()["sheets"][0]["id"]
+        x0, y0, x1, y1 = bounds
+        body = self.extract([(x0 - 70) / 340, (y0 - 550) / 200, (x1 - 50) / 340, (y1 - 530) / 200]).json()
+        self.assertEqual(len(body["records"]), 1)
+        record = body["records"][0]
+        self.assertEqual((record["original_mark"], record["width_value"], record["qty"]), ("D01", "900", 4))
+        mark_box = record["cell_boxes"]["mark"]
+        self.assertAlmostEqual(mark_box[0], (x0 - 60) / 340, places=5)
+        self.assertAlmostEqual(mark_box[1], (y0 - 540) / 200, places=5)
+
     def test_ruled_table_fields_explicit_zero_and_blank(self):
         canvas = Canvas(W, H)
         rows = [
             ["MARK", "WIDTH", "HEIGHT", "QTY", "UNITS", "MATERIAL", "FLOOR"],
             ["D01", "900", "2100", "0", "mm", "Timber", "Ground"],
             ["W01", "1200", "1200", "", "mm", "Aluminium", "Ground"],
-            ["D02", "800", "2100", "3", "mm", "Steel", "First"],
+            ["D02", "800", "2,100", "3", "mm", "Steel", "First"],
         ]
         x0, y0, x1, y1 = draw_ruled_table(canvas, rows)
         self.upload_canvas(canvas)
@@ -124,6 +150,8 @@ class RuledScheduleTests(ScheduleExtractionBase):
         counted = records["D02"]
         self.assertEqual(counted["qty"], 3)
         self.assertTrue(counted["qty_explicit"])
+        self.assertEqual(counted["height_raw"], "2,100")
+        self.assertEqual(counted["height_value"], "2100")
         self.assertEqual(zero["width_raw"], "900")
         self.assertEqual(zero["width_value"], "900")
         self.assertEqual(zero["height_raw"], "2100")
@@ -458,3 +486,40 @@ class ScheduleCorrectionTests(ScheduleExtractionBase):
         )
         issues = without_ocr["table"]["issues"]
         self.assertTrue(any(issue["kind"] == "image_only_cell_ocr_unavailable" for issue in issues))
+
+
+class TransposedScheduleTests(ScheduleExtractionBase):
+    def test_column_per_opening_uses_text_rules_and_preserves_source_cells(self):
+        canvas = Canvas(W, H)
+        rows = [
+            ["Home Story", "", "", "First Floor"],
+            ["Door Name", "Single", "Double", "Opening"],
+            ["ID", "D01", "D02", "D03"],
+            ["Quantity", "2", "", "0"],
+            ["Height (mm)", "2100", "2200", "2400"],
+            ["Width (mm)", "900", "1600", "1800"],
+            ["Description", "Timber", "Glazed", ""],
+            ["Elevation", "", "", ""],
+        ]
+        bounds = draw_ruled_table(canvas, rows, col_widths=[115, 85, 85, 85], skip_vertical={(0, 2)})
+        canvas.text(255, 662, "Ground Floor", 7)
+        # A diagram below the text fields has extra vertical and horizontal strokes.
+        for x in (210, 220, 234, 278, 291):
+            canvas.line(x, 448, x, 465, 0.4)
+        self.upload_canvas(canvas)
+        result = self.extract(region_for(*bounds))
+        self.assertEqual(result.status_code, 200, result.content)
+        payload = result.json()
+        records = self.records_by_mark(payload)
+        self.assertEqual(set(records), {"D01", "D02", "D03"})
+        self.assertEqual([records[key]["qty"] for key in records], [2, None, 0])
+        self.assertEqual(records["D01"]["width_value"], "900")
+        self.assertEqual(records["D02"]["height_value"], "2200")
+        self.assertEqual(records["D02"]["description"], "Glazed")
+        self.assertEqual(records["D01"]["units"], "mm")
+        self.assertEqual([records[key]["floor_scope"] for key in records], ["Ground Floor", "Ground Floor", "First Floor"])
+        self.assertEqual(records["D01"]["cell_boxes"]["floor_scope"], records["D02"]["cell_boxes"]["floor_scope"])
+        self.assertNotEqual(records["D02"]["cell_boxes"]["floor_scope"], records["D03"]["cell_boxes"]["floor_scope"])
+        mark, qty = (records["D01"]["cell_boxes"][field] for field in ("mark", "qty"))
+        self.assertEqual(mark[0], qty[0])
+        self.assertGreater(mark[1], qty[1])
