@@ -30,10 +30,11 @@ from .base import BaseDetector, Candidate, DetectorOutput, make_candidate
 from .geometry import bbox_iou
 
 DEFAULT_PRICING = {
-    # USD per million tokens. Configurable via GRANDEE_CLAUDE_PRICING_JSON.
-    "claude-haiku-5-5": {"input": 1.0, "output": 5.0},
-    "claude-sonnet-5-5": {"input": 3.0, "output": 15.0},
-    "claude-opus-5-5": {"input": 15.0, "output": 75.0},
+    # USD per million tokens (Anthropic first-party list prices).
+    # Configurable via GRANDEE_CLAUDE_PRICING_JSON; unknown models fail closed.
+    "claude-haiku-5-5": {"input": 0.10, "output": 0.50},
+    "claude-sonnet-5-5": {"input": 2.00, "output": 10.00},
+    "claude-opus-5-5": {"input": 4.00, "output": 20.00},
 }
 
 CLASSIFY_PROMPT = """You are reviewing a small crop from an architectural floor plan.
@@ -258,14 +259,8 @@ class ClaudeClient:
             return None
         return Path(self.config.cache_dir) / f"{key}.json"
 
-    def _estimate_cost(self, model: str, prompt: str, image_bytes: bytes) -> float | None:
-        price = self._price(model)
-        if price is None:
-            return None
-        # Preflight estimate only: text ~4 chars/token; image tokens scale with
-        # pixel area (~1 token per 750 px) parsed from the PNG header when
-        # available. Actual usage from the API is billed.
-        prompt_tokens = len(prompt) / 4.0
+    @staticmethod
+    def _image_tokens(image_bytes: bytes) -> float:
         pixels = 0
         if len(image_bytes) >= 24 and image_bytes[:8] == b"\x89PNG\r\n\x1a\n":
             try:
@@ -274,11 +269,52 @@ class ClaudeClient:
                 pixels = max(0, width * height)
             except Exception:
                 pixels = 0
-        image_tokens = 85.0 + (pixels / 750.0 if pixels else len(image_bytes) / 1800.0)
-        input_est = prompt_tokens + image_tokens
-        return (input_est * price["input"] + self.config.max_tokens * price["output"]) / 1_000_000.0
+        return 85.0 + (pixels / 750.0 if pixels else len(image_bytes) / 1800.0)
 
-    def call(self, model: str, prompt: str, image_png: bytes, max_tokens: int | None = None):
+    def _estimate_cost(
+        self,
+        model: str,
+        prompt: str,
+        images: bytes | list[bytes],
+        max_tokens: int | None = None,
+    ) -> float | None:
+        price = self._price(model)
+        if price is None:
+            return None
+        # Preflight estimate only: text ~4 chars/token; image tokens scale with
+        # pixel area (~1 token per 750 px) parsed from the PNG header when
+        # available. Actual usage from the API is billed.
+        image_list = images if isinstance(images, list) else [images]
+        prompt_tokens = len(prompt) / 4.0
+        image_tokens = sum(self._image_tokens(blob) for blob in image_list if blob)
+        input_est = prompt_tokens + image_tokens
+        output_tokens = int(max_tokens or self.config.max_tokens)
+        return (input_est * price["input"] + output_tokens * price["output"]) / 1_000_000.0
+
+    def estimate_cost(
+        self,
+        model: str,
+        prompt: str,
+        images: bytes | list[bytes] | None = None,
+        max_tokens: int | None = None,
+    ) -> float | None:
+        """Public preflight estimate for a planned call (None when pricing unknown)."""
+        blobs = images or []
+        if isinstance(blobs, (bytes, bytearray)):
+            blobs = [bytes(blobs)]
+        return self._estimate_cost(model, prompt, list(blobs), max_tokens)
+
+    def call(
+        self,
+        model: str,
+        prompt: str,
+        image_png: bytes | None = None,
+        max_tokens: int | None = None,
+        *,
+        images: list[bytes] | None = None,
+        cache_context: dict | None = None,
+        response_format: dict | None = None,
+    ):
         if not self.config.consent_granted:
             return {"ok": False, "error": "project_consent_required", "model": model}
         price = self._price(model)
@@ -287,11 +323,17 @@ class ClaudeClient:
                 self.stopped_reason = self.stopped_reason or "unknown_pricing"
             return {"ok": False, "error": "unknown_pricing", "model": model}
         max_tokens = max_tokens or self.config.max_tokens
+        image_list = list(images) if images is not None else ([image_png] if image_png else [])
         digest = hashlib.sha256()
         digest.update(model.encode())
         digest.update(prompt.encode())
-        digest.update(image_png)
+        for blob in image_list:
+            digest.update(blob)
         digest.update(str(max_tokens).encode())
+        if cache_context:
+            digest.update(json.dumps(cache_context, sort_keys=True, default=str).encode())
+        if response_format:
+            digest.update(json.dumps(response_format, sort_keys=True, default=str).encode())
         key = digest.hexdigest()
         cache_path = self._cache_path(key)
         if cache_path and cache_path.exists():
@@ -308,7 +350,7 @@ class ClaudeClient:
                 }
             except (OSError, json.JSONDecodeError):
                 pass
-        estimate = self._estimate_cost(model, prompt, image_png)
+        estimate = self._estimate_cost(model, prompt, image_list, max_tokens)
         if estimate is None:
             with self.lock:
                 self.stopped_reason = self.stopped_reason or "unknown_pricing"
@@ -321,26 +363,27 @@ class ClaudeClient:
                 self.stopped_reason = self.stopped_reason or "max_cost_usd"
                 return {"ok": False, "error": "max_cost_usd", "model": model}
             self.calls += 1
+        content: list[dict] = [
+            {
+                "type": "image",
+                "source": {
+                    "type": "base64",
+                    "media_type": "image/png",
+                    "data": base64.b64encode(blob).decode("ascii"),
+                },
+            }
+            for blob in image_list
+        ]
+        content.append({"type": "text", "text": prompt})
         payload = {
             "model": model,
             "max_tokens": max_tokens,
-            "messages": [
-                {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "image",
-                            "source": {
-                                "type": "base64",
-                                "media_type": "image/png",
-                                "data": base64.b64encode(image_png).decode("ascii"),
-                            },
-                        },
-                        {"type": "text", "text": prompt},
-                    ],
-                }
-            ],
+            "messages": [{"role": "user", "content": content}],
         }
+        if response_format:
+            payload["output_config"] = {
+                "format": {"type": "json_schema", "schema": response_format}
+            }
         headers = {
             "content-type": "application/json",
             "x-api-key": self.config.api_key,
@@ -433,8 +476,11 @@ class ClaudeClient:
                     self.call,
                     request["model"],
                     request["prompt"],
-                    request["image_png"],
+                    request.get("image_png"),
                     request.get("max_tokens"),
+                    images=request.get("images"),
+                    cache_context=request.get("cache_context"),
+                    response_format=request.get("response_format"),
                 )
                 for request in requests
             ]
@@ -453,6 +499,103 @@ class ClaudeClient:
             "models_used": dict(self.models_used),
         }
 
+
+def validate_visual_geometry(region, page_bbox: list[float], category: str) -> dict:
+    """Validate model-proposed geometry against local drawing evidence."""
+    frame = region.frame
+    box_pt = [
+        frame.x + page_bbox[0] * frame.width,
+        frame.y + page_bbox[1] * frame.height,
+        frame.x + page_bbox[2] * frame.width,
+        frame.y + page_bbox[3] * frame.height,
+    ]
+    margin = max(2.0, 0.08 * max(box_pt[2] - box_pt[0], box_pt[3] - box_pt[1]))
+    vector = region.region_vector()
+    primitives = []
+    arc_present = False
+    parallel_count = 0
+    line_angles = []
+    for line in vector.lines:
+        lbox = [
+            min(line.x0, line.x1),
+            min(line.y0, line.y1),
+            max(line.x0, line.x1),
+            max(line.y0, line.y1),
+        ]
+        if not (
+            lbox[2] < box_pt[0] - margin
+            or lbox[0] > box_pt[2] + margin
+            or lbox[3] < box_pt[1] - margin
+            or lbox[1] > box_pt[3] + margin
+        ):
+            primitives.append(
+                {"type": "line", "id": line.id, "role": "visual_validation", "length_pt": round(line.length, 2)}
+            )
+            line_angles.append(line.angle)
+    for curve in vector.curves:
+        cbox = curve.bbox
+        if not (
+            cbox[2] < box_pt[0] - margin
+            or cbox[0] > box_pt[2] + margin
+            or cbox[3] < box_pt[1] - margin
+            or cbox[1] > box_pt[3] + margin
+        ):
+            arc_present = True
+            primitives.append(
+                {"type": "curve", "id": curve.id, "role": "visual_validation", "point_count": len(curve.points)}
+            )
+    if len(line_angles) >= 2:
+        for angle in line_angles:
+            diff = min(abs(angle - line_angles[0]) % 180.0, 180.0 - abs(angle - line_angles[0]) % 180.0)
+            if diff <= 5.0:
+                parallel_count += 1
+    # Raster ink/edge validation when no vector primitives exist.
+    ink_fraction = 0.0
+    edge_density = 0.0
+    try:
+        crop_grey = region.raster(150).grey
+        height, width = crop_grey.shape[:2]
+        col0 = max(0, int(page_bbox[0] * width))
+        col1 = min(width, int(page_bbox[2] * width))
+        row0 = max(0, int((1.0 - page_bbox[3]) * height))
+        row1 = min(height, int((1.0 - page_bbox[1]) * height))
+        if col1 > col0 and row1 > row0:
+            patch = crop_grey[row0:row1, col0:col1]
+            import cv2
+
+            ink_fraction = float((patch < 150).mean())
+            edges = cv2.Canny(patch, 50, 150)
+            edge_density = float((edges > 0).mean())
+    except Exception:
+        pass
+    support = 0
+    if primitives:
+        support += 1
+    if arc_present:
+        support += 1
+    if parallel_count >= 2:
+        support += 1
+    if ink_fraction >= 0.01:
+        support += 1
+    if edge_density >= 0.02:
+        support += 1
+    accepted = support >= 2 and (ink_fraction >= 0.005 or bool(primitives))
+    factor = 0.55 + 0.45 * min(1.0, support / 4.0)
+    if category == "door" and arc_present:
+        factor = min(1.0, factor + 0.10)
+    elif category == "window" and parallel_count >= 2:
+        factor = min(1.0, factor + 0.10)
+    return {
+        "accepted": accepted,
+        "factor": round(factor, 4),
+        "support_signals": support,
+        "vector_primitives": len(primitives),
+        "arc_present": arc_present,
+        "parallel_lines": parallel_count,
+        "ink_fraction": round(ink_fraction, 4),
+        "edge_density": round(edge_density, 4),
+        "primitives": primitives[:8],
+    }
 
 class ClaudeAssistedDetector(BaseDetector):
     key = "F"
@@ -876,101 +1019,7 @@ class ClaudeAssistedDetector(BaseDetector):
         return tiles
 
     def _validate_visual(self, region, page_bbox: list[float], category: str) -> dict:
-        """Validate model-proposed geometry against local drawing evidence."""
-        frame = region.frame
-        box_pt = [
-            frame.x + page_bbox[0] * frame.width,
-            frame.y + page_bbox[1] * frame.height,
-            frame.x + page_bbox[2] * frame.width,
-            frame.y + page_bbox[3] * frame.height,
-        ]
-        margin = max(2.0, 0.08 * max(box_pt[2] - box_pt[0], box_pt[3] - box_pt[1]))
-        vector = region.region_vector()
-        primitives = []
-        arc_present = False
-        parallel_count = 0
-        line_angles = []
-        for line in vector.lines:
-            lbox = [
-                min(line.x0, line.x1),
-                min(line.y0, line.y1),
-                max(line.x0, line.x1),
-                max(line.y0, line.y1),
-            ]
-            if not (
-                lbox[2] < box_pt[0] - margin
-                or lbox[0] > box_pt[2] + margin
-                or lbox[3] < box_pt[1] - margin
-                or lbox[1] > box_pt[3] + margin
-            ):
-                primitives.append(
-                    {"type": "line", "id": line.id, "role": "visual_validation", "length_pt": round(line.length, 2)}
-                )
-                line_angles.append(line.angle)
-        for curve in vector.curves:
-            cbox = curve.bbox
-            if not (
-                cbox[2] < box_pt[0] - margin
-                or cbox[0] > box_pt[2] + margin
-                or cbox[3] < box_pt[1] - margin
-                or cbox[1] > box_pt[3] + margin
-            ):
-                arc_present = True
-                primitives.append(
-                    {"type": "curve", "id": curve.id, "role": "visual_validation", "point_count": len(curve.points)}
-                )
-        if len(line_angles) >= 2:
-            for angle in line_angles:
-                diff = min(abs(angle - line_angles[0]) % 180.0, 180.0 - abs(angle - line_angles[0]) % 180.0)
-                if diff <= 5.0:
-                    parallel_count += 1
-        # Raster ink/edge validation when no vector primitives exist.
-        ink_fraction = 0.0
-        edge_density = 0.0
-        try:
-            crop_grey = region.raster(150).grey
-            height, width = crop_grey.shape[:2]
-            col0 = max(0, int(page_bbox[0] * width))
-            col1 = min(width, int(page_bbox[2] * width))
-            row0 = max(0, int((1.0 - page_bbox[3]) * height))
-            row1 = min(height, int((1.0 - page_bbox[1]) * height))
-            if col1 > col0 and row1 > row0:
-                patch = crop_grey[row0:row1, col0:col1]
-                import cv2
-
-                ink_fraction = float((patch < 150).mean())
-                edges = cv2.Canny(patch, 50, 150)
-                edge_density = float((edges > 0).mean())
-        except Exception:
-            pass
-        support = 0
-        if primitives:
-            support += 1
-        if arc_present:
-            support += 1
-        if parallel_count >= 2:
-            support += 1
-        if ink_fraction >= 0.01:
-            support += 1
-        if edge_density >= 0.02:
-            support += 1
-        accepted = support >= 2 and (ink_fraction >= 0.005 or bool(primitives))
-        factor = 0.55 + 0.45 * min(1.0, support / 4.0)
-        if category == "door" and arc_present:
-            factor = min(1.0, factor + 0.10)
-        elif category == "window" and parallel_count >= 2:
-            factor = min(1.0, factor + 0.10)
-        return {
-            "accepted": accepted,
-            "factor": round(factor, 4),
-            "support_signals": support,
-            "vector_primitives": len(primitives),
-            "arc_present": arc_present,
-            "parallel_lines": parallel_count,
-            "ink_fraction": round(ink_fraction, 4),
-            "edge_density": round(edge_density, 4),
-            "primitives": primitives[:8],
-        }
+        return validate_visual_geometry(region, page_bbox, category)
 
     def _dedupe(self, candidates: list[Candidate]) -> list[Candidate]:
         ordered = sorted(candidates, key=lambda item: -item.raw_score)

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Building2, FilePlus2, FolderOpen } from 'lucide-react'
+import { FilePlus2 } from 'lucide-react'
 
 import { ApiError, api } from './api/client'
 import {
@@ -37,6 +37,7 @@ import { ExportReviewedDialog } from './components/ExportReviewedDialog'
 import { SpecChangeDialog } from './components/SpecChangeDialog'
 import { BOQPanel } from './components/BOQPanel'
 import { DrawingViewer } from './components/DrawingViewer'
+import { LandingPage } from './components/LandingPage'
 import { ProjectDialog } from './components/ProjectDialog'
 import { ReconcilePanel } from './components/ReconcilePanel'
 import { TopBar } from './components/TopBar'
@@ -810,19 +811,12 @@ export default function App() {
         </div>
       ) : null}
 
-      {!projectsLoading && !projectLoading && !projectsQuery.isError && projects.length === 0 ? (
-        <div className="workspace">
-          <EmptyState
-            icon={<Building2 size={20} />}
-            title="Create your first project"
-            description="Grandee keeps every measured quantity tied to the drawing it came from. Start a project, upload an architectural PDF, then build the bill alongside the drawing."
-            action={
-              <button type="button" className="btn btn-primary" onClick={() => setCreateOpen(true)}>
-                <FolderOpen size={13} /> New project
-              </button>
-            }
-          />
-        </div>
+      {!projectsLoading && !projectLoading && !projectsQuery.isError && !project ? (
+        <LandingPage
+          projects={projects}
+          onCreateProject={() => setCreateOpen(true)}
+          onSelectProject={setProjectId}
+        />
       ) : null}
 
       {!projectsLoading && !projectLoading && !projectsQuery.isError && project ? (

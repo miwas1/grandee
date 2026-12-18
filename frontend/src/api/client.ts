@@ -29,6 +29,11 @@ import type {
   AnalysisRunInput,
   AnalysisRunList,
   AnalysisRunWithAffected,
+  AIReviewDecisionResult,
+  AIReviewPlan,
+  AIReviewRun,
+  AIReviewRunList,
+  AIReviewUndoResult,
   AnnotationCategory,
   AnnotationGeometryType,
   AnnotationObject,
@@ -197,7 +202,10 @@ export const api = {
     location?: string
     currency?: string
   }) => request<Project>('/projects', jsonBody('POST', body)),
-  updateProject: (projectId: string, body: Partial<Pick<Project, 'name' | 'client_name' | 'location'>>) =>
+  updateProject: (
+    projectId: string,
+    body: Partial<Pick<Project, 'name' | 'client_name' | 'location' | 'ai_enabled'>>,
+  ) =>
     request<Project>(`/projects/${projectId}`, jsonBody('PATCH', body)),
   deleteProject: (projectId: string) =>
     request<{ detail: string }>(`/projects/${projectId}`, { method: 'DELETE' }),
@@ -806,6 +814,64 @@ export const api = {
     regionId: string,
     body: { status: AnalysisRegionUpdateResult['status']; note?: string },
   ) => request<AnalysisRegionUpdateResult>(`/analysis/regions/${regionId}`, jsonBody('POST', body)),
+
+  // -------------------------------------------------------------------------
+  // Final extraction experiment: optional AI-assisted visual review
+  // -------------------------------------------------------------------------
+  getAIReviewPlan: (
+    projectId: string,
+    sheetId: string,
+    params?: { analysis_run_id?: string | null; mode?: string; max_tiles?: number | null },
+  ) => {
+    const query = new URLSearchParams()
+    if (params?.analysis_run_id) query.set('analysis_run_id', params.analysis_run_id)
+    if (params?.mode) query.set('mode', params.mode)
+    if (params?.max_tiles != null) query.set('max_tiles', String(params.max_tiles))
+    const suffix = query.toString() ? `?${query.toString()}` : ''
+    return request<AIReviewPlan>(`/projects/${projectId}/sheets/${sheetId}/ai-review/plan${suffix}`)
+  },
+  startAIReview: (
+    projectId: string,
+    sheetId: string,
+    body: {
+      analysis_run_id?: string | null
+      mode?: string
+      regions?: number[][]
+      max_tiles?: number | null
+    },
+  ) =>
+    request<AIReviewRun>(
+      `/projects/${projectId}/sheets/${sheetId}/ai-review/runs`,
+      jsonBody('POST', body),
+    ),
+  listAIReviewRuns: (projectId: string, sheetId?: string | null) =>
+    request<AIReviewRunList>(
+      `/projects/${projectId}/ai-review/runs${
+        sheetId ? `?sheet_id=${encodeURIComponent(sheetId)}` : ''
+      }`,
+    ),
+  getAIReviewRun: (runId: string) => request<AIReviewRun>(`/ai-review/runs/${runId}`),
+  aiReviewDecision: (
+    runId: string,
+    body: {
+      action: string
+      group_id?: string
+      candidate_id?: string
+      omission_id?: string
+      keep_candidate_id?: string
+      source_group_id?: string
+      target_group_id?: string
+      candidate_ids?: string[]
+      reason?: string
+    },
+  ) => request<AIReviewDecisionResult>(`/ai-review/runs/${runId}/decisions`, jsonBody('POST', body)),
+  undoAIReviewDecision: (runId: string, decisionId: string) =>
+    request<AIReviewUndoResult>(
+      `/ai-review/runs/${runId}/decisions/${decisionId}/undo`,
+      { method: 'POST' },
+    ),
+  aiReviewCropUrl: (runId: string, filename: string) =>
+    `/api/ai-review/runs/${runId}/crops/${encodeURIComponent(filename)}`,
 
   // -------------------------------------------------------------------------
   // Day 3: bill generation, corrections, breakdown, classification, review

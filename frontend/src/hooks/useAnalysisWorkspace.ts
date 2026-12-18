@@ -21,7 +21,7 @@ import {
   runIsActive,
 } from '../lib/analysis'
 
-export type AnalysisStep = 'setup' | 'progress' | 'results' | 'history'
+export type AnalysisStep = 'setup' | 'progress' | 'results' | 'history' | 'ai_review'
 export type ApplyMode = 'all' | 'selected' | 'recommended'
 
 export interface AnalysisChangeFilters {

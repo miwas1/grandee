@@ -130,3 +130,69 @@ class AnalysisChange(models.Model):
             models.Index(fields=["run", "kind"]),
             models.Index(fields=["run", "status"]),
         ]
+
+
+class AIReviewRun(models.Model):
+    """One optional AI-assisted visual verification pass over a sheet.
+
+    Results are proposals only: creating a run never creates, verifies,
+    rejects or deletes an occurrence. A reviewer confirms each suggestion
+    through an explicit :class:`AIReviewDecision`.
+    """
+
+    class Status(models.TextChoices):
+        RUNNING = "running", "Running"
+        COMPLETED = "completed", "Completed"
+        FAILED = "failed", "Failed"
+
+    class Mode(models.TextChoices):
+        VERIFY = "verify", "Verify existing candidates"
+        OMISSIONS = "omissions", "Find missed openings"
+        BOTH = "both", "Verify and find missed openings"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    project = models.ForeignKey(Project, on_delete=models.CASCADE, related_name="ai_review_runs")
+    sheet = models.ForeignKey(Sheet, on_delete=models.CASCADE, related_name="ai_review_runs")
+    analysis_run = models.ForeignKey(
+        AnalysisRun, null=True, blank=True, on_delete=models.SET_NULL, related_name="ai_review_runs"
+    )
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.RUNNING)
+    mode = models.CharField(max_length=20, choices=Mode.choices, default=Mode.VERIFY)
+    # Request options, model, prompt version, regions and server-owned limits.
+    config = models.JSONField(default=dict, blank=True)
+    # Candidates, crops, spatial groups, model assessments, proposed groups,
+    # potential omissions, summary, cost and diagnostics.
+    result = models.JSONField(default=dict, blank=True)
+    error = models.TextField(blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+    finished_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        indexes = [models.Index(fields=["project", "created_at"])]
+
+    def __str__(self) -> str:
+        return f"AI review {self.id} ({self.status})"
+
+
+class AIReviewDecision(models.Model):
+    """Append-only audit record for a reviewer's decision on a suggestion.
+
+    Entity changes made by a decision are recorded in the project's normal
+    history (one undo group per decision). ``result_before`` keeps the run
+    result so the latest decision can be undone without losing the audit row.
+    """
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    run = models.ForeignKey(AIReviewRun, on_delete=models.CASCADE, related_name="decisions")
+    action = models.CharField(max_length=40)
+    payload = models.JSONField(default=dict, blank=True)
+    result_before = models.JSONField(default=dict, blank=True)
+    history_group_id = models.UUIDField(null=True, blank=True)
+    undone = models.BooleanField(default=False)
+    undone_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["created_at", "id"]
+        indexes = [models.Index(fields=["run", "created_at"])]

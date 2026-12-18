@@ -57,7 +57,7 @@ class DetectorFSecurityTests(TestCase):
         self.assertEqual(config.cache_dir, "/tmp/grandee-server-cache")
         self.assertEqual(config.max_cost_usd, 0.10)
         self.assertEqual(config.max_calls, 2)
-        self.assertEqual(config.pricing["claude-haiku-5-5"], {"input": 1.0, "output": 5.0})
+        self.assertEqual(config.pricing["claude-haiku-5-5"], {"input": 0.10, "output": 0.50})
         self.assertFalse(config.consent_granted)
 
     def test_unknown_pricing_fails_closed_without_outbound_call(self):

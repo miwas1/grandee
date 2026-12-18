@@ -82,6 +82,12 @@ def _mount_analysis() -> None:
     api.add_router("/", analysis_router)
 
 
+def _mount_ai_review() -> None:
+    from analysis.ai_review_api import router as ai_review_router
+
+    api.add_router("/", ai_review_router)
+
+
 def _mount_takeoff() -> None:
     from core.api_takeoff import router as takeoff_router
 
@@ -979,6 +985,7 @@ _mount_grids()
 _mount_benchmarks()
 _mount_similarity()
 _mount_analysis()
+_mount_ai_review()
 _mount_takeoff()
 _mount_review()
 _mount_day4()

@@ -145,3 +145,13 @@ GRANDEE_CONTEXT_CACHE_MAX_BYTES = int(os.environ.get("GRANDEE_CONTEXT_CACHE_MAX_
 GRANDEE_VECTOR_CACHE_MAX_BYTES = int(os.environ.get("GRANDEE_VECTOR_CACHE_MAX_BYTES", str(64 * 1024 * 1024)))
 
 GRANDEE_GROUP_WINDOW_LIGHTS = os.environ.get("GRANDEE_GROUP_WINDOW_LIGHTS", "0") == "1"
+
+# Final extraction experiment: optional AI-assisted visual verification and
+# missed-opening detection (review-only proposals; disabled by default).
+GRANDEE_ENABLE_AI_REVIEW = os.environ.get("GRANDEE_ENABLE_AI_REVIEW", "0") == "1"
+# Model comes from server settings; empty means use the configured reasoning model.
+GRANDEE_AI_REVIEW_MODEL = os.environ.get("GRANDEE_AI_REVIEW_MODEL", "")
+GRANDEE_AI_REVIEW_MAX_TOKENS = int(os.environ.get("GRANDEE_AI_REVIEW_MAX_TOKENS", "2000"))
+GRANDEE_AI_REVIEW_MAX_TILES = int(os.environ.get("GRANDEE_AI_REVIEW_MAX_TILES", "4"))
+GRANDEE_AI_REVIEW_CROP_DPI = int(os.environ.get("GRANDEE_AI_REVIEW_CROP_DPI", "150"))
+GRANDEE_AI_REVIEW_MAX_SIDE = int(os.environ.get("GRANDEE_AI_REVIEW_MAX_SIDE", "1400"))

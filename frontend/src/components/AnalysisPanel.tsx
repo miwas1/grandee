@@ -24,6 +24,7 @@ import type {
   AnalysisSheetProgress,
 } from '../api/types'
 import { useAnalysisWorkspace, type AnalysisStep, type AnalysisWorkspace } from '../hooks/useAnalysisWorkspace'
+import { AiReviewPanel } from './AiReviewPanel'
 import {
   CATEGORY_LABELS,
   CHANGE_KIND_DESCRIPTIONS,
@@ -206,6 +207,9 @@ export function AnalysisPanel({
     { key: 'progress', label: 'Progress', disabled: !w.run && !w.activeRunId },
     { key: 'results', label: 'Results', disabled: !w.run && !w.activeRunId },
     { key: 'history', label: 'History' },
+    ...(w.options?.ai_review?.flag_enabled
+      ? [{ key: 'ai_review' as AnalysisStep, label: 'AI Review' }]
+      : []),
   ]
 
   const errors = w.validation?.errors ?? []
@@ -276,6 +280,14 @@ export function AnalysisPanel({
             <ProgressStep workspace={w} />
           ) : step === 'results' ? (
             <ResultsStep workspace={w} onClose={onClose} onShowSheet={showSheet} />
+          ) : step === 'ai_review' ? (
+            <AiReviewPanel
+              projectId={projectId}
+              currentSheetId={currentSheetId}
+              options={w.options}
+              analysisRuns={w.runs}
+              notify={notify}
+            />
           ) : (
             <HistoryStep workspace={w} />
           )}
@@ -353,6 +365,18 @@ export function AnalysisPanel({
               <button type="button" className="btn btn-sm" onClick={() => w.setStep('setup')}>
                 <RotateCcw size={12} /> New analysis
               </button>
+              <button type="button" className="btn btn-sm btn-primary" onClick={onClose}>
+                Close
+              </button>
+            </>
+          ) : null}
+          {step === 'ai_review' ? (
+            <>
+              <span className="empty-note">
+                AI review proposes only. Occurrences, groupings and omissions change only when you
+                accept a suggestion; decisions are audited and undoable.
+              </span>
+              <span style={{ flex: 1 }} />
               <button type="button" className="btn btn-sm btn-primary" onClick={onClose}>
                 Close
               </button>

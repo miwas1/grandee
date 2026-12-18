@@ -64,6 +64,7 @@ export interface Project {
   client_name: string
   location: string
   currency: string
+  ai_enabled?: boolean
   created_at: string
   updated_at: string
   drawings: Drawing[]
@@ -1664,6 +1665,7 @@ export interface AnalysisOptions {
   auto_apply_default: boolean
   generate_boq_default: boolean
   ai: AnalysisAiOption
+  ai_review?: AIReviewAvailability
 }
 
 export interface AnalysisRunInput {
@@ -2841,4 +2843,224 @@ export interface JunctionPayload {
   through_wall_id: string | null
   confirmed_by: string
   sheet_id: string
+}
+
+
+// ---------------------------------------------------------------------------
+// Final extraction experiment: optional AI-assisted visual review
+// ---------------------------------------------------------------------------
+export interface AIReviewAvailability {
+  flag_enabled: boolean
+  available: boolean
+  reason: string
+  consent: boolean
+  key_configured: boolean
+  pricing_known: boolean
+  model: string
+  prompt_versions: Record<string, string>
+  limits: {
+    max_calls: number
+    max_cost_usd: number
+    max_tokens: number
+    max_tiles: number
+    crop_dpi: number
+    max_side: number
+  }
+  pricing: { input: number; output: number } | null
+}
+
+export interface AIReviewCandidate {
+  candidate_id: string
+  category: string
+  subtype: string
+  bbox: number[]
+  score: number | null
+  entity_id: string | null
+  change_id: string | null
+  source: string
+  label: string
+  tag: string
+  orientation_deg: number | null
+  detection_method: string
+}
+
+export interface AIReviewSpatialGroup {
+  group_id: string
+  bbox: number[]
+  candidate_ids: string[]
+  candidate_count: number
+  heuristics: string[]
+  crop_bbox_norm: number[]
+  clean_file?: string
+  overlay_file?: string
+  clean_url?: string
+  overlay_url?: string
+  adjacent_candidate_ids: string[]
+  nearby_labels: string[]
+  number_map: Record<string, number>
+  transform?: Record<string, unknown>
+}
+
+export interface AIReviewAssessment {
+  candidate_id: string
+  likely_type: string
+  is_false_positive: boolean
+  physical_group_id: string
+  confidence: number
+  evidence: string
+  ambiguity: boolean
+  ambiguity_reasons: string[]
+  recommended_action: string
+  spatial_group_id: string
+  status: 'proposed' | 'accepted' | 'rejected' | string
+  entity_id?: string
+  decided_at?: string
+}
+
+export interface AIReviewProposedGroup {
+  group_id: string
+  model_group_id?: string
+  spatial_group_id: string
+  candidate_ids: string[]
+  physical_assembly: string
+  likely_type: string
+  confidence: number
+  evidence: string
+  ambiguity: boolean
+  recommended_action: string
+  source: string
+  status: 'proposed' | 'accepted' | 'rejected' | string
+  keep_candidate_id?: string
+  entity_id?: string | null
+  decided_at?: string
+  merged_from?: string[]
+}
+
+export interface AIReviewOmission {
+  omission_id: string
+  category: string
+  subtype: string
+  bbox: number[] | null
+  crop_bbox: number[] | null
+  confidence: number
+  evidence: string
+  ambiguity: boolean
+  label: string
+  tile_index: number
+  crop_file: string
+  crop_url?: string
+  crop_transform: Record<string, unknown>
+  validation: Record<string, unknown> | null
+  status: 'proposed' | 'accepted' | 'rejected' | string
+  rejection_reason?: string
+  entity_id?: string
+  decided_at?: string
+}
+
+export interface AIReviewSummary {
+  original_candidate_count: number
+  original_counts: Record<string, number>
+  spatial_group_count: number
+  suggested_assembly_count: number
+  suggested_group_count: number
+  likely_false_positive_count: number
+  likely_false_positive_ids: string[]
+  potential_missed_count: number
+  accepted_missed_count: number
+  rejected_missed_count: number
+  proposed_counts: Record<string, number>
+  delta: Record<string, number>
+  ambiguous_assessment_count: number
+  groups_needing_review: number
+}
+
+export interface AIReviewResult {
+  prompt_version_verify?: string
+  prompt_version_omissions?: string
+  model?: string
+  mode?: string
+  region_boxes?: number[][]
+  original_candidates: AIReviewCandidate[]
+  original_counts: Record<string, number>
+  spatial_groups: AIReviewSpatialGroup[]
+  candidate_assessments: AIReviewAssessment[]
+  proposed_groups: AIReviewProposedGroup[]
+  missed_openings: AIReviewOmission[]
+  omission_rejections?: AIReviewOmission[]
+  warnings: string[]
+  diagnostics: Record<string, unknown>
+  summary: AIReviewSummary
+  comparison: {
+    original_counts: Record<string, number>
+    proposed_counts: Record<string, number>
+    delta: Record<string, number>
+    original_total: number
+    proposed_total: number
+  }
+}
+
+export interface AIReviewDecision {
+  id: string
+  run_id: string
+  action: string
+  payload: Record<string, unknown>
+  history_group_id: string | null
+  undone: boolean
+  undone_at: string | null
+  created_at: string
+}
+
+export interface AIReviewRun {
+  id: string
+  project_id: string
+  sheet_id: string
+  analysis_run_id: string | null
+  status: 'running' | 'completed' | 'failed' | string
+  mode: string
+  config: Record<string, unknown>
+  result: AIReviewResult
+  decision_summary: Record<string, number>
+  error: string
+  created_at: string
+  finished_at: string | null
+  decisions?: AIReviewDecision[]
+}
+
+export interface AIReviewRunList {
+  project_id: string
+  runs: AIReviewRun[]
+}
+
+export interface AIReviewPlan {
+  project_id: string
+  sheet_id: string
+  analysis_run_id: string | null
+  availability: AIReviewAvailability
+  mode: string
+  model: string
+  prompt_versions: Record<string, string>
+  region_boxes: number[][]
+  original_candidate_count: number
+  original_counts: Record<string, number>
+  spatial_group_count: number
+  spatial_groups: AIReviewSpatialGroup[]
+  planned_calls: number
+  verify_calls: number
+  omission_calls: number
+  estimated_cost_usd: number | null
+  pricing_known: boolean
+  limits: AIReviewAvailability['limits']
+  warnings: string[]
+  candidates: AIReviewCandidate[]
+}
+
+export interface AIReviewDecisionResult extends AIReviewRun {
+  decision: AIReviewDecision
+  warnings: string[]
+  affected_item_ids: string[]
+}
+
+export interface AIReviewUndoResult extends AIReviewRun {
+  undone_decision_id: string
+  affected_item_ids: string[]
 }

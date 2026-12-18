@@ -1669,6 +1669,15 @@ def _region_options_within_budget(sheets: list[Sheet], priority_sheet_id: str | 
     return results
 
 
+def _ai_review_options(project) -> dict:
+    try:
+        from . import ai_review
+
+        return ai_review.ai_review_availability(project)
+    except Exception as exc:  # never fail analysis options if AI review is misconfigured
+        return {"flag_enabled": False, "available": False, "reason": f"{type(exc).__name__}: {exc}"}
+
+
 def options_payload(project, *, priority_sheet_id: str | None = None, budget_s: float | None = None) -> dict:
     drawings = []
     sheets_flat = []
@@ -1741,4 +1750,5 @@ def options_payload(project, *, priority_sheet_id: str | None = None, budget_s: 
             "reason": reason,
             "detector": "F",
         },
+        "ai_review": _ai_review_options(project),
     }
