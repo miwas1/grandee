@@ -5,6 +5,7 @@
 - Prior work: earlier Apstrog product concept and planning, disclosed in the starter brief.
 - The starter brief and synthetic test fixture (`samples/Grandee-demo.pdf`, `samples/expected.json`) were prepared with ChatGPT and supplied with the repository.
 - Nexus dashboard usage: **none claimed**. No Nexus dashboard session or usage metric was used to produce this work. The implementation session was Claude Code running locally on 15 December 2026; any future Nexus session should be recorded here separately with date, task, decision, files/commit, command tested, observed result and limitation.
+- Update, 18 December 2026: a session that ran in Claude Code connected to Fireworks Nexus is recorded under [18 December 2026 — Rubric review and hardening (Nexus session)](#18-december-2026--rubric-review-and-hardening-nexus-session). The line above was written on 15 December and describes what that session could establish about itself. The builder's Nexus **Analytics → Usage** page is the record of which earlier sessions went through Nexus.
 - No client drawings, credentials, private dashboards or prior proprietary source were added. `private/` remained empty.
 - Third-party open-source packages only: Django, Django Ninja, pypdf, openpyxl, React, Vite, TypeScript, PDF.js, Tailwind CSS, lucide-react, TanStack Query, Vitest, jsdom. Playwright was used from an existing local installation for browser verification; it was not added to the project dependencies.
 
@@ -504,3 +505,21 @@ Files: `backend/core/services/{schedule_extraction,schedule_service}.py`,
 
 Not covered: schedules with no ruled frame of their own. Two borderless
 tables, or two tables that share a rule, are still read as one region.
+
+## 18 December 2026 — Rubric review and hardening (Nexus session)
+
+**Agent and routing.** Claude Code, connected to Fireworks Nexus. The agent's configuration pointed its model endpoint at Fireworks and loaded the buildathon's Nexus plugin. The Nexus command-line tools were installed on this machine on 15 December 2026 at 09:17, before the first commit. The registered model option is the builder's to state in the submission.
+
+**Task.** Score the project against the published [judging rubric](https://ultra-fast-buildathon.fireworks.ai/rubrics), then fix what the scoring found.
+
+| Finding | Decision | Files | Command tested | Observed result |
+| --- | --- | --- | --- | --- |
+| `manage.py test --parallel` crashed with `cannot pickle 'traceback' object`. The hidden failure was `409 … stored PDF for symbols.pdf is missing` in `similarity`. Three test modules created one media directory at import and deleted it in `tearDownModule`; parallel workers are forked from one process, so the first worker to finish deleted the directory under the others. | Remove the directory when the test process exits (`atexit`) instead of in `tearDownModule`. | `backend/core/tests/base.py`, `backend/core/tests/test_annotated_pdf.py`, `backend/similarity/tests/test_api.py`, `backend/analysis/tests/test_workflow.py` | `manage.py test` and `manage.py test --parallel 4` | Both: 688 run, 9 skipped, 0 failed. Before: serial passed, parallel aborted. |
+| The control browser run failed 1 of 30 checks while the machine was busy: the script read the bill total label before the UI re-rendered after a rate edit. | Wait for the label instead of reading at once. Product code unchanged. | `scripts/day6-e2e.mjs` | `node scripts/day6-e2e.mjs --mode control` and `--mode walls` on a separate instance | Control 30 of 30 (twice), walls 3 of 3. |
+| The optional AI Review feature was uncommitted and had only its own report as evidence. | Re-run its browser check before committing it. | none | `node scripts/ai-review-e2e.mjs` against its local mock endpoint | 18 of 18. No live model call was made. |
+| The README was 522 lines, mixed current and historical results and contradicted itself about model use. It stated no quantified benefit. | Move the reference material to `docs/reference.md` and correct it. Rewrite the README around the problem, a quantified benefit with stated assumptions, the demo, reproducible checks, model configuration and limitations. | `README.md`, `docs/reference.md` | Link check over the README and reference | All relative links resolve. |
+| `Grandee-Review.md` was tracked twice. | Keep the copy in `docs/`. | `Grandee-Review.md` (removed) | `cmp` | The two files were identical. |
+
+**Other checks re-run.** Frontend: 209 unit tests passed, type check and production build passed. Django system check and `makemigrations --check`: clean.
+
+**Limitations.** LibreOffice and PostgreSQL were not available in this session, so six workbook tests and three row-lock tests were skipped; the release pass earlier the same day ran both. The manual-side times in the README's benefit estimate are assumptions, not measurements. AI Review still has no live evaluation. The lint run reports warnings only (`set-state-in-effect` in `CanvasStage.tsx`); they were left alone this close to the deadline.

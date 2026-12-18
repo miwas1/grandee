@@ -488,6 +488,8 @@ async function runControl(browser) {
   // Price painting at a legitimate zero, then issue the priced reviewed bill.
   const pt = bySection(items, 'Painting')[0]
   await fillCell(page, `Rate for item ${pt.code}`, '0')
+  // The label changes on the next render after the save; wait for it instead of reading at once.
+  await page.locator('.bill-total-box').filter({ hasText: /^\s*total/i }).first().waitFor({ timeout: 10000 }).catch(() => {})
   ;({ boq } = await boqItems(projectId))
   totalBox = await page.locator('.bill-total-box').first().innerText()
   check(18, 'a 0.00 rate is priced: the label becomes Total and the sum is unchanged', boq.pricing.complete && boq.total === '620422.00' && /^total/im.test(totalBox) && !/priced subtotal/i.test(totalBox),

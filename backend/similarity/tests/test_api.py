@@ -2,6 +2,7 @@
 duplicate protection, history, permission and failure paths."""
 from __future__ import annotations
 
+import atexit
 import json
 import shutil
 import tempfile
@@ -22,8 +23,10 @@ PDF, TRUTH = build_symbol_set()
 THRESHOLD = 0.6
 
 
-def tearDownModule() -> None:
-    shutil.rmtree(TEST_MEDIA, ignore_errors=True)
+# Removed when the test process exits, not in tearDownModule: parallel test
+# workers are forked from one process and share this directory, so a worker that
+# finishes first must not delete it under the others.
+atexit.register(shutil.rmtree, TEST_MEDIA, ignore_errors=True)
 
 
 @override_settings(MEDIA_ROOT=TEST_MEDIA, GRANDEE_SIMILARITY_CACHE_DIR=TEST_MEDIA + "/cache")

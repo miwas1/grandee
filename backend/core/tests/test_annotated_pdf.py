@@ -15,7 +15,7 @@ from pypdf import PdfReader, PdfWriter
 from pypdf.generic import ArrayObject, FloatObject, NameObject, NumberObject
 
 from core.services import annotated_pdf
-from core.tests.base import TEST_MEDIA, GrandeeAPITestCase, tearDownModule  # noqa: F401
+from core.tests.base import TEST_MEDIA, GrandeeAPITestCase
 
 FLAGS = dict(GRANDEE_ENABLE_MEASURED_BOQ=True, GRANDEE_ENABLE_TYPED_BOQ_LINKS=True)
 

@@ -1,6 +1,7 @@
 """Shared helpers for Grandee API tests."""
 from __future__ import annotations
 
+import atexit
 import io
 import json
 import shutil
@@ -15,8 +16,10 @@ EXPECTED_JSON = Path(__file__).resolve().parents[3] / "samples" / "expected.json
 TEST_MEDIA = tempfile.mkdtemp(prefix="grandee-test-media-")
 
 
-def tearDownModule() -> None:
-    shutil.rmtree(TEST_MEDIA, ignore_errors=True)
+# Removed when the test process exits, not in tearDownModule: parallel test
+# workers are forked from one process and share this directory, so a worker that
+# finishes first must not delete it under the others.
+atexit.register(shutil.rmtree, TEST_MEDIA, ignore_errors=True)
 
 
 def expected() -> dict:

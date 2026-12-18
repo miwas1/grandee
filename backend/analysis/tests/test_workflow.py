@@ -7,6 +7,7 @@ calls happen.
 """
 from __future__ import annotations
 
+import atexit
 import io
 import json
 import shutil
@@ -747,8 +748,10 @@ SIMILARITY_MEDIA = tempfile.mkdtemp(prefix="grandee-workflow-similarity-")
 SIMILARITY_PDF, _SIMILARITY_TRUTH = build_symbol_set()
 
 
-def tearDownModule() -> None:
-    shutil.rmtree(SIMILARITY_MEDIA, ignore_errors=True)
+# Removed when the test process exits, not in tearDownModule: parallel test
+# workers are forked from one process and share this directory, so a worker that
+# finishes first must not delete it under the others.
+atexit.register(shutil.rmtree, SIMILARITY_MEDIA, ignore_errors=True)
 
 
 @override_settings(
