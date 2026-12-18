@@ -1,0 +1,67 @@
+# Day 6 §4: recalculate the Grandee BOQ workbooks in a real spreadsheet engine.
+#
+# pycel alone is not accepted as evidence. This job installs headless
+# LibreOffice and runs the workbook tests whose LibreOffice variants are
+# skipped locally when `soffice` is missing (they are reported as UNVERIFIED
+# until this job passes). It only reads the repository: no secrets, no
+# deployment, no uploads.
+name: workbook-libreoffice
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "backend/core/services/workbook.py"
+      - "backend/core/services/export.py"
+      - "backend/core/services/boq.py"
+      - "backend/core/measurement/**"
+      - "backend/core/tests/test_day6_*.py"
+      - "scripts/validate_workbook.py"
+      - ".github/workflows/workbook-libreoffice.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  libreoffice-recalc:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      GRANDEE_DB_PATH: ${{ runner.temp }}/grandee-ci.sqlite3
+      GRANDEE_MEDIA_ROOT: ${{ runner.temp }}/grandee-ci-media
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install headless LibreOffice
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libreoffice-calc-nogui
+          soffice --version
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install pinned backend dependencies
+        working-directory: backend
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install -r requirements.txt -r requirements-dev.txt
+      - name: Recalculate the Day 5 control and the precision fixtures in LibreOffice
+        working-directory: backend
+        shell: bash
+        run: |
+          set -o pipefail
+          .venv/bin/python manage.py test -v 2 \
+            core.tests.test_day6_control \
+            core.tests.test_day6_regressions.PrecisionTests \
+            core.tests.test_day6_regressions.PricingCompletenessTests \
+            core.tests.test_day6_regressions.LibreOfficePrecisionTests 2>&1 | tee ../libreoffice-recalc.log
+          # Fail loudly if the LibreOffice test was skipped (engine missing).
+          if grep -q "skipped 'LibreOffice" ../libreoffice-recalc.log; then
+            echo "LibreOffice test skipped: soffice not found" >&2
+            exit 1
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: libreoffice-recalc-log
+          path: libreoffice-recalc.log
+          retention-days: 14

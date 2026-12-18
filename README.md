@@ -2,7 +2,64 @@
 
 Grandee turns architectural drawings into an editable bill of quantities (BOQ) where every quantity stays traceable to the drawing, sheet and marker that produced it. Built for quantity surveyors in Nigeria, starting with manual takeoff of architectural PDFs.
 
-This repository is the Day 1 foundation, Day 2 automatic architectural grid detection and reference grids, and the Day 3 dataset-discovery, benchmark-annotation and competing-detector infrastructure. It provides:
+## Run the local demo
+
+Use Linux or WSL with Python 3.12, Node 24 and npm. From the repository root:
+
+```bash
+bash scripts/local-demo.sh --measured
+```
+
+Open `http://127.0.0.1:5175`. The launcher installs pinned dependencies when needed, runs migrations, creates a separate SQLite database and media directory, enables all four measured-workflow flags and prints the location of `measured-control.pdf`. Initial dependency installation needs access to the package registries. The running app uses loopback and works without an AI account or key. The example environment is in [.env.example](.env.example).
+
+1. Click **New** and **Upload PDF**. Use [Octagon House, First Floor](samples/Octagon-House-First-Floor.pdf) for the real-input count workflow. Zoom to the Entry Foyer. Mark the opening to the Butler room. Use **Generate BOQ** with Doors selected, choose the generated row and follow its drawing evidence. Mark the opening to the Coats room to see a second occurrence, then use **Undo** to restore the initial count. Confirm the actual specification before treating the openings as a priced type. The supplied PDF wraps the public HABS DC-25 scan. [Library of Congress record](https://www.loc.gov/resource/hhh.dc0195.sheet/?sp=3) · [Asset and rights record](https://commons.wikimedia.org/wiki/File:Octagon_House,_1799_(1741)_New_York_Avenue,_Northwest,_Washington,_District_of_Columbia,_DC_HABS_DC,WASH,8-_(sheet_3_of_12).png)
+2. For assisted takeoff, open **Analyse**, select the plan region, run the preview and check proposed markers against the drawing before applying selected changes. Use **Grids → Select extent on drawing** to generate labelled references for one floor. Filenames, counts and release settings do not supply the takeoff quantities.
+3. For measured arithmetic, upload the generated control into a fresh project. Use the measured browser commands below for the exact wall, opening, room and rate setup. The synthetic wall is 6 × 3 m with one 900 × 2,100 mm door and two 1,200 × 1,200 mm windows. Confirm the drawing evidence, host assignments and deductions, then generate the BOQ. Expect blockwork **13.23 m²** and two plaster faces **26.46 m²**.
+4. Change the door to 1,000 mm, choose replacement rate NGN 90,000 and reapprove the affected deductions. Blockwork becomes **13.02 m²**, plaster **26.04 m²**, and the door count stays **1**. With the test rate set the **priced subtotal is NGN 620,422** with one rate missing. At blockwork rate NGN 13,000, workbook recalculation gives **NGN 626,932**. Review the quantities before issuing a quantity-only or priced workbook, then download the annotated PDF.
+5. To reset, stop the launcher and start it again. The next run creates fresh demo storage. Existing project stores and uploaded originals stay in their own directories. For a count-only run use `bash scripts/local-demo.sh --legacy` and [Grandee-demo.pdf](samples/Grandee-demo.pdf).
+
+### Browser acceptance
+
+Install the pinned test tools from a second terminal. Keep the demo server running and set `CONTROL_PDF` to the printed path of `measured-control.pdf`.
+
+```bash
+if command -v uv >/dev/null; then
+  uv pip install --python backend/.venv/bin/python -r backend/requirements-dev.txt
+else
+  backend/.venv/bin/python -m pip install -r backend/requirements-dev.txt
+fi
+
+playwright_dir=$(mktemp -d)
+npm install --prefix "$playwright_dir" --no-save --ignore-scripts playwright@1.66.0
+export PLAYWRIGHT_MODULE="$playwright_dir/node_modules/playwright"
+node "$PLAYWRIGHT_MODULE/cli.js" install chromium
+
+downloads=$(mktemp -d)
+node scripts/day6-e2e.mjs --mode control --pdf "$CONTROL_PDF" \
+  --app http://127.0.0.1:5175 --api http://127.0.0.1:8000/api \
+  --out "$downloads/control.json" --downloads "$downloads"
+node scripts/day6-e2e.mjs --mode walls --pdf "$CONTROL_PDF" \
+  --app http://127.0.0.1:5175 --api http://127.0.0.1:8000/api \
+  --out "$downloads/walls.json" --downloads "$downloads"
+```
+
+For Legacy, stop the measured server, start `bash scripts/local-demo.sh --legacy`, and run:
+
+```bash
+node scripts/day6-e2e.mjs --mode legacy --pdf samples/Grandee-demo.pdf \
+  --app http://127.0.0.1:5175 --api http://127.0.0.1:8000/api \
+  --out "$downloads/legacy.json" --downloads "$downloads"
+```
+
+The [release report](docs/day-6-release.md) records the checks and [extraction report](docs/day-6-5-extraction.md) records the private development evaluation. The local release uses pdfminer for vector geometry, A–D and ensemble G for the analysis paths exercised, and PDFium for page rasterisation. Detector F and other model-assisted suggestion paths were disabled in release runs. Extraction accuracy remains unverified for whole real drawings, and trained or model-generated labels are not reference truth.
+
+### Buildathon disclosure
+
+Earlier Apstrog work contributed the product concept and planning. During the event Grandee implemented the PDF viewer, drawing-linked takeoff, deterministic analysis and review, measurements, pricing, workbook and PDF evidence, and the local reproduction tools in this repository. The build log records earlier local Claude Code assistance. Codex assisted the Day 6.5 engineering and verification. A registered Nexus model option and specific Nexus contribution require builder confirmation before submission. Runtime third-party credits include Django, Django Ninja, React, Vite, PDF.js, pdfminer.six, pypdf, PDFium/pypdfium2, OpenCV, NumPy, Shapely and openpyxl. pycel, LibreOffice Calc, Playwright and Vitest were used in verification. See the pinned dependency files for versions.
+
+## Product capabilities
+
+Grandee provides:
 
 - a working Django API and React workspace;
 - persistent projects and PDF pages;
@@ -229,7 +286,7 @@ Vite proxies `/api` to `http://127.0.0.1:8000`. If port 5175 is occupied, change
 
 ## Tests
 
-The backend has 223 tests:
+The original backend suites include:
 
 - `core` (58): API, BOQ, export, the full Day 1 acceptance run and review regressions;
 - `grids` (70): label rules, geometry, detection on synthetic sheets, coverage, reference-grid generation, entity-to-grid assignment, review flags, history, issues, export columns, and the HTTP workflows, including failure paths;
@@ -288,7 +345,7 @@ Find Similar against labelled references on the private drawings (speed, correct
 
 Without `requirements-dev.txt` the suite still runs; only the Excel recalculation test is skipped.
 
-Frontend unit tests (55) cover:
+Frontend unit tests cover:
 
 - coordinate round trips through real PDF.js viewports;
 - canvas limits;
@@ -375,7 +432,7 @@ Grid edits have their own per-sheet undo stack. See [docs/grid-detection.md](doc
 - Geometry is already JSON-compatible for polylines.
 - Services are separated, so CV detection, schedule interpretation, wall reconstruction, grid references for markers and Claude-assisted label review can be added without redesigning BOQ or evidence records.
 
-None of these run today. The assisted-review endpoint exists but is disabled.
+The local extraction, reconstruction and review paths use deterministic code. Optional provider-backed suggestions require their individual gates.
 
 ### Environment variables
 
@@ -403,7 +460,7 @@ None of these run today. The assisted-review endpoint exists but is disabled.
 
 ---
 
-## Acceptance results (15 December 2026)
+## Historical Day 1 acceptance (15 December 2026)
 
 Browser workflow, driven through the real UI with Playwright against the running app:
 
@@ -434,26 +491,18 @@ Excel formulas were verified structurally by reopening the workbook with `openpy
 ## Known limitations
 
 - Single-user, no authentication or authorisation; intended for loopback only.
-- Grid detection is automatic, but every other takeoff step is manual. There is no entity detection, schedule extraction, wall reconstruction or AI call.
-- Grids are not yet linked to markers or bill rows.
+- Opening, wall and schedule extraction are assisted workflows. The QS verifies proposals and supplies missing evidence.
 - Reference-grid generation assumes rectilinear plans (two orthogonal directions per region) and has been measured on synthetic sheets and the demo PDF only. See [docs/reference-grids.md §9](docs/reference-grids.md#9-limitations).
 - Scanned-sheet grid labels fall short of the 90% target (about 84% precision and 81% recall on held-out scans). See [docs/grid-detection.md §7](docs/grid-detection.md#7-known-limitations).
 - Sheet numbers and revisions are entered manually; text is not extracted from the PDF.
 - Thumbnails are rendered client-side each session; there is no server thumbnail cache.
-- Wall polylines exist in the API/overlay, but there is no wall-tracing tool in the UI yet.
 - Undo covers occurrences, links and bill-field edits. Creating/deleting sections or rows and editing sheet metadata are not in the undo stack; deletes require confirmation.
 - Linking several markers in one request records one undo step per marker.
 - Coordinates stored for PDFs with an offset page box before the review fix (none in this repository) are not migrated.
 - Project/drawing delete and project rename exist in the API but are not exposed in the UI.
 - The viewer is desktop-first (minimum ~980 px wide); there is no mobile layout.
-- Page dimensions come from the PDF MediaBox; unusual CropBox-based PDFs may need adjustment.
-- The workbook formulas were not evaluated by Excel/LibreOffice in this environment (see above).
-- No deployment, container, cloud account or CI is configured; the app is not published.
-- Experimental competing detectors exist in the detector lab but are not wired into takeoff or BOQ rows. Reference annotations have not been completed, so detection accuracy is unmeasured; Detector F is disabled without an API key and was not run on private drawings.
-
-## Remaining Day 1 requirements
-
-All required Day 1 behaviours in `docs/day-1.md` are implemented and exercised. The optional wall-polyline drawing tool (explicitly deferred by the stop boundary) is the main non-essential gap; backend storage and overlay rendering are ready for it.
+- Rotated and cropped plans are covered by coordinate regressions. Confirm drawn extents on unfamiliar export layouts.
+- Openings on real plans still require review. The strict common-frame grouping trial is disabled in the demo.
 
 ## Notes
 
