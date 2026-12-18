@@ -146,6 +146,10 @@ The `benchmarks` app exists because we would not ship automatic detection withou
 - **Fireworks Nexus:** the 18 December hardening session ran in Claude Code connected to Fireworks Nexus. It scored the project against the judging rubric, fixed a crash in parallel test runs, removed a timing race from the browser acceptance script, re-ran every check above and rewrote this README. The session is recorded in [docs/build-log.md](docs/build-log.md).
 - **Third-party software:** Django, Django Ninja, React, Vite, TanStack Query, Tailwind CSS, lucide-react, PDF.js, pdfminer.six, pypdf, PDFium (pypdfium2), OpenCV, NumPy, Shapely and openpyxl at runtime; pycel, LibreOffice, Playwright and Vitest for verification.
 
+## Licence
+
+Grandee's own code and documents are released under the [MIT licence](LICENSE). The Octagon House plan in `samples/` is a public-domain HABS drawing and keeps its own source and rights record, linked above. Third-party packages keep their own licences.
+
 ## More
 
 - [docs/reference.md](docs/reference.md): every capability, manual setup, evaluation commands, architecture and configuration

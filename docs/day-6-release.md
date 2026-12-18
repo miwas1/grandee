@@ -27,7 +27,7 @@ The official rules and submission guide checked on 18 December list the updated 
 ### Public repository checklist
 
 - [ ] Include the tested worktree changes and required additions, all migrations, lockfiles, demo assets, README and acceptance reports.
-- [ ] Confirm the repository owner’s release licence. This worktree has no project-level licence grant.
+- [x] Confirm the repository owner’s release licence. The owner chose MIT on 19 December 2026; see `LICENSE`.
 - [ ] Credit the real HABS input and retain its source and rights record. Keep R1, R2, S1 and their derivatives private.
 - [ ] Check the entire candidate public history and asset list for credentials, customer PDFs, exported workbooks, private annotations, traces, Nexus evidence and proprietary Apstrog material. The inspected history path list contains the synthetic PDF and lockfiles. This path inventory does not certify all historical prose or secret formats.
 - [ ] Verify the exact submitted version from a blank directory. Recheck the links as a judge and retain the timestamped entry locally.
