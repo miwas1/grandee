@@ -1,4 +1,8 @@
 import type {
+  BulkResult,
+  JunctionPayload,
+  PricingMode,
+  SpecChangePreview,
   ChangePreview,
   EntityContributions,
   GenerateDryRun,
@@ -108,12 +112,15 @@ export class ApiError extends Error {
   status: number
   /** Extra explanations, e.g. the reasons a reviewed export is blocked (409). */
   reasons: string[]
+  /** 'timeout' when the request was abandoned after the bounded wait. */
+  code: string
 
-  constructor(message: string, status: number, reasons: string[] = []) {
+  constructor(message: string, status: number, reasons: string[] = [], code = '') {
     super(message)
     this.name = 'ApiError'
     this.status = status
     this.reasons = reasons
+    this.code = code
   }
 }
 
@@ -136,12 +143,37 @@ async function errorFromResponse(response: Response): Promise<ApiError> {
   return new ApiError(detail, response.status, reasons)
 }
 
+/**
+ * Day 6: requests give up after a bounded wait instead of hanging the UI.
+ * The caller keeps its own state (open dialogs keep their input); the message
+ * says the server may still have finished so the user reloads before retrying.
+ * Override for tests with localStorage "grandee.requestTimeoutMs".
+ */
+export function requestTimeoutMs(): number {
+  try {
+    const raw = Number(globalThis.localStorage?.getItem('grandee.requestTimeoutMs'))
+    if (Number.isFinite(raw) && raw > 0) return raw
+  } catch {
+    /* storage unavailable */
+  }
+  return 120_000
+}
+
+export const TIMEOUT_MESSAGE =
+  'The server did not answer in time. Your entries here are kept; the change may still have been saved — check the bill before retrying.'
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   let response: Response
+  const controller = typeof AbortController === 'function' ? new AbortController() : null
+  const timer = controller ? setTimeout(() => controller.abort(), requestTimeoutMs()) : null
   try {
-    response = await fetch(`/api${path}`, init)
-  } catch {
+    response = await fetch(`/api${path}`, controller ? { ...init, signal: controller.signal } : init)
+  } catch (cause) {
+    if (controller?.signal.aborted) throw new ApiError(TIMEOUT_MESSAGE, 0, [], 'timeout')
+    void cause
     throw new ApiError('Cannot reach the Grandee server. Is the backend running?', 0)
+  } finally {
+    if (timer) clearTimeout(timer)
   }
   if (!response.ok) throw await errorFromResponse(response)
   if (response.status === 204) return undefined as T
@@ -441,10 +473,10 @@ export const api = {
   exportUrl: (projectId: string, mode: ExportMode = 'draft') =>
     `/api/projects/${projectId}/export.xlsx?mode=${mode}`,
   /** Download the workbook as a Blob; a blocked reviewed export (409) throws ApiError with `reasons`. */
-  downloadExport: async (projectId: string, mode: ExportMode = 'draft'): Promise<Blob> => {
+  downloadExport: async (projectId: string, mode: ExportMode = 'draft', pricing: PricingMode = 'priced'): Promise<Blob> => {
     let response: Response
     try {
-      response = await fetch(`/api/projects/${projectId}/export.xlsx?mode=${mode}`)
+      response = await fetch(`/api/projects/${projectId}/export.xlsx?mode=${mode}&pricing=${pricing}`)
     } catch {
       throw new ApiError('Cannot reach the Grandee server. Is the backend running?', 0)
     }
@@ -480,6 +512,20 @@ export const api = {
     request<MeasurementAdjustmentRow | ChangePreview>(`/measurements/${measurementId}/adjustments`, jsonBody('POST', body)),
   entityContributions: (entityId: string) => request<EntityContributions>(`/entities/${entityId}/contributions`),
   reviewPanel: (projectId: string) => request<ReviewPanelData>(`/projects/${projectId}/review-panel`),
+  // Day 6: preview an occurrence edit (rows, counts, approvals, rate status) — nothing is saved.
+  previewEntityChange: (entityId: string, body: EntityPatch) =>
+    request<SpecChangePreview>(`/entities/${entityId}/preview-change`, jsonBody('POST', body)),
+  approveAdjustmentsBulk: (projectId: string, body: { preview?: boolean; adjustment_ids?: string[] }) =>
+    request<(BulkResult & { approved: number }) | ChangePreview>(`/projects/${projectId}/adjustments/approve-bulk`, jsonBody('POST', body)),
+  verifyMeasurementsBulk: (projectId: string, body: { preview?: boolean; measurement_ids?: string[] }) =>
+    request<(BulkResult & { verified: number }) | ChangePreview>(`/projects/${projectId}/measurements/verify-bulk`, jsonBody('POST', body)),
+  verifyItemsBulk: (projectId: string, body: { item_ids?: string[] } = {}) =>
+    request<BulkResult & { verified: number }>(`/projects/${projectId}/items/verify-bulk`, jsonBody('POST', body)),
+  listJunctions: (sheetId: string) => request<{ junctions: JunctionPayload[] }>(`/sheets/${sheetId}/junctions`),
+  detectJunctions: (sheetId: string) =>
+    request<{ junctions: JunctionPayload[]; tolerance_pt: number }>(`/sheets/${sheetId}/junctions/detect`, jsonBody('POST', { by: 'QS' })),
+  reviewJunction: (junctionId: string, body: { status: string; through_wall_id?: string; by?: string }) =>
+    request<{ junction: JunctionPayload; changes: unknown[] }>(`/junctions/${junctionId}/review`, jsonBody('POST', body)),
   patchTypedItem: (itemId: string, body: Record<string, unknown>) =>
     request<BOQItem>(`/items/${itemId}/typed`, jsonBody('PATCH', body)),
   insertRow: (sectionId: string, body: { row_kind?: string; quantity_type?: string; position?: number; description?: string; unit?: string }) =>

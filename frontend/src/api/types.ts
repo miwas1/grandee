@@ -218,10 +218,26 @@ export interface BOQSection {
   generated_category?: string
 }
 
+/** Day 6: how complete the pricing is. A blank rate is missing; 0.00 is priced. */
+export interface PricingSummary {
+  priceable_count: number
+  priced_count: number
+  missing_rate_count: number
+  missing_rate_items: { id: string; code: string }[]
+  zero_rate_count: number
+  pending_quantity_count: number
+  priced_item_ids: string[]
+  complete: boolean
+  total_label: 'Total' | 'Priced subtotal'
+}
+
+export type PricingMode = 'priced' | 'quantity_only'
+
 export interface BOQ {
   schedule_discrepancies?: { pairs?: number; discrepancies?: number; open_material?: number; unknown?: number; marks?: string[] }
   sections: BOQSection[]
   total: string
+  pricing?: PricingSummary
   item_count: number
   incomplete: boolean
   quantity_incomplete?: boolean
@@ -390,6 +406,8 @@ export interface GenerateOptions {
 }
 
 export interface GenerateSummary {
+  /** Doors/windows count path; null when neither was chosen. */
+  counts?: { categories?: string[]; skipped_categories?: Record<string, number>; assigned?: number } | null
   created_items: string[]
   updated_items: string[]
   attached: number
@@ -488,6 +506,8 @@ export type EntityPatch = Partial<{
   subtype: string
   attributes: Record<string, EntityAttribute>
   bbox: number[]
+  /** Day 6: explicit rate decision for the row a moved occurrence lands on. */
+  rate_decision: RateDecision
 }>
 
 export type EntityCreate = {
@@ -2748,4 +2768,61 @@ export interface DimensionRevisionPayload {
   reason: string
   by: string
   at: string
+}
+
+// ---------------------------------------------------------------------------
+// Day 6: specification change preview, bulk review, junctions
+// ---------------------------------------------------------------------------
+export interface SpecChangeRow {
+  id: string | null
+  code: string | null
+  description: string
+  rate: string | null
+  rate_status: 'priced' | 'zero' | 'unpriced'
+  count_before: number
+  count_after: number
+  removed?: boolean
+}
+
+export interface SpecChangePreview {
+  moves_row: boolean
+  old_item: SpecChangeRow | null
+  new_item: SpecChangeRow | null
+  requires_rate_decision: boolean
+  can_reuse_rate: boolean
+  invalidated_approvals: {
+    id: string
+    label: string
+    measurement: string
+    measurement_id: string
+    before: string
+    after: string
+    quantity: string | null
+    unit: string
+  }[]
+  measurements: ChangePreview['measurements']
+  items: ChangePreview['items']
+  total_before: string
+  total_after: string
+  applied: false
+}
+
+export type RateDecision = { mode: 'reuse' } | { mode: 'leave_unpriced' } | { mode: 'replace'; rate: string }
+
+export interface BulkResult {
+  approved?: number
+  verified?: number
+  skipped: { id: string; label: string; reason: string }[]
+}
+
+export interface JunctionPayload {
+  id: string
+  key: string
+  kind: string
+  status: 'proposed' | 'confirmed' | 'rejected'
+  point: [number, number] | null
+  members: { wall_id: string; [key: string]: unknown }[]
+  through_wall_id: string | null
+  confirmed_by: string
+  sheet_id: string
 }

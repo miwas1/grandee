@@ -61,6 +61,13 @@ export const TAKEOFF_KEYS: readonly (readonly string[])[] = [
   ['analysis-runs'],
   ['analysis-options'],
   ['project'],
+  // Day 6: measured-BOQ views depend on occurrences too (review badge,
+  // contributions card, measurement sheets and wall lists).
+  ['review-panel'],
+  ['contributions'],
+  ['item-measurements'],
+  ['measure-walls'],
+  ['wall-runs'],
   ...REFERENCE_KEYS,
 ]
 

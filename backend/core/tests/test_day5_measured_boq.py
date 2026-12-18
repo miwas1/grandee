@@ -299,7 +299,11 @@ class ReviewAndExportTests(MeasuredBoqBase):
             self.json_patch(f"/api/entities/{entity.id}", {"verification": "verified"})
         for item in BOQItem.objects.filter(section__project_id=self.project["id"]):
             self.client.post(f"/api/items/{item.id}/verify")
+        # Day 6: rows are unpriced, so a priced reviewed issue is refused; quantity-only is explicit.
         reviewed = self.client.get(f"/api/projects/{self.project['id']}/boq-workbook.xlsx?mode=reviewed")
+        self.assertEqual(reviewed.status_code, 409, reviewed.content[:500])
+        self.assertIn("without a rate", reviewed.json()["detail"])
+        reviewed = self.client.get(f"/api/projects/{self.project['id']}/boq-workbook.xlsx?mode=reviewed&pricing=quantity_only")
         self.assertEqual(reviewed.status_code, 200, reviewed.content[:500])
 
     def test_workbook_formulas_match_server_and_stay_editable(self):

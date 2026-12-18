@@ -1,6 +1,8 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useContext, useEffect, useMemo, useState } from 'react'
+import { QueryClientContext } from '@tanstack/react-query'
 
 import { api } from '../api/client'
+import { TAKEOFF_KEYS } from '../api/queries'
 import type {
   CalibrationPayload,
   Day5Status,
@@ -296,10 +298,18 @@ export function useDimensionWorkspace(sheet: Sheet, notify: (message: string, ki
     [notify, replace, run, sheetId],
   )
 
+  // Day 6: a confirmed dimension feeds measurements on the server; refresh the
+  // bill, measurement sheets and review panel without a manual reload.
+  const queryClient = useContext(QueryClientContext)
+  const refreshBill = useCallback(() => {
+    for (const queryKey of TAKEOFF_KEYS) void queryClient?.invalidateQueries({ queryKey })
+  }, [queryClient])
+
   const act = useCallback(
     async (label: string, action: () => Promise<DimensionPayload>, done: string) => {
       const row = await run(label, action, 'The change could not be saved.')
       if (row) {
+        refreshBill()
         // Chain flags can change on other rows: reload the sheet's list.
         await reload()
         setSelectedId(row.id)
@@ -307,7 +317,7 @@ export function useDimensionWorkspace(sheet: Sheet, notify: (message: string, ki
       }
       return row
     },
-    [notify, reload, run],
+    [notify, refreshBill, reload, run],
   )
 
   const confirm = (id: string) => act('Confirming…', () => api.confirmDimension(id), 'Dimension confirmed.')
@@ -336,11 +346,12 @@ export function useDimensionWorkspace(sheet: Sheet, notify: (message: string, ki
     async (id: string, body: Record<string, unknown>) => {
       const result = await run('Associating…', () => api.addDimensionAssociation(id, body), 'The association could not be saved.')
       if (result) {
+        refreshBill()
         await reload()
         notify('Association saved.', 'info')
       }
     },
-    [notify, reload, run],
+    [notify, refreshBill, reload, run],
   )
 
   const reviewAssociation = useCallback(

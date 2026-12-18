@@ -18,6 +18,9 @@ import {
   queryKeys,
 } from './api/queries'
 import type {
+  PricingMode,
+  RateDecision,
+  SpecChangePreview,
   BreakdownOccurrence,
   Entity,
   EntityPatch,
@@ -30,6 +33,8 @@ import type {
   Tool,
 } from './api/types'
 import { AnalysisPanel } from './components/AnalysisPanel'
+import { ExportReviewedDialog } from './components/ExportReviewedDialog'
+import { SpecChangeDialog } from './components/SpecChangeDialog'
 import { BOQPanel } from './components/BOQPanel'
 import { DrawingViewer } from './components/DrawingViewer'
 import { ProjectDialog } from './components/ProjectDialog'
@@ -247,6 +252,9 @@ export default function App() {
     mutationFn: () => api.undo(projectId as string),
     onSuccess: (status) => {
       if (projectId) queryClient.setQueryData(queryKeys.history(projectId), status)
+      // Day 6 (D14): the selected row may not exist after undo; drop it
+      // before refetching so no per-row query asks for a removed row.
+      setSelectedItemId(null)
       void invalidate()
       void invalidateTakeoff()
       setSelectedEntityId(null)
@@ -260,6 +268,9 @@ export default function App() {
     mutationFn: () => api.redo(projectId as string),
     onSuccess: (status) => {
       if (projectId) queryClient.setQueryData(queryKeys.history(projectId), status)
+      // Day 6 (D14): the selected row may not exist after redo; drop it
+      // before refetching so no per-row query asks for a removed row.
+      setSelectedItemId(null)
       void invalidate()
       void invalidateTakeoff()
       setSelectedEntityId(null)
@@ -282,6 +293,68 @@ export default function App() {
       }
     },
   })
+
+  // Day 6 (§3): a size/class/tag edit on a linked occurrence is previewed; if it
+  // moves the occurrence to another bill row the QS sees the old and proposed
+  // rows, invalidated approvals and decides the new row's rate before saving.
+  const [specChange, setSpecChange] = useState<{
+    entityId: string
+    patch: EntityPatch
+    preview: SpecChangePreview
+    resolve: (entity: Entity) => void
+    reject: (error: Error) => void
+  } | null>(null)
+  const [specChangeBusy, setSpecChangeBusy] = useState(false)
+  const [specChangeError, setSpecChangeError] = useState<string | null>(null)
+  const updateEntityChecked = async (entityId: string, patch: EntityPatch): Promise<Entity> => {
+    const current = entities.find((row) => row.id === entityId)
+    const regroups = ['attributes', 'tag', 'subtype', 'entity_type_id'].some((key) => key in patch)
+    if (current?.boq_item_id && regroups) {
+      let preview: SpecChangePreview | null = null
+      try {
+        preview = await api.previewEntityChange(entityId, patch)
+      } catch (error) {
+        notify(errorMessage(error) ?? 'The change could not be previewed.', 'error')
+        throw error
+      }
+      if (preview.moves_row) {
+        setSpecChangeError(null)
+        return new Promise<Entity>((resolve, reject) => setSpecChange({ entityId, patch, preview: preview!, resolve, reject }))
+      }
+    }
+    return updateEntityMutation.mutateAsync({ entityId, patch })
+  }
+  const applySpecChange = async (decision: RateDecision | null) => {
+    if (!specChange || specChangeBusy) return
+    setSpecChangeBusy(true)
+    setSpecChangeError(null)
+    try {
+      const updated = await updateEntityMutation.mutateAsync({
+        entityId: specChange.entityId,
+        patch: decision ? { ...specChange.patch, rate_decision: decision } : specChange.patch,
+      })
+      specChange.resolve(updated)
+      setSpecChange(null)
+      notify(
+        decision?.mode === 'reuse'
+          ? 'Moved to the new row and the old rate was reused (recorded; undo with Ctrl+Z).'
+          : decision?.mode === 'replace'
+            ? 'Moved to the new row with the replacement rate (recorded; undo with Ctrl+Z).'
+            : 'Moved to the new row; its rate is blank, so the bill shows a priced subtotal.',
+        'info',
+      )
+    } catch (error) {
+      // Keep the dialog and the QS's choice: nothing was lost.
+      setSpecChangeError(errorMessage(error) ?? 'The change could not be saved.')
+    } finally {
+      setSpecChangeBusy(false)
+    }
+  }
+  const cancelSpecChange = () => {
+    if (!specChange || specChangeBusy) return
+    specChange.reject(new Error('Change cancelled; nothing was saved.'))
+    setSpecChange(null)
+  }
 
   const createEntityMutation = useMutation({
     mutationFn: (point: { x: number; y: number }) => {
@@ -639,23 +712,32 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [redoMutation, undoMutation, selectedEntity, projectId, sheetId, reviewOpen, toggleReview, openAnalysis])
 
+  // Day 6 (D14): a row removed by regrouping or merging is never kept selected.
+  const selectedItemExists = !selectedItemId || !boq || boq.sections.some((section) => section.items.some((item) => item.id === selectedItemId))
+  useEffect(() => {
+    if (!selectedItemExists) setSelectedItemId(null)
+  }, [selectedItemExists])
+
   const exportUrl = project ? api.exportUrl(project.id) : null
 
-  const exportReviewed = async () => {
+  const [exportReviewedOpen, setExportReviewedOpen] = useState(false)
+  const exportReviewed = async (pricing: PricingMode) => {
     if (!project) return
     try {
-      const blob = await api.downloadExport(project.id, 'reviewed')
+      const blob = await api.downloadExport(project.id, 'reviewed', pricing)
       const url = URL.createObjectURL(blob)
       const link = document.createElement('a')
       link.href = url
-      link.download = `Grandee-${project.name.replace(/[^\w-]+/g, '_')}-reviewed.xlsx`
+      link.download = `Grandee-${project.name.replace(/[^\w-]+/g, '_')}-reviewed${pricing === 'quantity_only' ? '-quantity-only' : ''}.xlsx`
       document.body.appendChild(link)
       link.click()
       link.remove()
       window.setTimeout(() => URL.revokeObjectURL(url), 1000)
-      notify('Reviewed workbook exported.', 'info')
+      notify(pricing === 'quantity_only' ? 'Reviewed quantity-only workbook exported (rates not issued).' : 'Reviewed priced workbook exported.', 'info')
+      setExportReviewedOpen(false)
     } catch (error) {
       if (error instanceof ApiError && error.reasons.length) {
+        setExportReviewedOpen(false)
         setExportBlockers(error.reasons)
         notify(`Reviewed export blocked: ${error.reasons.join(' ')}`, 'error')
       } else {
@@ -689,8 +771,8 @@ export default function App() {
         onUndo={() => undoMutation.mutate()}
         onRedo={() => redoMutation.mutate()}
         exportUrl={exportUrl}
-        onExportReviewed={() => void exportReviewed()}
-        exportReviewedBusy={false}
+        onExportReviewed={() => setExportReviewedOpen(true)}
+        exportReviewedBusy={exportReviewedOpen}
         onOpenAnalysis={openAnalysis}
         onToggleReview={toggleReview}
         reviewOpen={reviewOpen}
@@ -799,7 +881,7 @@ export default function App() {
               summary={summaryQuery.data}
               onSelectEntity={handleSelectEntity}
               onCreateEntity={(point) => createEntityMutation.mutate(point)}
-              onUpdateEntity={(entityId, patch) => handled(updateEntityMutation.mutateAsync({ entityId, patch }))}
+              onUpdateEntity={(entityId, patch) => handled(updateEntityChecked(entityId, patch))}
               onMoveEntity={(entityId, point) => {
                 const current = entities.find((row) => row.id === entityId) ?? null
                 updateEntityMutation.mutate({ entityId, patch: movedEntityPatch(current, point) })
@@ -912,6 +994,26 @@ export default function App() {
           busy={deleteEntityMutation.isPending}
           onCancel={() => setPendingDelete(null)}
           onConfirm={() => deleteEntityMutation.mutate(pendingDelete.id)}
+        />
+      ) : null}
+
+      {exportReviewedOpen && project ? (
+        <ExportReviewedDialog
+          missingRateCount={boqQuery.data?.pricing?.missing_rate_count ?? 0}
+          currency={project.currency}
+          onClose={() => setExportReviewedOpen(false)}
+          onExport={exportReviewed}
+        />
+      ) : null}
+
+      {specChange && project ? (
+        <SpecChangeDialog
+          preview={specChange.preview}
+          currency={project.currency}
+          busy={specChangeBusy}
+          error={specChangeError}
+          onCancel={cancelSpecChange}
+          onConfirm={(decision) => void applySpecChange(decision)}
         />
       ) : null}
 

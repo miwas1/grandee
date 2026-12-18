@@ -11,11 +11,15 @@ import { WallClassification } from './WallClassification'
  * draft measurement breakdown. No live bill row is written here.
  */
 export function Day4WallPanel({
-  entity,
+  entity = null,
+  wallRunId = null,
   sheet,
   entities,
 }: {
-  entity: Entity
+  /** A traced wall occurrence (its wall run is looked up by source entity). */
+  entity?: Entity | null
+  /** Day 6: a wall run opened directly, e.g. one accepted from a wall suggestion. */
+  wallRunId?: string | null
   sheet: Sheet
   entities: Entity[]
 }) {
@@ -27,8 +31,10 @@ export function Day4WallPanel({
   const [busy, setBusy] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
 
+  const sourceEntityId = entity?.id ?? null
   const loadBreakdown = useCallback(async (runId: string) => {
     const data = await api.wallBreakdown(runId)
+    if (!data?.wall_run) return
     setBreakdown(data)
     setWallRun(data.wall_run)
   }, [])
@@ -44,9 +50,14 @@ export function Day4WallPanel({
         if (!active) return
         setEnabled(status.wall_measurements_enabled)
         if (!status.wall_measurements_enabled) return
+        if (wallRunId) {
+          await loadBreakdown(wallRunId)
+          return
+        }
+        if (!sourceEntityId) return
         const listed = await api.listWallRuns(sheet.id)
         if (!active) return
-        const existing = listed.wall_runs.find((row) => row.source_entity_id === entity.id) ?? null
+        const existing = listed.wall_runs.find((row) => row.source_entity_id === sourceEntityId) ?? null
         setWallRun(existing)
         if (existing) await loadBreakdown(existing.id)
       })
@@ -56,12 +67,13 @@ export function Day4WallPanel({
     return () => {
       active = false
     }
-  }, [entity.id, sheet.id, loadBreakdown])
+  }, [sourceEntityId, wallRunId, sheet.id, loadBreakdown])
 
   if (enabled === false) return null
   if (enabled === null) return null
 
   const createAndConfirm = async () => {
+    if (!entity) return
     setBusy('Creating wall run…')
     setError(null)
     try {
@@ -122,7 +134,7 @@ export function Day4WallPanel({
         <Ruler size={12} style={{ display: 'inline', verticalAlign: -2, marginRight: 4 }} />
         Wall measurement (draft)
       </div>
-      {!wallRun ? (
+      {!wallRun && entity ? (
         <>
           <label className="field">
             <span className="field-label">Confirmed length (m)</span>

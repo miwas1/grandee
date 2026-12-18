@@ -372,9 +372,59 @@ button:disabled {
 
 .bill-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 6px;
   margin-top: 8px;
   align-items: center;
+  /* Day 6 (D7): controls wrap inside the bill panel instead of running under the viewer. */
+  min-width: 0;
+  overflow: hidden;
+}
+
+.bill-total-detail {
+  font-size: 10.5px;
+  color: var(--warning, #9a5b00);
+  text-align: right;
+}
+
+.spec-change-rows {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+  margin: 6px 0 10px;
+}
+
+.spec-change-rows th,
+.spec-change-rows td {
+  text-align: left;
+  border-bottom: 1px solid var(--line, #e5e1d6);
+  padding: 4px 6px;
+  vertical-align: top;
+}
+
+.rate-decision {
+  border: 1px solid var(--line, #e5e1d6);
+  border-radius: 6px;
+  padding: 8px 10px;
+  margin: 8px 0;
+}
+
+.wall-run-list {
+  list-style: none;
+  padding: 0;
+  margin: 6px 0;
+  display: grid;
+  gap: 4px;
+}
+
+.wall-run-list .link-btn.active {
+  font-weight: 700;
+}
+
+.review-bulk {
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 6px 0;
 }
 
 .boq-head,
@@ -1319,6 +1369,9 @@ button:disabled {
 .modal {
   width: 430px;
   max-width: 100%;
+  /* Day 6 (D6): a long dialog scrolls; its actions stay reachable at 1050 px. */
+  max-height: calc(100vh - 48px);
+  overflow-y: auto;
   background: var(--surface);
   border-radius: 9px;
   box-shadow: 0 24px 70px rgba(10, 18, 14, 0.35);
@@ -1344,6 +1397,11 @@ button:disabled {
   justify-content: flex-end;
   gap: 7px;
   margin-top: 16px;
+  /* Day 6 (D6): the dialog's buttons stay visible while its body scrolls. */
+  position: sticky;
+  bottom: -18px;
+  background: var(--surface);
+  padding: 8px 0 4px;
 }
 
 /* ---------------------------------------------------------------- toast */

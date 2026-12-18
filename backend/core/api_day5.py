@@ -26,6 +26,45 @@ def _handle(fn):
         raise HttpError(exc.status, str(exc))
 
 
+def _recalc_dependents(dimension_id) -> list:
+    """Day 6: recalculate the measurements a dimension feeds once its evidence changes.
+
+    A confirmed (or rejected/deleted) dimension or association changes the
+    source of a wall/opening/room value; the dependent measurements are
+    recalculated immediately so the bill never waits for a manual
+    "recalculate" call. Nothing happens while the measured BOQ is off.
+    """
+    from core.services import measurement_service as ms
+
+    if not ms.measured_boq_enabled():
+        return []
+    dim = DimensionEvidence.objects.filter(id=dimension_id).first()
+    if dim is None:
+        return []
+    ids = set(ms.measurements_for_source("dimension", dim.id))
+    for assoc in DimensionAssociation.objects.filter(dimension=dim):
+        if assoc.target_kind in ("wall_run", "wall_segment", "wall_face"):
+            ids |= set(ms.measurements_for_source("wall_run", assoc.target_id))
+        elif assoc.target_kind in ("door", "window", "opening"):
+            ids |= set(ms.measurements_for_source("opening", assoc.target_id))
+        elif assoc.target_kind == "room":
+            ids |= set(ms.measurements_for_source("room_boundary", assoc.target_id))
+    if not ids:
+        return []
+    return ms.recalculate_many(sorted(ids), by="system", reason="Dimension evidence changed")
+
+
+def _then_recalc(dimension_id, action):
+    def run():
+        result = action()
+        changes = _recalc_dependents(dimension_id)
+        if isinstance(result, dict):
+            result = {**result, "measurement_changes": changes}
+        return result
+
+    return run
+
+
 def _sheet(sheet_id: UUID) -> Sheet:
     return get_object_or_404(Sheet.objects.select_related("drawing__project"), id=sheet_id)
 
@@ -206,27 +245,27 @@ def patch_dimension(request, dimension_id: UUID, payload: PatchIn):
 def confirm_dimension(request, dimension_id: UUID, payload: ByIn | None = None):
     dim = _dim(dimension_id)
     data = payload or ByIn()
-    return _handle(lambda: dimension_service.confirm_dimension(dim, by=data.by))
+    return _handle(_then_recalc(dim.id, lambda: dimension_service.confirm_dimension(dim, by=data.by)))
 
 
 @router.post("/dimensions/{dimension_id}/reject")
 def reject_dimension(request, dimension_id: UUID, payload: ByIn | None = None):
     dim = _dim(dimension_id)
     data = payload or ByIn()
-    return _handle(lambda: dimension_service.reject_dimension(dim, by=data.by, reason=data.reason))
+    return _handle(_then_recalc(dim.id, lambda: dimension_service.reject_dimension(dim, by=data.by, reason=data.reason)))
 
 
 @router.post("/dimensions/{dimension_id}/delete")
 def delete_dimension(request, dimension_id: UUID, payload: ByIn | None = None):
     dim = _dim(dimension_id)
     data = payload or ByIn()
-    return _handle(lambda: dimension_service.delete_dimension(dim, by=data.by, reason=data.reason))
+    return _handle(_then_recalc(dim.id, lambda: dimension_service.delete_dimension(dim, by=data.by, reason=data.reason)))
 
 
 @router.post("/dimensions/{dimension_id}/sources")
 def replace_source(request, dimension_id: UUID, payload: SourceIn):
     dim = _dim(dimension_id)
-    return _handle(lambda: dimension_service.replace_source(dim, payload.model_dump(), by=payload.by))
+    return _handle(_then_recalc(dim.id, lambda: dimension_service.replace_source(dim, payload.model_dump(), by=payload.by)))
 
 
 @router.post("/dimensions/{dimension_id}/recalculate")
@@ -251,16 +290,16 @@ def dimension_revisions(request, dimension_id: UUID):
 def add_association(request, dimension_id: UUID, payload: AssociationIn):
     dim = _dim(dimension_id)
     return _handle(
-        lambda: dimension_service.add_association(
+        _then_recalc(dim.id, lambda: dimension_service.add_association(
             dim, target_kind=payload.target_kind, target_id=payload.target_id, role=payload.role, by=payload.by, status=payload.status, detail=payload.detail
-        )
+        ))
     )
 
 
 @router.post("/dimension-associations/{association_id}/review")
 def review_association(request, association_id: UUID, payload: AssociationReviewIn):
     assoc = get_object_or_404(DimensionAssociation, id=association_id)
-    return _handle(lambda: dimension_service.review_association(assoc, status=payload.status, by=payload.by))
+    return _handle(_then_recalc(assoc.dimension_id, lambda: dimension_service.review_association(assoc, status=payload.status, by=payload.by)))
 
 
 @router.post("/dimensions/{dimension_id}/ai-interpret")

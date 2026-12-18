@@ -355,12 +355,67 @@ def project_boq(project: Project) -> dict:
     return {
         "sections": payloads,
         "total": money_str(total),
+        "pricing": pricing_summary(payloads),
         "item_count": item_count,
         "incomplete": any(section["incomplete"] for section in payloads),
         "quantity_incomplete": any(section.get("quantity_incomplete") for section in payloads),
         "currency": project.currency,
         "schedule_discrepancies": schedule_discrepancies,
     }
+
+
+def pricing_summary(section_payloads: list[dict]) -> dict:
+    """How complete the pricing is, so a partial sum is never shown as a priced bill.
+
+    A *priceable* row is an item row that is not excluded. A blank rate is
+    *missing*; a zero rate is a legitimate price (0.00) and is not missing.
+    A row whose quantity is still pending is counted separately: its amount
+    is not in the sum even when it has a rate. The sum is a ``Total`` only
+    when nothing is missing or pending; otherwise it is a ``Priced subtotal``.
+    """
+    priceable = [
+        item
+        for section in section_payloads
+        for item in section["items"]
+        if item.get("row_kind", "item") == "item" and not item.get("excluded")
+    ]
+    missing = [item for item in priceable if item["rate"] is None]
+    pending = [item for item in priceable if not item.get("quantity_available", True)]
+    zero = [item for item in priceable if item["rate"] is not None and Decimal(item["rate"]) == 0]
+    complete = not missing and not pending
+    return {
+        "priceable_count": len(priceable),
+        "priced_count": len(priceable) - len(missing),
+        "missing_rate_count": len(missing),
+        "missing_rate_items": [{"id": item["id"], "code": item["code"]} for item in missing[:50]],
+        "zero_rate_count": len(zero),
+        "pending_quantity_count": len(pending),
+        "priced_item_ids": [item["id"] for item in priceable if item["rate"] is not None],
+        "complete": complete,
+        "total_label": "Total" if complete else "Priced subtotal",
+    }
+
+
+PRICING_MODES = ("priced", "quantity_only")
+
+
+def pricing_export_blockers(project: Project, pricing: str) -> list[str]:
+    """Reviewed priced issue needs a rate on every priced row (0.00 counts as priced).
+
+    A quantity-only issue (``pricing="quantity_only"``) is allowed with blank
+    rates because it is explicitly marked as not priced.
+    """
+    if pricing == "quantity_only":
+        return []
+    summary = project_boq(project)["pricing"]
+    if not summary["missing_rate_count"]:
+        return []
+    codes = ", ".join(row["code"] or row["id"][:8] for row in summary["missing_rate_items"][:10])
+    more = summary["missing_rate_count"] - min(10, len(summary["missing_rate_items"]))
+    return [
+        f"{summary['missing_rate_count']} priced row(s) are without a rate ({codes}{f' and {more} more' if more > 0 else ''}). "
+        "Enter the rates (0.00 is a valid rate) or issue the bill as quantity-only."
+    ]
 
 
 EMPTY_REFERENCES = {"texts": [], "review": 0, "missing": 0, "generated": 0}

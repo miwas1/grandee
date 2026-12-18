@@ -445,7 +445,7 @@ describe('dimension panel and toolbar gating', () => {
     const confirm = Array.from(container.querySelectorAll('button')).find((button) => (button.textContent ?? '').includes('Confirm'))!
     expect(confirm.disabled).toBe(false)
     expect(container.textContent).toContain('history')
-    expect(container.textContent).toContain('no live measured BOQ')
+    expect(container.textContent).toContain('recalculate immediately')
   })
 
   it('hides the toolbar Dimensions button when the server flag is off', () => {

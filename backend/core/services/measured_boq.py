@@ -225,7 +225,13 @@ def _generate(project: Project, options: dict, *, by: str) -> dict:
     if {"doors", "windows"} & sections_wanted:
         from core.services import takeoff
 
-        summary["counts"] = takeoff.generate_bill(project, sheet_ids=[str(s) for s in sheet_ids])
+        # Only the chosen categories are generated. Unclassified openings are
+        # generated only when both doors and windows are chosen, so choosing
+        # doors alone can never place windows (or openings) in the bill.
+        categories = [c for c, key in (("door", "doors"), ("window", "windows")) if key in sections_wanted]
+        if {"doors", "windows"} <= sections_wanted:
+            categories.append("opening")
+        summary["counts"] = takeoff.generate_bill(project, sheet_ids=[str(s) for s in sheet_ids], categories=categories)
     # 2. Walls -> blockwork and face finishes.
     work_items = _work_items_for_sections(list(sections_wanted))
     user_finishes = [k for k, v in rules.items() if v.get("basis") == "face" and k not in profile_rules.DEFAULT_RULES]
@@ -356,6 +362,7 @@ def generate(project: Project, options: dict | None = None, *, by: str = "") -> 
         result = {}
 
         def run():
+            Project.objects.select_for_update(no_key=True).get(pk=project.pk)
             result.update(_generate(project, options, by=by))
             return result
 
@@ -364,6 +371,7 @@ def generate(project: Project, options: dict | None = None, *, by: str = "") -> 
         report["dry_run"] = True
         return report
     with transaction.atomic(), history.group():
+        Project.objects.select_for_update(no_key=True).get(pk=project.pk)
         summary = _generate(project, options, by=by)
     summary["dry_run"] = False
     summary["boq"] = boq_service.project_boq(project)
@@ -851,7 +859,13 @@ def review_panel(project: Project) -> dict:
             groups["unsupported_quantities"].append({"target": target, "message": f"{item.code or 'Row'}: a count row cannot carry a measured unit ({item.unit})."})
         if item.override_quantity is not None and not item.override_reason:
             groups["unsupported_quantities"].append({"target": target, "message": f"{item.code or 'Row'}: override without a reason."})
-    for wall in WallRun.objects.filter(sheet__drawing__project=project, status=WallRun.Status.CONFIRMED):
+    for wall in WallRun.objects.filter(sheet__drawing__project=project, status=WallRun.Status.CONFIRMED).select_related("sheet"):
+        if (wall.sheet.revision or "") != (wall.sheet_revision or "") and not (wall.metadata or {}).get("superseded_by_split"):
+            groups["unverified_measurements"].append({
+                "target": {"type": "wall", "id": str(wall.id)}, "sheet_id": str(wall.sheet_id),
+                "message": (f"{wall.reference}: sheet revision changed from {wall.sheet_revision or '(blank)'} to "
+                            f"{wall.sheet.revision or '(blank)'} since this wall was confirmed; re-check its dimensions and measurements."),
+            })
         if not wall.material_confirmed and not (wall.metadata or {}).get("superseded_by_split") and not wall.measurements.exists():
             groups["unclassified_materials"].append({"target": {"type": "wall", "id": str(wall.id)}, "sheet_id": str(wall.sheet_id),
                                                      "message": f"{wall.reference}: confirm the wall material and thickness."})
@@ -862,6 +876,80 @@ def review_panel(project: Project) -> dict:
         "total": total,
         "note": "Application-level review status only; this is not professional certification.",
     }
+
+
+# ---------------------------------------------------------------------------
+# Day 6: bulk review through the existing per-object services
+# ---------------------------------------------------------------------------
+def bulk_approve_adjustments(project: Project, ids: list[str] | None = None, *, by: str = "") -> dict:
+    """Approve proposed deductions one by one (each keeps its own approval log entry).
+
+    Adjustments that cannot be approved (stale source, missing dimensions,
+    pending gross) are skipped with the service's reason, never forced.
+    """
+    qs = MeasurementAdjustment.objects.filter(measurement__project=project, status="proposed").exclude(
+        measurement__status__in=[S.SUPERSEDED, S.EXCLUDED]
+    ).select_related("measurement").order_by("measurement__work_item", "created_at")
+    if ids:
+        qs = qs.filter(id__in=ids)
+    approved, skipped = [], []
+    for adj in list(qs):
+        try:
+            with transaction.atomic():
+                ms.approve_adjustment(adj, by=by, reason="Bulk approval from the review panel")
+            approved.append(str(adj.id))
+        except MeasurementServiceError as exc:
+            skipped.append({"id": str(adj.id), "label": f"{adj.measurement.reference}: {adj.label or adj.rule}", "reason": str(exc)})
+    return {"approved": len(approved), "approved_ids": approved, "skipped": skipped}
+
+
+def bulk_verify_measurements(project: Project, ids: list[str] | None = None, *, by: str = "") -> dict:
+    qs = project.measurements.exclude(status__in=[S.SUPERSEDED, S.EXCLUDED, S.VERIFIED]).order_by("work_item", "created_at")
+    if ids:
+        qs = qs.filter(id__in=ids)
+    verified, skipped = [], []
+    for m in list(qs):
+        try:
+            with transaction.atomic():
+                ms.verify_measurement(m, by=by)
+            verified.append(str(m.id))
+        except MeasurementServiceError as exc:
+            skipped.append({"id": str(m.id), "label": m.reference, "reason": str(exc)})
+    return {"verified": len(verified), "verified_ids": verified, "skipped": skipped}
+
+
+def bulk_verify_items(project: Project, ids: list[str] | None = None) -> dict:
+    """Verify bill rows whose evidence is already fully verified; explain every skip."""
+    qs = boq_service.annotated_items(BOQItem.objects.filter(section__project=project, row_kind=BOQItem.RowKind.ITEM, excluded=False))
+    if ids:
+        qs = qs.filter(id__in=ids)
+    verified, skipped = [], []
+    for item in qs.prefetch_related("measurements").order_by("section__sort_order", "sort_order"):
+        label = item.code or item.description[:40] or str(item.id)[:8]
+        reason = ""
+        if item.verification_state == "verified":
+            continue
+        if item.quantity_type == BOQItem.QuantityType.COUNT:
+            if item.__dict__.get("pending_total"):
+                reason = f"{item.pending_total} occurrence(s) are not verified yet"
+            elif "conflicting_specification" in (item.flags or []):
+                reason = "conflicting specification"
+        elif item.is_measured:
+            measured = item.contributing_measurements()
+            if not measured:
+                reason = "no contributing measurement"
+            elif any(m.net is None for m in measured):
+                reason = "a measurement is pending"
+            elif any(m.status != S.VERIFIED for m in measured):
+                reason = "a measurement is not verified yet"
+        elif item.manual_quantity is None or not item.manual_source:
+            reason = "manual quantity needs a value and a documented source"
+        if reason:
+            skipped.append({"id": str(item.id), "label": label, "reason": reason})
+            continue
+        boq_service.verify_item(item)
+        verified.append(str(item.id))
+    return {"verified": len(verified), "verified_ids": verified, "skipped": skipped}
 
 
 def export_blockers(project: Project) -> list[str]:

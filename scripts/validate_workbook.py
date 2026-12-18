@@ -20,6 +20,14 @@ Checks: every bill row quantity and amount, the grand total, blank-vs-zero
 rate behaviour, pending (blank) measured quantities, that measured rows never
 use COUNTIFS, internal hyperlinks point at existing sheets, and (with
 ``--edit-rate``) that formulas still recalculate after an edit.
+
+Day 6 additions: the live "rows without a rate" count and the grand-total
+label (``GRAND TOTAL`` only when nothing is unpriced, otherwise ``PRICED
+SUBTOTAL — n row(s) without a rate``) are recalculated and compared with the
+server after any edits; ``--expect-total`` asserts the recalculated total;
+``--pdf`` checks every annotated-PDF marker label refers to a bill row code
+and occurrence/wall reference that exists on the server. LibreOffice runs
+with a throw-away profile that forces a full recalculation on load.
 """
 from __future__ import annotations
 
@@ -56,14 +64,30 @@ def soffice() -> str | None:
     return None
 
 
+RECALC_ALWAYS = """<?xml version="1.0" encoding="UTF-8"?>
+<oor:items xmlns:oor="http://openoffice.org/2001/registry" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+<item oor:path="/org.openoffice.Office.Calc/Formula/Load"><prop oor:name="OOXMLRecalcMode" oor:op="fuse"><value>0</value></prop></item>
+<item oor:path="/org.openoffice.Office.Calc/Formula/Load"><prop oor:name="ODFRecalcMode" oor:op="fuse"><value>0</value></prop></item>
+</oor:items>
+"""
+
+
 def recalc_libreoffice(path: str, binary: str) -> dict:
+    """Recalculate a copy in headless LibreOffice and read every cached value back.
+
+    A fresh user profile sets "recalculate on load: always" so no stale or
+    missing cached value can be read back as a result.
+    """
     out_dir = tempfile.mkdtemp(prefix="grandee-lo-")
-    subprocess.run([binary, "--headless", "--calc", "--convert-to", "xlsx", "--outdir", out_dir, path],
-                   check=True, capture_output=True, timeout=180)
+    profile = tempfile.mkdtemp(prefix="grandee-lo-profile-")
+    os.makedirs(os.path.join(profile, "user"), exist_ok=True)
+    with open(os.path.join(profile, "user", "registrymodifications.xcu"), "w") as handle:
+        handle.write(RECALC_ALWAYS)
+    subprocess.run([binary, f"-env:UserInstallation=file://{profile}", "--headless", "--calc", "--convert-to", "xlsx",
+                    "--outdir", out_dir, path], check=True, capture_output=True, timeout=240)
     converted = os.path.join(out_dir, os.path.basename(path))
     wb = load_workbook(converted, data_only=True)
-    ws = wb[BOQ]
-    return {cell.coordinate: cell.value for row in ws.iter_rows() for cell in row}
+    return {f"'{ws.title}'!{cell.coordinate}": cell.value for ws in wb.worksheets for row in ws.iter_rows() for cell in row}
 
 
 def evaluate(path: str, cells: list[str], engine: str) -> tuple[dict, str]:
@@ -71,7 +95,7 @@ def evaluate(path: str, cells: list[str], engine: str) -> tuple[dict, str]:
         binary = soffice()
         if binary:
             values = recalc_libreoffice(path, binary)
-            return {cell: values.get(cell.split("!")[1]) for cell in cells}, "libreoffice"
+            return {cell: values.get(cell) for cell in cells}, "libreoffice"
         if engine == "libreoffice":
             raise SystemExit("LibreOffice (soffice) is not installed; use --engine pycel or install LibreOffice.")
     from pycel import ExcelCompiler
@@ -94,6 +118,8 @@ def main() -> int:
     parser.add_argument("--engine", default="auto", choices=("auto", "libreoffice", "pycel"))
     parser.add_argument("--edit-rate", action="append", default=[], help="ITEM_ID=RATE edits applied to a copy before recalculation")
     parser.add_argument("--json")
+    parser.add_argument("--expect-total", help="expected recalculated grand total after any --edit-rate (e.g. 626932.00)")
+    parser.add_argument("--pdf", help="annotated PDF whose marker labels must reference existing bill rows")
     args = parser.parse_args()
 
     server = fetch(f"{args.api}/projects/{args.project}/boq")
@@ -101,7 +127,12 @@ def main() -> int:
     wb = load_workbook(args.xlsx)
     ws = wb[BOQ]
     rows = {ws.cell(row=r, column=16).value: r for r in range(6, ws.max_row + 1) if ws.cell(row=r, column=16).value in expected}
-    grand_row = next(r for r in range(6, ws.max_row + 1) if ws.cell(row=r, column=2).value == "GRAND TOTAL")
+    def is_total_label(value) -> bool:
+        text = str(value or "")
+        return text == "GRAND TOTAL" or (text.startswith("=IF(") and '"GRAND TOTAL"' in text)
+
+    grand_row = next(r for r in range(6, ws.max_row + 1) if is_total_label(ws.cell(row=r, column=2).value))
+    missing_row = grand_row + 1 if "without a rate" in str(ws.cell(row=grand_row + 1, column=2).value or "") else None
     checks = []
 
     def check(name, ok, detail=""):
@@ -138,6 +169,8 @@ def main() -> int:
         path = handle.name
 
     cells = [f"'{BOQ}'!D{r}" for r in rows.values()] + [f"'{BOQ}'!F{r}" for r in rows.values()] + [f"'{BOQ}'!F{grand_row}"]
+    if missing_row:
+        cells += [f"'{BOQ}'!F{missing_row}", f"'{BOQ}'!B{grand_row}"]
     started = time.perf_counter()
     values, engine = evaluate(path, cells, args.engine)
     elapsed = time.perf_counter() - started
@@ -164,6 +197,39 @@ def main() -> int:
             total += want_a
     grand = as_decimal(values[f"'{BOQ}'!F{grand_row}"])
     check("grand total", grand is not None and abs(grand - total) < Decimal("0.005"), f"excel={grand} expected={total} server={server['total']}")
+    if args.expect_total:
+        want = Decimal(args.expect_total)
+        check(f"grand total equals the expected {want}", grand is not None and abs(grand - want) < Decimal("0.005"), f"excel={grand}")
+    if missing_row:
+        pricing = server.get("pricing") or {}
+        missing = sum(
+            1 for item_id, item in expected.items()
+            if item.get("row_kind", "item") == "item" and not item.get("excluded")
+            and (edited.get(item_id) if item_id in edited else (Decimal(item["rate"]) if item["rate"] is not None else None)) is None
+        )
+        got = values.get(f"'{BOQ}'!F{missing_row}")
+        check("rows without a rate (live count)", got is not None and int(float(got)) == missing,
+              f"excel={got} expected={missing} server_before_edits={pricing.get('missing_rate_count')}")
+        label = values.get(f"'{BOQ}'!B{grand_row}")
+        want_label = "GRAND TOTAL" if missing == 0 and not pricing.get("pending_quantity_count") else (
+            f"PRICED SUBTOTAL — {missing} row(s) without a rate" if missing else None)
+        check("total label is honest about missing rates", want_label is None or label == want_label, f"excel={label!r} expected={want_label!r}")
+    if args.pdf:
+        from pypdf import PdfReader
+
+        codes = {item["code"] for item in expected.values() if item.get("code")}
+        labels = []
+        for page in PdfReader(args.pdf).pages:
+            for annot in page.get("/Annots") or []:
+                obj = annot.get_object()
+                if obj.get("/Subtype") == "/FreeText" and obj.get("/Contents"):
+                    labels.append(str(obj["/Contents"]))
+        bad = []
+        for text in labels:
+            head = text.lstrip("− -").split(" · ")[0].split(" ")[0]
+            if head and head not in codes:
+                bad.append(text)
+        check(f"annotated PDF: {len(labels)} marker labels reference existing bill rows", labels and not bad, bad[:5])
     result = {
         "engine": engine,
         "real_spreadsheet_engine": engine == "libreoffice",

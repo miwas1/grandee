@@ -606,43 +606,88 @@ def create_entity(request, sheet_id: UUID, payload: EntityIn):
     return result
 
 
-@api.patch("/entities/{entity_id}", response=EntityOut)
-def update_entity(request, entity_id: UUID, payload: EntityPatch):
-    entity = get_object_or_404(
-        Entity.objects.select_related("sheet__drawing__project", "entity_type"), id=entity_id
-    )
-    fields = payload.model_dump(exclude_unset=True)
-    _ensure_current(entity, fields.pop("updated_at", None), request)
+def _entity_update_kwargs(fields: dict) -> dict:
     entity_type = None
     if fields.get("entity_type_id"):
         entity_type = EntityType.objects.filter(id=fields["entity_type_id"]).first()
         if entity_type is None:
             raise HttpError(400, "Unknown classification.")
+    return dict(
+        entity_type=entity_type,
+        label=fields.get("label") if "label" in fields else None,
+        x=fields["x"] if "x" in fields else ...,
+        y=fields["y"] if "y" in fields else ...,
+        points=fields["points"] if "points" in fields else ...,
+        notes=fields.get("notes") if "notes" in fields else None,
+        verification=fields.get("verification") if "verification" in fields else None,
+        boq_item_id=fields["boq_item_id"] if "boq_item_id" in fields else ...,
+        tag=fields["tag"] if "tag" in fields else ...,
+        subtype=fields["subtype"] if "subtype" in fields else ...,
+        attributes=fields["attributes"] if "attributes" in fields else ...,
+        bbox=fields["bbox"] if "bbox" in fields else ...,
+    )
+
+
+@api.patch("/entities/{entity_id}", response=EntityOut)
+def update_entity(request, entity_id: UUID, payload: EntityPatch):
+    from core.services import history as history_service
+    from core.services import spec_change
+
+    entity = get_object_or_404(
+        Entity.objects.select_related("sheet__drawing__project", "entity_type"), id=entity_id
+    )
+    fields = payload.model_dump(exclude_unset=True)
+    _ensure_current(entity, fields.pop("updated_at", None), request)
     try:
-        updated = entity_service.update_entity(
-            entity,
-            entity_type=entity_type,
-            label=fields.get("label") if "label" in fields else None,
-            x=fields["x"] if "x" in fields else ...,
-            y=fields["y"] if "y" in fields else ...,
-            points=fields["points"] if "points" in fields else ...,
-            notes=fields.get("notes") if "notes" in fields else None,
-            verification=fields.get("verification") if "verification" in fields else None,
-            boq_item_id=fields["boq_item_id"] if "boq_item_id" in fields else ...,
-            tag=fields["tag"] if "tag" in fields else ...,
-            subtype=fields["subtype"] if "subtype" in fields else ...,
-            attributes=fields["attributes"] if "attributes" in fields else ...,
-            bbox=fields["bbox"] if "bbox" in fields else ...,
-        )
-    except entity_service.InvalidEntity as exc:
+        decision = spec_change.parse_rate_decision(fields.pop("rate_decision", None))
+    except spec_change.InvalidRateDecision as exc:
+        raise HttpError(400, str(exc))
+    kwargs = _entity_update_kwargs(fields)
+    previous_item_id = entity.boq_item_id
+    rate_result = None
+    try:
+        # The edit, its bill regrouping and any rate decision are one undo step.
+        # Without a decision the edit keeps its own (possibly ungrouped) history.
+        if decision:
+            with transaction.atomic(), history_service.group():
+                updated = entity_service.update_entity(entity, **kwargs)
+                rate_result = spec_change.apply_rate_decision(updated, previous_item_id, decision)
+        else:
+            updated = entity_service.update_entity(entity, **kwargs)
+    except (entity_service.InvalidEntity, spec_change.InvalidRateDecision) as exc:
         raise HttpError(400, str(exc))
     except boq_service.BillIntegrityConflict as exc:
         raise HttpError(409, str(exc))
     result = entity_service.entity_payload(updated)
-    result["affected_item_ids"] = list(
-        getattr(updated, "_takeoff_affected_item_ids", []) or []
-    )
+    affected = list(getattr(updated, "_takeoff_affected_item_ids", []) or [])
+    if rate_result and rate_result.get("item_id") and rate_result["item_id"] not in affected:
+        affected.append(rate_result["item_id"])
+    result["affected_item_ids"] = affected
     return result
+
+
+@api.post("/entities/{entity_id}/preview-change")
+def preview_entity_change(request, entity_id: UUID, payload: EntityPatch):
+    """Dry run of an occurrence edit: rows, counts, quantities, approvals and rate status.
+
+    Nothing is saved. Used before a size/class change that may move the
+    occurrence to another bill row, so the QS decides the new row's rate.
+    """
+    from core.services import spec_change
+
+    entity = get_object_or_404(
+        Entity.objects.select_related("sheet__drawing__project", "entity_type", "boq_item"), id=entity_id
+    )
+    fields = payload.model_dump(exclude_unset=True)
+    fields.pop("updated_at", None)
+    fields.pop("rate_decision", None)
+    kwargs = _entity_update_kwargs(fields)
+    try:
+        return spec_change.preview(entity, lambda: entity_service.update_entity(Entity.objects.get(pk=entity.pk), **kwargs))
+    except entity_service.InvalidEntity as exc:
+        raise HttpError(400, str(exc))
+    except boq_service.BillIntegrityConflict as exc:
+        raise HttpError(409, str(exc))
 
 
 @api.delete("/entities/{entity_id}", response=MessageOut)
@@ -892,16 +937,19 @@ def redo(request, project_id: UUID):
 
 
 @api.get("/projects/{project_id}/export.xlsx")
-def export_workbook(request, project_id: UUID, mode: str = "draft"):
+def export_workbook(request, project_id: UUID, mode: str = "draft", pricing: str = "priced"):
     project = get_object_or_404(Project, id=project_id)
     mode = (mode or "draft").strip().lower()
     if mode not in ("draft", "reviewed"):
         raise HttpError(400, "mode must be 'draft' or 'reviewed'.")
+    pricing = (pricing or "priced").strip().lower()
+    if pricing not in boq_service.PRICING_MODES:
+        raise HttpError(400, "pricing must be 'priced' or 'quantity_only'.")
     if mode == "reviewed":
         # Imported lazily: core never imports analysis at module level.
         from analysis.review import reviewed_export_blockers
 
-        reasons = reviewed_export_blockers(project)
+        reasons = reviewed_export_blockers(project) + boq_service.pricing_export_blockers(project, pricing)
         if reasons:
             return JsonResponse(
                 {
@@ -916,9 +964,9 @@ def export_workbook(request, project_id: UUID, mode: str = "draft"):
         # Day 5: the typed 10-sheet workbook (count, measured and manual paths).
         from core.services import workbook as _workbook
 
-        content, filename = _workbook.build(project, mode=mode)
+        content, filename = _workbook.build(project, mode=mode, pricing=pricing)
     else:
-        content, filename = build_workbook(project, mode=mode)
+        content, filename = build_workbook(project, mode=mode, pricing=pricing)
     response = HttpResponse(
         content,
         content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",

@@ -4,6 +4,11 @@
  *
  * Drives the real React workspace with Playwright against a running backend
  * (flags on) and Vite dev server, using an isolated database/media root.
+ *
+ * Day 6 note: several steps below write through the API (opening sizes,
+ * wall suggestion, the height dimension, remaining approvals, verification
+ * and the reviewed export) and are labelled "api". The fully UI-driven
+ * replacement is scripts/day6-e2e.mjs (no API mutations).
  * Every step records whether it ran through the UI or through the same API
  * endpoint the UI calls ("api"). Synthetic results are arithmetic checks,
  * not real-world detection accuracy.
@@ -341,8 +346,8 @@ async function run() {
   const mwFinal = items.find((i) => i.id === mw.id)
   const plFinal = items.find((i) => i.id === pl.id)
   check(15, 'dependent measurements recalculated: blockwork 13.02, plaster 26.04', mwFinal.effective_quantity === '13.020' && plFinal.effective_quantity === '26.040',
-    `MW=${mwFinal.effective_quantity} PL=${plFinal.effective_quantity}; preview: ${previewText.replaceAll('\n', ' ').slice(0, 160)}`)
-  check(16, 'monetary amounts updated (blockwork NGN 162,750.00)', mwFinal.amount === '162750.00' && boq.total !== totalBefore, `amount=${mwFinal.amount} total ${totalBefore} -> ${boq.total}`)
+    `MW=${mwFinal.effective_quantity} PL=${plFinal.effective_quantity}; preview: ${previewText.replaceAll('\n', ' ').slice(0, 160)}`, 'api')
+  check(16, 'monetary amounts updated (blockwork NGN 162,750.00)', mwFinal.amount === '162750.00' && boq.total !== totalBefore, `amount=${mwFinal.amount} total ${totalBefore} -> ${boq.total}`, 'api')
   // Some approvals above went through the API behind the page; reload so the UI shows server state.
   await page.reload({ waitUntil: 'networkidle' })
   await waitCanvas(page)
@@ -382,7 +387,7 @@ async function run() {
   const reviewed = await fetch(`${API}/projects/${projectId}/boq-workbook.xlsx?mode=reviewed`)
   const reviewedPath = path.join(DOWNLOADS, 'day5-e2e-reviewed.xlsx')
   fs.writeFileSync(reviewedPath, Buffer.from(await reviewed.arrayBuffer()))
-  check(18, 'draft workbook downloaded through UI; reviewed export allowed after review', fs.statSync(xlsx).size > 5000 && reviewed.status === 200, `draft=${fs.statSync(xlsx).size} B reviewed=${reviewed.status}`)
+  check(18, 'draft workbook downloaded through UI; reviewed export allowed after review', fs.statSync(xlsx).size > 5000 && reviewed.status === 200, `draft=${fs.statSync(xlsx).size} B reviewed=${reviewed.status}`, 'api')
   const pdf = await fetch(`${API}/projects/${projectId}/annotated.pdf`)
   const pdfPath = path.join(DOWNLOADS, 'day5-e2e-annotated.pdf')
   fs.writeFileSync(pdfPath, Buffer.from(await pdf.arrayBuffer()))

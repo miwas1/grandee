@@ -1,6 +1,6 @@
-import { useMemo, useState } from 'react'
-import { useQuery } from '@tanstack/react-query'
-import { AlertTriangle, ListChecks, Wand2 } from 'lucide-react'
+import { useMemo, useRef, useState } from 'react'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { AlertTriangle, CheckCheck, ListChecks, Wand2 } from 'lucide-react'
 
 import { api } from '../api/client'
 import type {
@@ -15,6 +15,8 @@ import type {
 } from '../api/types'
 import type { Point } from '../lib/coordinates'
 import { deltaText, REVIEW_GROUP_LABELS, WORK_SECTION_LABELS } from '../lib/measure'
+import { skippedCategoriesText } from '../lib/bill'
+import { TAKEOFF_KEYS } from '../api/queries'
 import { ErrorBanner, Modal, Spinner } from './ui'
 
 // ---------------------------------------------------------------------------
@@ -43,6 +45,8 @@ export function GenerateBoqDialog({
   const [preview, setPreview] = useState<GenerateDryRun | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  // Day 6: one request at a time, even on a fast double click.
+  const generating = useRef(false)
 
   const options = (): GenerateOptions => ({
     drawing_ids: drawingIds,
@@ -57,6 +61,8 @@ export function GenerateBoqDialog({
     set(list.includes(value) ? list.filter((row) => row !== value) : [...list, value])
 
   const run = async (dryRun: boolean) => {
+    if (generating.current) return
+    generating.current = true
     setBusy(true)
     setError(null)
     try {
@@ -64,8 +70,10 @@ export function GenerateBoqDialog({
       if (dryRun) setPreview(result as GenerateDryRun)
       else onGenerated(result as GenerateSummary)
     } catch (cause) {
+      // The dialog stays open with every choice intact (including after a timeout).
       setError(cause instanceof Error ? cause.message : 'The bill could not be generated.')
     } finally {
+      generating.current = false
       setBusy(false)
     }
   }
@@ -157,6 +165,11 @@ function GeneratePreview({ preview }: { preview: GenerateDryRun }) {
         {summary.pending_measurements.length ? ` ${summary.pending_measurements.length} pending measurement(s) flagged.` : ''}
         {summary.review_items.length ? ` ${summary.review_items.length} row(s) need review.` : ''}
       </div>
+      {skippedCategoriesText(summary.counts?.skipped_categories) ? (
+        <div className="entity-sub" role="note">
+          {skippedCategoriesText(summary.counts?.skipped_categories)}
+        </div>
+      ) : null}
       <PreviewItems preview={preview} />
     </div>
   )
@@ -181,6 +194,8 @@ export function PreviewItems({ preview }: { preview: ChangePreview }) {
 // ---------------------------------------------------------------------------
 // Central review panel
 // ---------------------------------------------------------------------------
+type BulkAction = 'approve' | 'verify_measurements' | 'confirm_entities' | 'verify_items'
+
 export function ReviewIssuesDialog({
   projectId,
   onClose,
@@ -191,7 +206,57 @@ export function ReviewIssuesDialog({
   onOpenTarget: (row: ReviewIssueRow) => void
 }) {
   const query = useQuery({ queryKey: ['review-panel', projectId], queryFn: () => api.reviewPanel(projectId) })
+  const queryClient = useQueryClient()
   const [group, setGroup] = useState<string | null>(null)
+  // Day 6 (D8): bulk completion through the existing per-object services.
+  const [bulkPreview, setBulkPreview] = useState<{ action: BulkAction; preview: ChangePreview } | null>(null)
+  const [bulkBusy, setBulkBusy] = useState<string | null>(null)
+  const [bulkMessage, setBulkMessage] = useState<string | null>(null)
+  const [bulkError, setBulkError] = useState<string | null>(null)
+  const inFlight = useRef(false)
+
+  const refresh = async () => {
+    await Promise.all(TAKEOFF_KEYS.map((queryKey) => queryClient.invalidateQueries({ queryKey })))
+  }
+
+  const runBulk = async (action: BulkAction, preview: boolean) => {
+    if (inFlight.current) return
+    inFlight.current = true
+    setBulkBusy(preview ? 'Previewing…' : 'Applying…')
+    setBulkError(null)
+    setBulkMessage(null)
+    try {
+      if (action === 'approve') {
+        const result = await api.approveAdjustmentsBulk(projectId, preview ? { preview: true } : {})
+        if (preview) setBulkPreview({ action, preview: result as ChangePreview })
+        else {
+          const done = result as { approved: number; skipped: { label: string; reason: string }[] }
+          setBulkPreview(null)
+          setBulkMessage(`${done.approved} approved${done.skipped.length ? `; ${done.skipped.length} skipped: ${done.skipped.slice(0, 3).map((row) => `${row.label} (${row.reason})`).join('; ')}` : ''}.`)
+        }
+      } else if (action === 'verify_measurements') {
+        const result = await api.verifyMeasurementsBulk(projectId, {})
+        const done = result as { verified: number; skipped: { label: string; reason: string }[] }
+        setBulkMessage(`${done.verified} measurement(s) verified${done.skipped.length ? `; ${done.skipped.length} skipped: ${done.skipped.slice(0, 3).map((row) => `${row.label} (${row.reason})`).join('; ')}` : ''}.`)
+      } else if (action === 'confirm_entities') {
+        const ids = (query.data?.groups.unverified_entities ?? []).map((row) => row.target.id)
+        const result = await api.bulkEntities({ entity_ids: ids, action: 'confirm' })
+        setBulkMessage(`${(result as { count?: number }).count ?? ids.length} occurrence(s) confirmed.`)
+      } else {
+        const done = await api.verifyItemsBulk(projectId, {})
+        setBulkMessage(`${done.verified} bill row(s) verified${done.skipped.length ? `; ${done.skipped.length} not yet: ${done.skipped.slice(0, 3).map((row) => `${row.label} (${row.reason})`).join('; ')}` : ''}.`)
+      }
+      if (!preview) await refresh()
+    } catch (cause) {
+      setBulkError(cause instanceof Error ? cause.message : 'The bulk action failed; nothing was changed.')
+    } finally {
+      inFlight.current = false
+      setBulkBusy(null)
+    }
+  }
+
+  const counts = query.data?.counts ?? {}
+  const busy = Boolean(bulkBusy)
   return (
     <Modal title="Review issues" description="Everything that blocks a reviewed export or needs a decision." onClose={onClose} labelledBy="review-issues-title">
       {query.isLoading ? <Spinner label="Collecting review issues…" /> : null}
@@ -199,6 +264,51 @@ export function ReviewIssuesDialog({
       {query.data ? (
         <div className="review-issues">
           <p className="muted">{query.data.note}</p>
+          <div className="benchmark-actions review-bulk" role="group" aria-label="Complete review in bulk">
+            {counts.unapproved_deductions ? (
+              <button type="button" className="btn btn-sm" disabled={busy} onClick={() => void runBulk('approve', true)}>
+                <CheckCheck size={11} /> Approve {counts.unapproved_deductions} deductions…
+              </button>
+            ) : null}
+            {counts.unverified_measurements ? (
+              <button type="button" className="btn btn-sm" disabled={busy} onClick={() => void runBulk('verify_measurements', false)}>
+                <CheckCheck size={11} /> Verify measurements
+              </button>
+            ) : null}
+            {counts.unverified_entities ? (
+              <button type="button" className="btn btn-sm" disabled={busy} onClick={() => void runBulk('confirm_entities', false)}>
+                <CheckCheck size={11} /> Confirm {counts.unverified_entities} occurrences
+              </button>
+            ) : null}
+            <button type="button" className="btn btn-sm" disabled={busy} onClick={() => void runBulk('verify_items', false)}>
+              <CheckCheck size={11} /> Verify ready bill rows
+            </button>
+          </div>
+          <p className="muted" style={{ fontSize: 11 }}>
+            Bulk actions use the same per-item approval and verification as the individual buttons (each is logged); items
+            that are not ready are skipped with the reason. Confirm occurrences only after checking them on the drawing.
+          </p>
+          {bulkBusy ? <Spinner label={bulkBusy} /> : null}
+          {bulkError ? <ErrorBanner message={bulkError} /> : null}
+          {bulkMessage ? (
+            <div className="empty-inline" role="status">
+              {bulkMessage}
+            </div>
+          ) : null}
+          {bulkPreview ? (
+            <div className="preview-card" aria-live="polite">
+              <strong>Preview — nothing saved yet</strong>
+              <PreviewItems preview={bulkPreview.preview} />
+              <div className="modal-actions">
+                <button type="button" className="btn btn-sm" disabled={busy} onClick={() => setBulkPreview(null)}>
+                  Discard preview
+                </button>
+                <button type="button" className="btn btn-sm btn-primary" disabled={busy} onClick={() => void runBulk(bulkPreview.action, false)}>
+                  Apply approvals
+                </button>
+              </div>
+            </div>
+          ) : null}
           <div className="review-groups" role="tablist" aria-label="Issue groups">
             {Object.entries(query.data.counts).map(([key, count]) => (
               <button

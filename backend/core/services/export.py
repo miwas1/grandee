@@ -148,12 +148,20 @@ def _snapshot_id(*snapshots) -> str:
     return ""
 
 
-def build_workbook(project: Project, mode: str = "draft") -> tuple[bytes, str]:
-    """Return (xlsx bytes, suggested filename)."""
+def build_workbook(project: Project, mode: str = "draft", pricing: str = "priced") -> tuple[bytes, str]:
+    """Return (xlsx bytes, suggested filename).
+
+    ``pricing="quantity_only"`` leaves every rate blank and marks the bill
+    as quantity-only. The total label is a live formula: ``TOTAL`` only when
+    every row has a rate, otherwise ``PRICED SUBTOTAL — n row(s) without a rate``.
+    """
     if mode not in MODES:
         raise ValueError(f"Unknown export mode: {mode!r}")
+    if pricing not in ("priced", "quantity_only"):
+        raise ValueError(f"Unknown pricing mode: {pricing!r}")
+    quantity_only = pricing == "quantity_only"
     reviewed = mode == "reviewed"
-    mode_label = "REVIEWED" if reviewed else "DRAFT"
+    mode_label = ("REVIEWED" if reviewed else "DRAFT") + (" — QUANTITY-ONLY (rates not issued)" if quantity_only else "")
 
     wb = Workbook()
     boq_sheet = wb.active
@@ -362,7 +370,7 @@ def build_workbook(project: Project, mode: str = "draft") -> tuple[bytes, str]:
                 # typed workbook holds the full measurement formulas.
                 quantity_value = item.effective_quantity if item.quantity_available else None
                 boq_sheet.cell(row=current, column=4, value=quantity_value)
-            if item.rate is None:
+            if item.rate is None or quantity_only:
                 boq_sheet.cell(row=current, column=5, value=None)
             else:
                 boq_sheet.cell(row=current, column=5, value=item.rate)
@@ -583,6 +591,14 @@ def build_workbook(project: Project, mode: str = "draft") -> tuple[bytes, str]:
         current += 1
 
     boq_sheet.cell(row=current, column=2, value="TOTAL").font = Font(bold=True, size=12)
+    # Day 6: the sum is only a total when every row has a rate. The live note
+    # beside it says "priced subtotal — n row(s) without a rate" otherwise.
+    missing_formula = f"SUMPRODUCT(ISNUMBER(D1:D{max(current - 1, 1)})*(E1:E{max(current - 1, 1)}=\"\"))"
+    boq_sheet.cell(
+        row=current,
+        column=3,
+        value=f'=IF({missing_formula}>0,"PRICED SUBTOTAL — "&{missing_formula}&" row(s) without a rate","Complete")',
+    ).font = Font(bold=True)
     if subtotal_cells:
         boq_sheet.cell(row=current, column=6, value=f"=SUM({','.join(subtotal_cells)})")
     else:

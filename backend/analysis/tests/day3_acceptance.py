@@ -627,6 +627,12 @@ class Day3AcceptanceDriver:
         pending = [e["id"] for e in self.entities() if e["verification"] == "unverified"]
         bulk = self.ok(self.post("/api/entities/bulk", {"entity_ids": pending, "action": "confirm"}), "12", "bulk confirm")
         s12["confirmed_count"] = bulk.get("count")
+        # Day 6: rows created by later corrections (e.g. a reclassification) are
+        # unpriced; a reviewed priced issue needs their rates first.
+        unpriced = [i["id"] for sec in self.boq()["sections"] for i in sec["items"] if i["rate"] is None]
+        s12["rows_priced_before_issue"] = len(unpriced)
+        for row_id in unpriced:
+            self.ok(self.patch(f"/api/items/{row_id}", {"rate": self.rate}), "12", "price new row")
         for row_id in self.items():
             self.ok(self.post(f"/api/items/{row_id}/verify"), "12", "verify row")
         resp = self.get(f"/api/projects/{self.project_id}/export.xlsx?mode=reviewed")

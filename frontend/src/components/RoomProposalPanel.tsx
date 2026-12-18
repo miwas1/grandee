@@ -4,6 +4,7 @@ import { Check, Layers, ScanLine, Undo2, X } from 'lucide-react'
 import type { RoomProposal, Sheet } from '../api/types'
 import type { RoomWorkspace } from '../hooks/useRoomWorkspace'
 import { Spinner } from './ui'
+import { RoomDeriveSection } from './RoomDeriveSection'
 
 function roomLabel(room: RoomProposal): string {
   if (room.name) return room.name
@@ -235,6 +236,9 @@ export function RoomProposalPanel({
 
             {room ? (
               <>
+                {room.review_status === 'confirmed' ? (
+                  <RoomDeriveSection key={room.room_id} sheetId={sheet.id} roomKey={room.room_id} roomName={room.name || ''} />
+                ) : null}
                 <div className="inspector-section" aria-label="Selected room">
                   <div className="inspector-title">Room {roomLabel(room)}</div>
                   <div className="entity-sub">

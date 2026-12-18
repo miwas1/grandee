@@ -1122,6 +1122,8 @@ export function DrawingViewer({
         {dimensions.panelOpen ? (
           <DimensionPanel
             workspace={dimensions}
+            sheetId={sheet.id}
+            entities={entities}
             onConfirmScheduleFields={(recordId, fields) => {
               void api
                 .confirmScheduleFields(recordId, { fields, by: 'QS' })
@@ -1154,6 +1156,7 @@ export function DrawingViewer({
           <WallSuggestionPanel
             workspace={wall}
             sheet={sheet}
+            entities={entities}
             onOpenSheet={onOpenSheet}
             onOpenGridReference={(candidate) => {
               if (candidate.focus_box) onFocusBox(sheet.id, candidate.focus_box)

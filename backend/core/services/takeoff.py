@@ -152,9 +152,10 @@ def _load_entities(values, *, project: Project | None = None) -> list[Entity]:
     # Preserve caller order while de-duplicating.
     ordered = list(dict.fromkeys(ids))
     qs = (
-        Entity.objects.select_for_update()
+        Entity.objects.select_for_update(of=("self",))
         .select_related("entity_type", "sheet__drawing__project", "boq_item__section")
         .filter(id__in=ordered)
+        .order_by("id")
     )
     if project is not None:
         qs = qs.filter(sheet__drawing__project=project)
@@ -189,17 +190,48 @@ def confirmed_attributes(entity_or_attrs) -> dict[str, str]:
     return out
 
 
+def _metres_to_mm(value: str) -> str | None:
+    try:
+        mm = (Decimal(str(value).strip()) * 1000).normalize()
+    except Exception:
+        return None
+    if not mm.is_finite() or mm <= 0:
+        return None
+    text = format(mm, "f")
+    return text.rstrip("0").rstrip(".") if "." in text else text
+
+
+def normalise_size_attributes(attrs: dict[str, str]) -> dict[str, str]:
+    """One opening-size convention: ``width_mm``/``height_mm``.
+
+    Confirmed ``width_m``/``height_m`` (the Day 5 measurement convention) are
+    read as aliases so grouping and generated descriptions agree whichever
+    key the occurrence carries. An explicit ``*_mm`` value wins.
+    """
+    out = dict(attrs)
+    for name in ("width", "height"):
+        metres = out.pop(f"{name}_m", None)
+        if metres is not None and not out.get(f"{name}_mm"):
+            converted = _metres_to_mm(metres)
+            if converted is not None:
+                out[f"{name}_mm"] = converted
+            else:
+                out[f"{name}_m"] = metres
+    return out
+
+
 def group_key_for(entity: Entity) -> str | None:
     """``category|tag|subtype|`` + sorted confirmed ``name=value`` pairs.
 
     Returns ``None`` for categories that bill generation does not own.
+    Opening sizes are normalised to millimetres (``width_m`` is an alias).
     """
     category = entity.entity_type.category
     if category not in GENERATED_CATEGORIES:
         return None
     tag = _key_part((entity.tag or "").strip()) or "untagged"
     subtype = _key_part((entity.subtype or "").strip()) or "unknown"
-    attrs = confirmed_attributes(entity)
+    attrs = normalise_size_attributes(confirmed_attributes(entity))
     tokens = [f"{_key_part(name)}={_key_part(value)}" for name, value in sorted(attrs.items())]
     return f"{category}|{tag}|{subtype}|" + "|".join(tokens)
 
@@ -220,6 +252,7 @@ def parse_group_key(group_key: str) -> tuple[str, str, str, dict[str, str]]:
 def describe_group_key(group_key: str) -> str:
     """Generated description using only recorded facts; never invents specs."""
     category, tag, subtype, attrs = parse_group_key(group_key)
+    attrs = normalise_size_attributes(attrs)
     label = CATEGORY_LABELS.get(category, "Occurrence")
     pieces = [label]
     if subtype and subtype != "unknown":
@@ -414,13 +447,13 @@ def _next_item_code(section: BOQSection) -> str:
     return f"{prefix}.{number:02d}"
 
 
-def _get_or_create_sections(project: Project) -> dict[str, BOQSection]:
+def _get_or_create_sections(project: Project, categories=GENERATED_CATEGORIES) -> dict[str, BOQSection]:
     existing: dict[str, BOQSection] = {}
     for section in project.sections.filter(generated_category__in=GENERATED_CATEGORIES).order_by(
         "sort_order", "created_at"
     ):
         existing.setdefault(section.generated_category, section)
-    missing = [cat for cat in GENERATED_CATEGORIES if cat not in existing]
+    missing = [cat for cat in GENERATED_CATEGORIES if cat not in existing and cat in categories]
     if missing:
         highest = project.sections.aggregate(value=Max("sort_order"))["value"]
         order = 0 if highest is None else highest + 1
@@ -462,12 +495,12 @@ def _create_generated_item(section: BOQSection, group_key: str) -> BOQItem:
     return item
 
 
-def _generated_item_ids(project: Project) -> list[str]:
+def _generated_item_ids(project: Project, categories=GENERATED_CATEGORIES) -> list[str]:
     return [
         str(value)
         for value in BOQItem.objects.filter(
             section__project=project,
-            section__generated_category__in=GENERATED_CATEGORIES,
+            section__generated_category__in=list(categories),
             origin=_GENERATED,
         ).values_list("id", flat=True)
     ]
@@ -522,17 +555,26 @@ def _validate_sheet_ids(project: Project, sheet_ids) -> list[str]:
 
 
 @transaction.atomic
-def generate_bill(project, *, sheet_ids=None) -> dict:
+def generate_bill(project, *, sheet_ids=None, categories=None) -> dict:
     """Generate draft bill rows for eligible, unlinked occurrences.
 
+    ``categories`` restricts generation to a subset of ``door``, ``window``
+    and ``opening`` (default: all). Occurrences of other categories are never
+    linked and their sections are not created; they are reported in
+    ``skipped_categories`` so the caller can say what was left out.
+
     One history group; returns a summary dict with ``created_items``,
-    ``updated_items``, ``removed_items``, ``assigned``, ``conflicts`` and
-    ``affected_item_ids``.
+    ``updated_items``, ``removed_items``, ``assigned``, ``conflicts``,
+    ``affected_item_ids`` and ``skipped_categories``.
     """
     project = _get_project(project)
+    chosen = tuple(GENERATED_CATEGORIES if categories is None else [c for c in GENERATED_CATEGORIES if c in set(categories)])
+    unknown = sorted(set(categories or []) - set(GENERATED_CATEGORIES))
+    if unknown:
+        raise InvalidTakeoff(f"Unknown categories: {', '.join(unknown)}.")
     with history.group():
-        sections = _get_or_create_sections(project)
-        qs = (
+        sections = _get_or_create_sections(project, chosen)
+        eligible = (
             Entity.objects.select_related("entity_type", "sheet")
             .filter(
                 sheet__drawing__project=project,
@@ -544,7 +586,11 @@ def generate_bill(project, *, sheet_ids=None) -> dict:
         )
         if sheet_ids is not None:
             ids = _validate_sheet_ids(project, sheet_ids)
-            qs = qs.filter(sheet_id__in=ids)
+            eligible = eligible.filter(sheet_id__in=ids)
+        skipped: dict[str, int] = {}
+        for category in eligible.exclude(entity_type__category__in=chosen).values_list("entity_type__category", flat=True):
+            skipped[category] = skipped.get(category, 0) + 1
+        qs = eligible.filter(entity_type__category__in=chosen)
         entities = list(
             qs.order_by(
                 "sheet__drawing__created_at",
@@ -576,7 +622,7 @@ def generate_bill(project, *, sheet_ids=None) -> dict:
             _link_entity(entity, item, Entity.BoqAssignment.AUTO)
             assigned += 1
 
-        finalize_ids = set(_generated_item_ids(project)) | set(created_ids)
+        finalize_ids = set(_generated_item_ids(project, chosen)) | set(created_ids)
         result = _finalize_items(finalize_ids, remove_empty=True)
 
         created_set = set(created_ids)
@@ -596,6 +642,8 @@ def generate_bill(project, *, sheet_ids=None) -> dict:
             "assigned": assigned,
             "conflicts": conflicts,
             "affected_item_ids": affected,
+            "categories": list(chosen),
+            "skipped_categories": skipped,
         }
 
 

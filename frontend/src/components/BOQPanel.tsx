@@ -45,7 +45,7 @@ import type {
 import type { TakeoffWorkspace } from '../hooks/useTakeoffWorkspace'
 import { IssueReferencesButton, ItemReferenceList } from './BOQReferences'
 import { formatAmount, formatQuantity } from '../lib/coordinates'
-import { nextItemCode } from '../lib/bill'
+import { nextItemCode, pricingLabel, skippedCategoriesText } from '../lib/bill'
 import { handled } from '../lib/async'
 import {
   descriptionIsUserOverride,
@@ -396,9 +396,16 @@ export function BOQPanel({
               {project.location ? ` · ${project.location}` : ''}
             </div>
           </div>
-          <div className="bill-total-box">
-            <div className="bill-total-label">Total ({project.currency})</div>
+          <div className="bill-total-box" aria-label="Bill sum">
+            <div className="bill-total-label">
+              {pricingLabel(boq).label} ({project.currency})
+            </div>
             <div className="bill-total">{formatAmount(boq?.total ?? null)}</div>
+            {pricingLabel(boq).detail ? (
+              <div className="bill-total-detail" role="note">
+                {pricingLabel(boq).detail}
+              </div>
+            ) : null}
           </div>
         </div>
         <div className="bill-actions">
@@ -913,9 +920,9 @@ export function BOQPanel({
           {boq?.item_count ?? 0} rows · {totalLinked} linked occurrences
         </span>
         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
-          {boq?.incomplete ? <span className="badge badge-stale">Incomplete rates</span> : null}
+          {pricingLabel(boq).detail ? <span className="badge badge-stale">{pricingLabel(boq).detail}</span> : null}
           <span className="footer-total">
-            {project.currency} {formatAmount(boq?.total ?? null)}
+            {pricingLabel(boq).label} {project.currency} {formatAmount(boq?.total ?? null)}
           </span>
         </span>
       </div>
@@ -960,7 +967,8 @@ export function BOQPanel({
               `Bill generated: ${summary.created_items.length} new row(s), ${summary.attached} measurement assignment(s)` +
                 (summary.pending_measurements.length ? `, ${summary.pending_measurements.length} pending measurement(s) flagged` : '') +
                 (summary.review_items.length ? `, ${summary.review_items.length} row(s) need review` : '') +
-                '.',
+                '.' +
+                (skippedCategoriesText(summary.counts?.skipped_categories) ? ` ${skippedCategoriesText(summary.counts?.skipped_categories)}` : ''),
               'info',
             )
           }}

@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react'
 import { CheckCircle2, Inbox, Ruler, Trash2, X } from 'lucide-react'
 
-import type { CalibrationPayload } from '../api/types'
+import { api } from '../api/client'
+import type { CalibrationPayload, Entity, WallRunPayload } from '../api/types'
 import type { DimensionWorkspace } from '../hooks/useDimensionWorkspace'
 import { dimensionLabel, formatMm, SNAP_LABELS, SOURCE_LABELS, TOOL_LABELS, statusTone } from '../lib/dimensions'
 import { EmptyState, ErrorBanner, Spinner } from './ui'
@@ -115,13 +116,40 @@ function CalibrationRow({
   )
 }
 
+const ASSOCIATION_ROLES: Record<string, string[]> = {
+  wall_run: ['height', 'length', 'thickness'],
+  wall_segment: ['height', 'length', 'thickness'],
+  door: ['width', 'height'],
+  window: ['width', 'height'],
+  opening: ['width', 'height'],
+}
+
 export function DimensionPanel({
   workspace,
   onConfirmScheduleFields,
+  sheetId = null,
+  entities = [],
 }: {
   workspace: DimensionWorkspace
   onConfirmScheduleFields?: (recordId: string, fields: string[]) => void
+  /** Day 6 (D13): associate by choosing a wall run or opening, never by typing an id. */
+  sheetId?: string | null
+  entities?: Entity[]
 }) {
+  const [wallRuns, setWallRuns] = useState<WallRunPayload[]>([])
+  useEffect(() => {
+    if (!sheetId) return
+    let active = true
+    api
+      .listWallRuns(sheetId)
+      .then((data) => {
+        if (active) setWallRuns(data.wall_runs)
+      })
+      .catch(() => undefined)
+    return () => {
+      active = false
+    }
+  }, [sheetId, workspace.selected?.id])
   const [valueInput, setValueInput] = useState('')
   const [unitInput, setUnitInput] = useState('mm')
   const [reasonInput, setReasonInput] = useState('')
@@ -453,6 +481,10 @@ export function DimensionPanel({
             </div>
             <div className="inspector-section" aria-label="Printed scale">
               <div className="entity-sub">
+                <strong role="note" style={{ display: 'block', color: 'var(--danger)', fontWeight: 600 }}>
+                  If the title block says “do not scale”, use figured dimensions (Measure → Manual entry) instead of a
+                  printed-scale calibration.
+                </strong>
                 <strong>C · Printed scale</strong> — a 1:N note is only a candidate until the page size matches the declared
                 paper and a check dimension passes.
               </div>
@@ -639,14 +671,48 @@ export function DimensionPanel({
                   </option>
                 ))}
               </select>
-              <input className="input" style={{ flex: 1, minWidth: 80 }} placeholder="Target id / labels (1-2)" aria-label="Association target" value={assocId} onChange={(event) => setAssocId(event.target.value)} />
-              <input className="input" style={{ width: 90 }} placeholder="Role (optional)" aria-label="Association role" value={assocRole} onChange={(event) => setAssocRole(event.target.value)} />
+              {assocKind === 'wall_run' || assocKind === 'wall_segment' ? (
+                <select className="input" style={{ flex: 1, minWidth: 80 }} aria-label="Association target" value={assocId} onChange={(event) => setAssocId(event.target.value)}>
+                  <option value="">Choose a wall run…</option>
+                  {wallRuns.map((run) => (
+                    <option key={run.id} value={run.id}>
+                      {run.reference} ({run.status}{run.length_m ? `, ${run.length_m} m` : ''})
+                    </option>
+                  ))}
+                </select>
+              ) : ['door', 'window', 'opening'].includes(assocKind) ? (
+                <select className="input" style={{ flex: 1, minWidth: 80 }} aria-label="Association target" value={assocId} onChange={(event) => setAssocId(event.target.value)}>
+                  <option value="">Choose an opening…</option>
+                  {entities
+                    .filter((row) => (assocKind === 'opening' ? ['door', 'window', 'opening'] : [assocKind]).includes(row.category))
+                    .map((row) => (
+                      <option key={row.id} value={row.id}>
+                        {row.reference} ({row.type_code})
+                      </option>
+                    ))}
+                </select>
+              ) : (
+                <input className="input" style={{ flex: 1, minWidth: 80 }} placeholder="Labels (1-2) or id" aria-label="Association target" value={assocId} onChange={(event) => setAssocId(event.target.value)} />
+              )}
+              {ASSOCIATION_ROLES[assocKind] ? (
+                <select className="input" style={{ width: 90 }} aria-label="Association role" value={assocRole} onChange={(event) => setAssocRole(event.target.value)}>
+                  <option value="">Role…</option>
+                  {ASSOCIATION_ROLES[assocKind].map((role) => (
+                    <option key={role} value={role}>
+                      {role}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <input className="input" style={{ width: 90 }} placeholder="Role (optional)" aria-label="Association role" value={assocRole} onChange={(event) => setAssocRole(event.target.value)} />
+              )}
               <button
                 type="button"
                 className="btn btn-sm"
                 disabled={busy || !assocId.trim()}
                 onClick={() => {
-                  void workspace.associate(selected.id, { target_kind: assocKind, target_id: assocId, role: assocRole })
+                  // A target the QS chose from the list is a deliberate (confirmed) association.
+                  void workspace.associate(selected.id, { target_kind: assocKind, target_id: assocId, role: assocRole, status: 'confirmed', by: 'QS' })
                   setAssocId('')
                   setAssocRole('')
                 }}
@@ -845,8 +911,9 @@ export function DimensionPanel({
 
         {busy ? <div className="entity-sub">{workspace.busy}</div> : null}
         <p className="grid-note">
-          Measurements never write bill quantities (Day 5: no live measured BOQ). Unknown values stay unknown; evidence is
-          never deleted — rejected and deleted dimensions keep their sources and history for audit.
+          A confirmed dimension with a confirmed association becomes the source of that wall or opening value and, when
+          measured quantities are on, the dependent measurements and bill rows recalculate immediately. Unknown values stay
+          unknown; evidence is never deleted — rejected and deleted dimensions keep their sources and history for audit.
         </p>
       </div>
     </aside>

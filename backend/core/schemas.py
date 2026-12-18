@@ -135,6 +135,9 @@ class EntityPatch(Schema):
     attributes: Any = None
     bbox: list[float] | None = None
     updated_at: str | None = None
+    # Day 6: explicit decision for the rate of the row a moved occurrence
+    # lands on: {"mode": "reuse" | "replace" | "leave_unpriced", "rate": str}.
+    rate_decision: Any = None
 
 
 class EntityOut(Schema):

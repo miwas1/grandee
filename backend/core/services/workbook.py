@@ -16,6 +16,20 @@ Calculation paths (mirroring the server exactly):
 * amount = ``ROUND(quantity x rate, 2)``; a blank rate leaves the amount
   blank (incomplete pricing) while a zero rate prices at 0.00.
 
+Rounding order (the same on the server, see ``docs/day-6-validation.md``):
+measurement nets are held to 9 dp; a measured row sums its nets in the row
+unit and rounds **once** to the row's places and mode (half-up, half-even,
+up or down — half-even is emulated exactly because Excel has no banker's
+ROUND); the adjustment is added and the bill quantity is held to 3 dp;
+amount = quantity x rate rounded half-up to 2 dp per row; subtotals and the
+total are plain sums of row amounts.
+
+The grand-total label is itself a formula: it reads ``GRAND TOTAL`` only
+when every priced row has a rate and a quantity, otherwise ``PRICED
+SUBTOTAL — n row(s) without a rate``, so a partial sum is never presented as
+a completed priced bill. ``pricing="quantity_only"`` issues the bill without
+rates (explicitly marked) for pricing by others.
+
 Each measurement is a block of input rows (editable, base units), a GROSS
 line whose formula is generated from the restricted formula tree, DEDUCT and
 ADD lines summing approved rows on *Opening Deductions* (whose quantities are
@@ -158,9 +172,35 @@ def _input_names(node: dict) -> list[str]:
 # ---------------------------------------------------------------------------
 # Builder
 # ---------------------------------------------------------------------------
-def build(project: Project, mode: str = "draft") -> tuple[bytes, str]:
+PRICING_MODES = ("priced", "quantity_only")
+
+
+def round_formula(expr: str, places: int, mode: str) -> str:
+    """Excel formula rounding ``expr`` exactly like ``RoundingPolicy`` (non-negative values).
+
+    ``half_even`` has no Excel function: round half-up, then step back one
+    unit in the last place when the scaled value is an exact .5 tie on an
+    even digit. Ties are detected with a 1e-9 tolerance on the scaled value
+    so binary floating point cannot flip the result.
+    """
+    if mode == "up":
+        return f"ROUNDUP({expr},{places})"
+    if mode == "down":
+        return f"ROUNDDOWN({expr},{places})"
+    if mode == "half_even":
+        scaled = f"({expr})*10^{places}"
+        return (
+            f"IF(ABS(MOD({scaled},2)-0.5)<1E-9,ROUND({expr},{places})-10^-{places},ROUND({expr},{places}))"
+        )
+    return f"ROUND({expr},{places})"
+
+
+def build(project: Project, mode: str = "draft", pricing: str = "priced") -> tuple[bytes, str]:
     if mode not in ("draft", "reviewed"):
         raise ValueError("mode must be draft or reviewed")
+    if pricing not in PRICING_MODES:
+        raise ValueError("pricing must be priced or quantity_only")
+    quantity_only = pricing == "quantity_only"
     reviewed = mode == "reviewed"
     issue_ref = f"WB-{timezone.now().strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6]}"
     wb = Workbook()
@@ -397,7 +437,7 @@ def build(project: Project, mode: str = "draft") -> tuple[bytes, str]:
 
     # ---- Bill of Quantities -------------------------------------------
     boq = sheets["Bill of Quantities"]
-    boq["A1"] = f"BILL OF QUANTITIES — {'REVIEWED' if reviewed else 'DRAFT'}"
+    boq["A1"] = f"BILL OF QUANTITIES — {'REVIEWED' if reviewed else 'DRAFT'}" + (" — QUANTITY-ONLY (rates not issued)" if quantity_only else "")
     boq["A1"].font = Font(name=FONT, bold=True, size=14)
     _text(boq, 2, 1, project.name, bold=True, size=12)
     _text(boq, 3, 1, f"Currency: {currency} · Issue {issue_ref} · Yellow cells are editable inputs; quantities, amounts and totals are formulas.")
@@ -451,14 +491,15 @@ def build(project: Project, mode: str = "draft") -> tuple[bytes, str]:
                 if str(item.id) in first_ref_row:
                     _link(boq.cell(row=r, column=18, value="References"), "Quantity References", f"A{first_ref_row[str(item.id)]}")
             elif item.is_measured:
-                places = (item.rounding or {}).get("places", 2)
-                fn = {"up": "ROUNDUP", "down": "ROUNDDOWN"}.get((item.rounding or {}).get("mode", "half_up"), "ROUND")
+                from core.measurement.rounding import RoundingPolicy
+
+                policy = RoundingPolicy.from_dict(item.rounding, item.unit)
                 rng = f"'Measurement Sheets'!$%s$2:$%s${ms_last}"
                 sumifs = (
                     f"SUMIFS({rng % ('P', 'P')},{rng % ('D', 'D')},$P{r},{rng % ('A', 'A')},\"NET\",{rng % ('O', 'O')},\"Yes\")"
                 )
                 has = f"SUMIFS({rng % ('Q', 'Q')},{rng % ('D', 'D')},$P{r},{rng % ('A', 'A')},\"NET\",{rng % ('O', 'O')},\"Yes\")"
-                formula = f'=IF(L{r}="",IF({has}=0,"",MAX(0,{fn}({sumifs},{places})+K{r})),L{r})'
+                formula = f'=IF(L{r}="",IF({has}=0,"",MAX(0,{round_formula(sumifs, policy.places, policy.mode)}+K{r})),L{r})'
                 first_m = next((block_row[str(mm.id)] for mm in measurements if mm.boq_item_id == item.id and str(mm.id) in block_row), None)
                 if first_m:
                     _link(boq.cell(row=r, column=18, value="Measurements"), "Measurement Sheets", f"A{first_m}")
@@ -470,7 +511,7 @@ def build(project: Project, mode: str = "draft") -> tuple[bytes, str]:
                 _text(boq, r, 15, item.manual_source)
                 formula = f'=IF(L{r}="",IF(N{r}="","",MAX(0,N{r}+K{r})),L{r})'
             _num(boq, r, 4, formula, QTY_FORMAT, bold=True)
-            if item.rate is not None:
+            if item.rate is not None and not quantity_only:
                 _num(boq, r, 5, _f(item.rate), money_fmt, editable=True)
             else:
                 boq.cell(row=r, column=5).fill = INPUT_FILL
@@ -512,9 +553,19 @@ def build(project: Project, mode: str = "draft") -> tuple[bytes, str]:
         _link(boq.cell(row=sec_row, column=18, value="Summary"), "Project Summary", "A1")
         row += 2
     grand = row
-    _text(boq, grand, 2, "GRAND TOTAL", bold=True, size=12)
+    missing_row, pending_row = grand + 1, grand + 2
+    span = f"6:$%s${max(grand - 1, 6)}"
+    q_rng, e_rng, d_rng = (f"${c}$" + span % c for c in ("Q", "E", "D"))
+    label = (f'=IF(F{missing_row}>0,"PRICED SUBTOTAL — "&F{missing_row}&" row(s) without a rate",'
+             f'IF(F{pending_row}>0,"PRICED SUBTOTAL — "&F{pending_row}&" row(s) with a pending quantity","GRAND TOTAL"))')
+    total_label = boq.cell(row=grand, column=2, value=label)
+    total_label.font = Font(name=FONT, bold=True, size=12)
     _num(boq, grand, 6, "=" + ("+".join(cell for _t, cell in section_total_cells) if section_total_cells else "0"), money_fmt, bold=True)
-    _finish(boq, len(headers), grand)
+    _text(boq, missing_row, 2, "Rows without a rate (blank rate; a 0.00 rate is priced)")
+    _num(boq, missing_row, 6, f"=SUMPRODUCT(({q_rng}=1)*(LEN({e_rng})=0))", "0")
+    _text(boq, pending_row, 2, "Rows with a pending quantity (not in the sum)")
+    _num(boq, pending_row, 6, f"=SUMPRODUCT(({q_rng}=1)*(LEN({d_rng})=0))", "0")
+    _finish(boq, len(headers), pending_row)
 
     # ---- Room Measurements --------------------------------------------
     rm = sheets["Room Measurements"]
@@ -706,7 +757,8 @@ def build(project: Project, mode: str = "draft") -> tuple[bytes, str]:
         ("Client", project.client_name or "—"),
         ("Location", project.location or "—"),
         ("Currency", currency),
-        ("Export mode", "REVIEWED — verified quantities only" if reviewed else "DRAFT — includes flagged incomplete items"),
+        ("Export mode", ("REVIEWED — verified quantities only" if reviewed else "DRAFT — includes flagged incomplete items")
+         + (" · QUANTITY-ONLY: rates not issued; to be priced" if quantity_only else "")),
         ("Generated", timezone.localtime().strftime("%d %b %Y %H:%M")),
         ("Issue reference", issue_ref),
         ("Measurement rules", "Project-defined profile (not described as BESMM4 compliant)."),
@@ -725,8 +777,18 @@ def build(project: Project, mode: str = "draft") -> tuple[bytes, str]:
         _num(ps, r, 2, f"='Bill of Quantities'!{cell}", money_fmt)
         _link(ps.cell(row=r, column=3, value="Open in bill"), "Bill of Quantities", cell.replace("F", "A"))
         r += 1
-    _text(ps, r, 1, "GRAND TOTAL", bold=True)
+    total_cell = ps.cell(row=r, column=1, value=f"='Bill of Quantities'!B{grand}")
+    total_cell.font = Font(name=FONT, bold=True, size=10)
     _num(ps, r, 2, f"='Bill of Quantities'!F{grand}", money_fmt, bold=True)
+    r += 1
+    _text(ps, r, 1, "Rows without a rate", bold=True)
+    _num(ps, r, 2, f"='Bill of Quantities'!F{missing_row}", "0")
+    r += 1
+    _text(ps, r, 1, "Rows with a pending quantity", bold=True)
+    _num(ps, r, 2, f"='Bill of Quantities'!F{pending_row}", "0")
+    r += 1
+    _text(ps, r, 1, "Total label", bold=True)
+    ps.cell(row=r, column=2, value=f"='Bill of Quantities'!B{grand}")
     r += 2
     _text(ps, r, 1, "Worksheets", bold=True)
     r += 1

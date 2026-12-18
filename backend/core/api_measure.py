@@ -324,6 +324,33 @@ def modify_adjustment(request, adjustment_id: UUID, payload: AnyIn):
     return _maybe_preview(adj.measurement.project, data, lambda: ms.modify_adjustment(adj, fields, by=_by(data), approve=bool(data.get("approve"))))
 
 
+@router.post("/projects/{project_id}/adjustments/approve-bulk")
+@_guard
+def approve_adjustments_bulk(request, project_id: UUID, payload: AnyIn | None = None):
+    project = get_object_or_404(Project, id=project_id)
+    data = _data(payload)
+    ids = [str(v) for v in (data.get("adjustment_ids") or [])]
+    return _maybe_preview(project, data, lambda: mb.bulk_approve_adjustments(project, ids, by=_by(data)))
+
+
+@router.post("/projects/{project_id}/measurements/verify-bulk")
+@_guard
+def verify_measurements_bulk(request, project_id: UUID, payload: AnyIn | None = None):
+    project = get_object_or_404(Project, id=project_id)
+    data = _data(payload)
+    ids = [str(v) for v in (data.get("measurement_ids") or [])]
+    return _maybe_preview(project, data, lambda: mb.bulk_verify_measurements(project, ids, by=_by(data)))
+
+
+@router.post("/projects/{project_id}/items/verify-bulk")
+@_guard
+def verify_items_bulk(request, project_id: UUID, payload: AnyIn | None = None):
+    project = get_object_or_404(Project, id=project_id)
+    data = _data(payload)
+    ids = [str(v) for v in (data.get("item_ids") or [])]
+    return mb.bulk_verify_items(project, ids)
+
+
 # --------------------------------------------------------------------- BOQ
 @router.post("/projects/{project_id}/boq/generate-measured")
 @_guard
@@ -462,22 +489,26 @@ def quantity_parity(request, project_id: UUID):
 
 @router.get("/projects/{project_id}/boq-workbook.xlsx")
 @_guard
-def boq_workbook(request, project_id: UUID, mode: str = "draft"):
+def boq_workbook(request, project_id: UUID, mode: str = "draft", pricing: str = "priced"):
     from core.services import workbook
+    from core.services.boq import PRICING_MODES, pricing_export_blockers
 
     project = get_object_or_404(Project, id=project_id)
     mode = (mode or "draft").strip().lower()
     if mode not in ("draft", "reviewed"):
         raise HttpError(400, "mode must be 'draft' or 'reviewed'.")
+    pricing = (pricing or "priced").strip().lower()
+    if pricing not in PRICING_MODES:
+        raise HttpError(400, "pricing must be 'priced' or 'quantity_only'.")
     if mode == "reviewed":
         from analysis.review import reviewed_export_blockers
 
-        reasons = reviewed_export_blockers(project)
+        reasons = reviewed_export_blockers(project) + pricing_export_blockers(project, pricing)
         if reasons:
             from django.http import JsonResponse
 
             return JsonResponse({"detail": "Reviewed export blocked: " + " ".join(reasons), "reasons": reasons}, status=409)
-    data, filename = workbook.build(project, mode=mode)
+    data, filename = workbook.build(project, mode=mode, pricing=pricing)
     response = HttpResponse(data, content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
     response["Content-Disposition"] = f'attachment; filename="{filename}"'
     return response

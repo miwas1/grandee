@@ -533,6 +533,17 @@ def update_room_boundary(boundary: RoomBoundary, data: dict, *, by: str = "") ->
         boundary.ceiling_confirmed = bool(data["ceiling_confirmed"])
     if "adjacent_wall_run_ids" in data:
         boundary.evidence = {**(boundary.evidence or {}), "adjacent_wall_run_ids": list(data["adjacent_wall_run_ids"] or [])}
+    if data.get("reject"):
+        # Day 6: a rejected (e.g. wrongly derived) boundary is kept as evidence
+        # but superseded, and its measurements are excluded from the bill with
+        # the reason, so they never feed floor/ceiling/skirting rows.
+        reason = str(data.get("reason") or "Room boundary rejected by the reviewer").strip()[:300]
+        boundary.status = RoomBoundary.Status.SUPERSEDED
+        boundary.history = list(boundary.history or []) + [{"action": "reject", "by": by[:120], "at": timezone.now().isoformat(), "reason": reason}]
+        boundary.save()
+        for m in Measurement.objects.filter(room_boundary=boundary).exclude(status__in=[Measurement.Status.SUPERSEDED, Measurement.Status.EXCLUDED]):
+            ms.set_excluded(m, True, by=by, reason=reason)
+        return {"room": room_payload(boundary), "changes": [], "measurements": []}
     if data.get("confirm"):
         boundary.status = RoomBoundary.Status.CONFIRMED
         boundary.confirmed_by = by[:120]

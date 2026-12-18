@@ -1,9 +1,10 @@
 import { useEffect, useState } from 'react'
 import { Check, PenLine, Ruler, ScanLine, Undo2, X } from 'lucide-react'
 
-import type { Sheet, WallSuggestionCandidate } from '../api/types'
+import type { Entity, Sheet, WallSuggestionCandidate } from '../api/types'
 import type { WallWorkspace } from '../hooks/useWallWorkspace'
 import { Spinner } from './ui'
+import { WallRunsSection } from './WallRunsSection'
 
 function reasonLabel(reason: string): string {
   const labels: Record<string, string> = {
@@ -23,9 +24,12 @@ export function WallSuggestionPanel({
   onOpenSheet,
   onOpenGridReference,
   onTraceManually,
+  entities = [],
 }: {
   workspace: WallWorkspace
   sheet: Sheet
+  /** Day 6: sheet occurrences, so accepted wall runs can host openings. */
+  entities?: Entity[]
   onOpenSheet: (sheetId: string) => void
   onOpenGridReference: (candidate: WallSuggestionCandidate) => void
   onTraceManually: () => void
@@ -371,6 +375,10 @@ export function WallSuggestionPanel({
 
             {workspace.lastAccepted ? (
               <div className="inspector-section" aria-label="Accepted wall run">
+                <div className="entity-sub" role="note">
+                  Opened below under “Wall runs on this sheet”: classify its material, thickness and faces and host its
+                  openings so Generate BOQ measures it.
+                </div>
                 <div className="inspector-title">Accepted wall run</div>
                 <div className="entity-sub">
                   {workspace.lastAccepted.wall_run.reference} · {workspace.lastAccepted.wall_run.status} · grid{' '}
@@ -385,6 +393,7 @@ export function WallSuggestionPanel({
             ) : null}
           </>
         ) : null}
+        <WallRunsSection sheet={sheet} entities={entities} focusWallRunId={workspace.lastAccepted?.wall_run.id ?? null} />
       </div>
     </aside>
   )

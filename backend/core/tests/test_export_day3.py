@@ -453,8 +453,14 @@ class ReviewedExportTests(ExportDay3Base):
         self.assertTrue(all(reason in body["detail"] for reason in reasons))
 
         self.verify_all()
+        # Day 6: a reviewed *priced* issue needs every rate; row 1.4 has none.
         response = self.client.get(
             f"/api/projects/{self.project['id']}/export.xlsx?mode=reviewed"
+        )
+        self.assertEqual(response.status_code, 409, response.content)
+        self.assertTrue(any("without a rate" in r for r in response.json()["reasons"]))
+        response = self.client.get(
+            f"/api/projects/{self.project['id']}/export.xlsx?mode=reviewed&pricing=quantity_only"
         )
         self.assertEqual(response.status_code, 200, response.content)
         workbook = load_workbook(io.BytesIO(response.content), data_only=False)
@@ -470,7 +476,8 @@ class ReviewedExportTests(ExportDay3Base):
 
     def test_reviewed_refused_on_open_conflicts_and_stale_rows(self):
         self.verify_all()
-        url = f"/api/projects/{self.project['id']}/export.xlsx?mode=reviewed"
+        # Conflict gates are tested on an explicit quantity-only issue (row 1.4 is unpriced).
+        url = f"/api/projects/{self.project['id']}/export.xlsx?mode=reviewed&pricing=quantity_only"
         self.assertEqual(self.client.get(url).status_code, 200)
 
         BOQItem.objects.filter(id=self.doors["id"]).update(
